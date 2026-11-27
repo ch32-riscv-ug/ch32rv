@@ -179,17 +179,6 @@ fn run_command(cli: &Cli) -> std::process::ExitCode {
             Some(&format!("name the device to write with --device {addr}")),
         );
     }
-    if let Command::Isp(a) = &cli.command
-        && let Some(addr) = a.app_device.as_deref()
-    {
-        return cmd_probe::fail(
-            cli,
-            canonical_name(&cli.command),
-            ch32rv_contract::ErrorKind::Usage,
-            "--app-device is gone; --device names the application as well as the bootloader",
-            Some(&format!("write --device {addr}")),
-        );
-    }
     // en: Global flags that are accepted but not implemented are refused, not ignored
     // (docs/freeze-decisions.ja.md §9): a run that ignored them would do something else.
     // ja: 受け付けるが未実装の global は、無視せずに断る。

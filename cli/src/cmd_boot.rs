@@ -162,12 +162,6 @@ pub(crate) const HID_SCHEME: &str = "ch32rv-hid://";
 /// `topology:<topology>` (a bootloader has no serial). Else the message and the hint.
 /// ja: `--device` の位置。bootloader は serial を持たないので位置だけ。
 fn hid_position(d: &str) -> Result<&str, (String, String)> {
-    if let Some(instead) = ch32rv_usb::selector::removed(d) {
-        return Err((
-            format!("--device `{d}`: this form is gone"),
-            format!("write {instead}"),
-        ));
-    }
     match d
         .strip_prefix(HID_SCHEME)
         .or_else(|| d.strip_prefix("topology:"))
@@ -566,11 +560,8 @@ mod tests {
     fn hid_device_is_a_position() {
         assert_eq!(hid_position("ch32rv-hid://3-2.4"), Ok("3-2.4"));
         assert_eq!(hid_position("topology:3-2.4"), Ok("3-2.4"));
-        // The old scheme says what to write instead.
-        let (m, hint) = hid_position("hid://3-2.4").unwrap_err();
-        assert!(m.contains("gone"), "{m}");
-        assert_eq!(hint, "write ch32rv-hid://3-2.4");
         for bad in [
+            "hid://3-2.4",
             "1209:b803",
             "/dev/ttyACM0",
             "ch32rv-hid://",

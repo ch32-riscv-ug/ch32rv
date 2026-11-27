@@ -3277,11 +3277,6 @@ mod tests {
         }
         let cli = parse(&["--erase", "none", "--verify", "none", "--sdi", "on"]);
         assert_eq!(flash_of(&cli).0, ["--erase none", "--verify none", "--sdi"]);
-        // auto is gone.
-        assert!(
-            crate::args::Cli::try_parse_from(["ch32rv", "flash", "a.elf", "--erase", "auto"])
-                .is_err()
-        );
         let cli = parse(&["--erase", "none", "--monitor", "dmdata"]);
         assert_eq!(flash_of(&cli).0, ["--erase none", "--monitor"]);
         let cli = crate::args::Cli::try_parse_from([

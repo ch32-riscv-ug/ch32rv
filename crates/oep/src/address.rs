@@ -122,11 +122,6 @@ impl Address {
                 "`{s}` is not oep://<probe>[/<port>[/<target>]][?via=<route>] (segments of letters, digits, - and . only)"
             ));
         }
-        if segs.iter().any(|s| s.eq_ignore_ascii_case("any")) {
-            return Err(format!(
-                "`{s}`: an address is written in full (`any` is gone, host guide §5.3); `ch32rv target list` lists the ports"
-            ));
-        }
         Ok(Address {
             probe: segs[0].to_owned(),
             port: segs.get(1).map(|s| (*s).to_owned()),
@@ -261,7 +256,6 @@ mod tests {
         for bad in [
             "oep://",
             "oep://u1/p/t/x",
-            "oep://u1/any",
             "oep://u1?via=",
             "oep://u1?via=wifi",
             "oep://u1?via=usb&via=hid",

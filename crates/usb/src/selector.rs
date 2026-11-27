@@ -11,10 +11,8 @@
 //!                       COM3), wchlink://<serial>, oep://<probe>[/<port>[/<target>]][?via=<route>]
 //! ```
 //!
-//! en: The forms that are gone (`port:`, `tcp:`, `usb:`, `oep-net://`, `hid://`) are refused with
-//! the form to write instead. A write target's address (`ch32rv-hid://`, `ch32rv-app://`,
-//! `ch32rv-isp://`) is not a probe: it goes to `--device`.
-//! ja: 無くなった形は、代わりの書き方を添えて断る。書き込み先の住所は probe ではない(`--device`)。
+//! en: A write target's address (`ch32rv-hid://`, `ch32rv-app://`, `ch32rv-isp://`) is not a
+//! probe: it goes to `--device`. ja: 書き込み先の住所は probe ではない(`--device`)。
 
 use std::str::FromStr;
 
@@ -66,9 +64,6 @@ pub enum SelectorParseError {
         "`{0}` names a write target, not a debug probe: pass it as --device (isp, boot dfu, boot hid)"
     )]
     NotAProbe(String),
-    /// A form that is gone, with what to write instead.
-    #[error("`{0}`: this form is gone; write {1}")]
-    Removed(String, String),
 }
 
 impl FromStr for Selector {
@@ -86,9 +81,6 @@ impl FromStr for Selector {
         }
         if let Some(v) = s.strip_prefix("topology:") {
             return keyword_value(v, "topology").map(Selector::Topology);
-        }
-        if let Some(instead) = removed(s) {
-            return Err(SelectorParseError::Removed(s.to_owned(), instead));
         }
         // en: An IDE port address is a selector as it is.
         // ja: IDE の port の住所はそのまま selector。
@@ -126,39 +118,6 @@ impl FromStr for Selector {
         };
         Ok(Selector::UsbId { vid, pid, serial })
     }
-}
-
-/// en: What to write instead of a form that is gone (`port:`, `tcp:`, `usb:`, `oep-net://`,
-/// `hid://`), or None. ja: 無くなった形なら、代わりの書き方。
-pub fn removed(s: &str) -> Option<String> {
-    if let Some(v) = s.strip_prefix("hid://") {
-        return Some(format!("ch32rv-hid://{v}"));
-    }
-    if let Some(v) = s.strip_prefix("oep-net://") {
-        let (place, _) = v.split_once('?').unwrap_or((v, ""));
-        return Some(format!("oep://{place}?via=net"));
-    }
-    if let Some(v) = s.strip_prefix("port:") {
-        return Some(if v.is_empty() {
-            "the IDE port's address as it is (no port is selected)".to_owned()
-        } else {
-            format!("the address as it is: {v}")
-        });
-    }
-    if let Some(v) = s.strip_prefix("tcp:") {
-        let v = v.strip_prefix("//").unwrap_or(v);
-        return Some(if v.contains(':') {
-            format!("oep://<unit_id>?via=tcp:{v}")
-        } else {
-            format!("oep://{v}?via=net")
-        });
-    }
-    if let Some(v) = s.strip_prefix("usb:") {
-        return Some(format!(
-            "topology:{v} for a USB position, or oep://<unit_id>?via=usb for an OEP probe on USB"
-        ));
-    }
-    None
 }
 
 /// en: An IDE port address of a probe, told apart from the keyword and VID:PID forms by its
@@ -419,37 +378,6 @@ mod tests {
             "topology:3-1.4.2".parse::<Selector>().unwrap(),
             Selector::Topology("3-1.4.2".into())
         );
-    }
-
-    #[test]
-    fn removed_forms_say_what_to_write() {
-        for (gone, instead) in [
-            ("port:/dev/ttyACM0", "/dev/ttyACM0"),
-            ("port:", "no port is selected"),
-            (
-                "tcp:192.168.1.5:4242",
-                "oep://<unit_id>?via=tcp:192.168.1.5:4242",
-            ),
-            (
-                "tcp://192.168.1.5:4242",
-                "oep://<unit_id>?via=tcp:192.168.1.5:4242",
-            ),
-            ("tcp:50029191fe34", "oep://50029191fe34?via=net"),
-            ("usb:3-1.4.2", "topology:3-1.4.2"),
-            ("hid://3-2.4", "ch32rv-hid://3-2.4"),
-            (
-                "oep-net://50029191fe34/weact",
-                "oep://50029191fe34/weact?via=net",
-            ),
-        ] {
-            match gone.parse::<Selector>() {
-                Err(SelectorParseError::Removed(g, i)) => {
-                    assert_eq!(g, gone);
-                    assert!(i.contains(instead), "{gone}: {i}");
-                }
-                other => panic!("{gone}: {other:?}"),
-            }
-        }
     }
 
     #[test]

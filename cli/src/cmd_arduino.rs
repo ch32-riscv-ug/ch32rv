@@ -1106,9 +1106,6 @@ fn resolve_address(address: &str) -> Result<Resolved, String> {
             oep: None,
         });
     }
-    if let Some(instead) = ch32rv_usb::selector::removed(address) {
-        return Err(format!("`{address}`: this form is gone; write {instead}"));
-    }
     // A CH32RV application: its CDC port, if it has one. The bootloader has no console.
     if let Some(id) = address.strip_prefix(crate::cmd_isp::APP_SCHEME) {
         let dev = crate::cmd_isp::find_app(id).map_err(|(_, m)| m)?;

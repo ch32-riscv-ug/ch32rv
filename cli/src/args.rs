@@ -587,9 +587,6 @@ pub struct IspArgs {
     /// WCH's ISP protocol, not DFU download
     #[arg(long, global = true, value_enum, default_value = "none")]
     pub entry: IspEntry,
-    /// en: Gone (now `--device`); kept hidden only to say so. ja: 廃止(`--device`)。断るためだけに残す。
-    #[arg(long, global = true, hide = true, value_name = "ADDRESS")]
-    pub app_device: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]

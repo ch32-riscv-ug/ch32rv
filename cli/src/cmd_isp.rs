@@ -795,7 +795,6 @@ fn settle_protection(
         },
         wait: BOOT_WAIT.as_secs().max(args.wait),
         entry: IspEntry::None,
-        app_device: None,
     };
     // Give the chip a moment to leave before the bootloader is looked for again.
     std::thread::sleep(Duration::from_millis(500));
@@ -1386,13 +1385,6 @@ impl Miss {
 }
 
 fn find_usb_device(sel: &str) -> Result<AppDevice, Miss> {
-    if let Some(instead) = ch32rv_usb::selector::removed(sel) {
-        return Err(Miss::new(
-            ErrorKind::Usage,
-            format!("--device `{sel}`: this form is gone; write {instead}"),
-            None,
-        ));
-    }
     for (scheme, what) in [
         (crate::cmd_boot::HID_SCHEME, "boot hid flash"),
         (ISP_SCHEME, "isp"),
@@ -2069,7 +2061,6 @@ pub(crate) fn flash_through_app(cli: &Cli, f: &crate::args::FlashArgs, port: &st
         device: Some(port.to_owned()),
         wait: 0,
         entry: IspEntry::Auto,
-        app_device: None,
     };
     isp(cli, &args)
 }

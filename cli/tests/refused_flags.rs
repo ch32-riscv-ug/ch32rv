@@ -139,30 +139,7 @@ fn values_no_path_implements_are_usage_errors() {
 }
 
 #[test]
-fn removed_address_forms_say_what_to_write() {
-    for (gone, instead) in [
-        ("port:/dev/ttyACM0", "/dev/ttyACM0"),
-        (
-            "tcp:127.0.0.1:4242",
-            "oep://<unit_id>?via=tcp:127.0.0.1:4242",
-        ),
-        (
-            "tcp://127.0.0.1:4242",
-            "oep://<unit_id>?via=tcp:127.0.0.1:4242",
-        ),
-        ("tcp:0123456789ab", "oep://0123456789ab?via=net"),
-        ("usb:3-1.4.2", "topology:3-1.4.2"),
-        ("hid://3-2.4", "ch32rv-hid://3-2.4"),
-        (
-            "oep-net://0123456789ab/weact",
-            "oep://0123456789ab/weact?via=net",
-        ),
-    ] {
-        let (code, v) = run(&["target", "info", "--probe", gone]);
-        assert_eq!(code, 2, "{gone}: {v}");
-        let msg = v["error"]["msg"].as_str().unwrap();
-        assert!(msg.contains(instead), "{gone}: {msg}");
-    }
+fn address_queries_are_checked_before_anything_is_opened() {
     // A query other than via, or a route that is none, is refused before anything is opened.
     for bad in [
         "oep://0123456789ab?via=wifi",
@@ -229,25 +206,15 @@ fn a_write_target_is_a_device_not_a_probe() {
         .output()
         .unwrap();
     assert!(out.status.success(), "{out:?}");
-    // isp --app-device is gone: --device takes the application too.
-    let (msg, hint) = usage(&["isp", "info", "--app-device", "/dev/ttyACM0"]);
-    assert!(msg.contains("--app-device"), "{msg}");
-    assert!(hint.contains("--device /dev/ttyACM0"), "{hint}");
 }
 
 #[test]
 fn device_forms_are_checked_before_anything_is_opened() {
     let img = image();
-    // boot hid: a position only; the old scheme says what to write.
-    let (_, hint) = usage(&["boot", "hid", "flash", &img, "--device", "hid://3-2.4"]);
-    assert!(hint.contains("ch32rv-hid://3-2.4"), "{hint}");
+    // boot hid: a position only.
     let (msg, _) = usage(&["boot", "hid", "flash", &img, "--device", "1209:b803"]);
     assert!(msg.contains("position"), "{msg}");
-    // isp: removed forms and another route's bootloader are refused.
-    let (msg, _) = usage(&["isp", "info", "--device", "usb:3-1.4"]);
-    assert!(msg.contains("topology:3-1.4"), "{msg}");
-    let (msg, _) = usage(&["isp", "info", "--device", "hid://3-2.4"]);
-    assert!(msg.contains("ch32rv-hid://3-2.4"), "{msg}");
+    // isp: another route's bootloader is refused.
     let (_, hint) = usage(&["isp", "info", "--device", "ch32rv-hid://3-2.4"]);
     assert!(hint.contains("boot hid flash"), "{hint}");
     let (_, hint) = usage(&["boot", "dfu", "info", "--device", "ch32rv-isp://3-2.4"]);
