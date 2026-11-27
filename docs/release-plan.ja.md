@@ -104,3 +104,27 @@ binary と GitHub Release は揃っても、crates.io への公開が途中で�
 5. これ以降は新規 crate を足さない限り **手順 4 だけ**(bootstrap 不要)。
 
 > メモ: 新規 crate を追加した回だけ手順 2・3 が要る(crates.io は新規 crate の初回 publish にトークンが要り、TP は後付けだから)。既存 crate の版上げは常にトークンレス。
+
+## 5. 1.0 に向けた TODO
+
+1.0 は区切りの日付を持たない。下を片付けた時点で上げてよい。済んだものは消さずに「済」と日付を残す。
+
+決めること:
+
+- [ ] library crate の版: workspace は版が 1 つなので、CLI を 1.0 にすると library も 1.0 になる。library の API(`ch32rv-dmi`、`ch32rv-wchlink` など)も 1.0 の互換約束を負うか、library だけ 0.x に分けるか。
+- [ ] 一緒に凍結するもの: device-data の名前(chip / family / variant)、ArduinoCore-CH32RV が渡す flag とアドレス(`ch32rv-bootloader://WAIT_FOR_BOOT`、`ch32rv-app://`、`--unprotect` など)、OEP host の版。どれかが動くなら ch32rv の 1.0 を待つ。
+- [ ] JSON の契約版 `CONTRACT_VERSION = "5"`: 1.0 でもこのまま "5" を続けるか、"1" などに振り直すか(振り直すと既存の利用者の版判定が変わる)。
+- [ ] 文書の状態: `docs/cli.ja.md` と contract の README の「凍結候補(v1 の凍結で確定)」を「確定」にする(`docs/freeze-decisions.ja.md` §の記述も合わせる)。
+
+確かめること:
+
+- [ ] 依存の版: cargo の依存を最新と比べ、上げるかを 1 つずつ決める。
+- [ ] 実機で未確認の経路:
+  - [ ] rv003usb(`1209:b003`)への `boot hid flash`(UIAPduino の `1209:b803` では確認済み)。
+  - [ ] アプリ経由の `isp` で、5 秒待っても bootloader が来ずアプリが同じ位置に残っているときの頼み直し(0.37.0)。
+- [ ] §3 のリリース前チェック(Windows の WCH 純正ドライバ経路を含む)を 1.0 の候補で一通り通す。
+
+済:
+
+- [x] 廃止を伝えるためだけに残していた受け口を消した(2026-11-27): 旧アドレス形式(`port:`、`tcp:`、`usb:`、`hid://`、`oep-net://`、OEP の `any`)と `isp --app-device`。今は一般の「アドレスでない」誤りになる。
+- [x] `isp flash --unprotect` の BOOT 2 回の流れ(保護を外す → reset → BOOT で入れ直して書く): 0.39.0、PPVision の CH32X035G8U6(bootloader 2.60)、Windows の Arduino IDE で書けた(ArduinoCore-CH32RV から報告)。
