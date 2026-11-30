@@ -1330,10 +1330,19 @@ impl Backend {
             Ok(port)
         };
         let auto = if let Some(entry) = r.entry.as_ref() {
-            // The CDC is the UART group; a Link without one (or with it busy) still has the rest.
-            let port = r.port.as_deref().and_then(|p| open_port(p).ok());
             let (speed, _) = crate::parse::speed(&s.speed)?;
-            match Auto::open_wch(entry, port, speed, env.lock_timeout, s.chip.as_deref()) {
+            // en: A gdb session holds the Link's target: the UART at once, saying so (the debug
+            // paths would only wait `--lock-timeout` for it). ja: gdb が持っていれば、すぐ UART だけに。
+            let wch = crate::oep::OepAddr::Wch(crate::broker::BrokerTarget::wch(entry));
+            let opened = match crate::oep::gdb_holder(&wch) {
+                Some(pid) => Err(crate::oep::gdb_busy_text(&pid)),
+                None => {
+                    // The CDC is the UART group; a Link without one (or with it busy) still has the rest.
+                    let port = r.port.as_deref().and_then(|p| open_port(p).ok());
+                    Auto::open_wch(entry, port, speed, env.lock_timeout, s.chip.as_deref())
+                }
+            };
+            match opened {
                 Ok(a) => a,
                 // The debug paths do not open (no USB access, no target): the UART still does.
                 Err(why) => match r.port.as_deref() {

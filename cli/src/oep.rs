@@ -2325,6 +2325,26 @@ fn hold_key(a: &OepAddr) -> String {
     format!("target-{probe}")
 }
 
+/// en: Why nothing else may attach while a gdb session runs, naming its pid.
+/// ja: gdb の session が走っている間、ほかが attach できない理由(pid を名指す)。
+pub(crate) fn gdb_busy_text(pid: &str) -> String {
+    format!(
+        "a gdb session (ch32rv pid {pid}) is debugging the target on this probe; nothing else may attach while it runs"
+    )
+}
+
+/// en: The pid of the gdb session holding the probe's target, if one does (its mark, and the
+/// hold still taken: a mark left by a session that died is no hold).
+/// ja: probe の target を持つ gdb の session の pid(印があり、hold がまだ取られているとき)。
+pub(crate) fn gdb_holder(a: &OepAddr) -> Option<String> {
+    let key = hold_key(a);
+    let pid = std::fs::read_to_string(ch32rv_usb::runtime_dir().join(format!("{key}.gdb"))).ok()?;
+    match ch32rv_usb::DeviceLock::acquire(&key, Duration::ZERO) {
+        Ok(_free) => None,
+        Err(_) => Some(pid.trim().to_owned()),
+    }
+}
+
 /// en: Take the probe's hold for `cmd`: a `gdb` marks it as its own (its pid) for the others to
 /// name. Refused at once while a gdb session holds it; otherwise waited for up to `--lock-timeout`.
 /// ja: `cmd` の hold を取る。gdb は自分の印(pid)を置く。gdb が持っていればすぐ断り、ほかは待つ。
@@ -2336,9 +2356,7 @@ pub(crate) fn take_hold(cli: &Cli, cmd: &str, a: &OepAddr) -> Result<TargetHold,
             cli,
             cmd,
             ErrorKind::DeviceBusy,
-            format!(
-                "a gdb session (ch32rv pid {pid}) is debugging the target on this probe; nothing else may attach while it runs"
-            ),
+            gdb_busy_text(pid),
             Some(
                 "end that debug session first (quit GDB, or stop the debugger in the IDE); a monitor can stay open",
             ),
