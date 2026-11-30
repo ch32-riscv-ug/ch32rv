@@ -13,4 +13,4 @@ pub mod arch;
 pub mod server;
 
 pub use arch::{Rv32, Rv32CoreRegs, Rv32RegId};
-pub use server::Ch32Target;
+pub use server::{Ch32Target, FlashMap, Host};

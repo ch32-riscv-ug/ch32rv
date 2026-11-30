@@ -529,14 +529,27 @@ ch32rv monitor sdi <on|off>
 ### 4.6 gdb
 
 ```text
-ch32rv gdb [--listen 127.0.0.1:3333] [--reset-halt] [--no-flash]
+ch32rv gdb [--listen 127.0.0.1:3333 | --pipe] [--reset-halt] [--no-flash]
+ch32rv -s <dir> -f <file>... -c "gdb_port pipe|<N>" ...      (OpenOCD の引数。下の「OpenOCD として」)
 ```
 
-- `--reset-halt`: GDB がつながったら target を reset し、リセットベクタで止めてから相手をする(probe-rs の `gdb --reset-halt` と同じ意味)。WCH-Link は DMI の reset-halt、OEP の probe とブローカー経由の WCH-Link は riscv-dm の reset(halt)。
-- `--no-flash`: `load`(vFlash)を受けない。gdb server は vFlash を持たないので、付けても付けなくても同じ。
+- 常に probe の**ブローカーの client** として動く(OEP の probe も WCH-Link も。WCH-Link でブローカーが無ければ起動する)。同じ probe の monitor(OEP の Auto / dmseq / rtt、WCH-Link の dmdata / dmseq / sdi)を開いたままデバッグできる。WCH-Link の `arduino monitor` の Auto はまだ Link を直接開くので、開いている間は gdb が待たされる。
+- `--probe` が無ければ、つながっている debug probe(RISC-V モードの WCH-Link と USB の OEP の probe を合わせて)が 1 台ならそれを使う。2 台以上なら候補を出して exit 14。
+- `--pipe`: TCP でなく stdin/stdout で GDB と話す(`target extended-remote | ch32rv gdb --pipe`)。ログは stderr。GDB が終わって stdin が閉じたら抜ける。
+- `--reset-halt`: GDB がつながったら target を reset し、リセットベクタで止めてから相手をする(probe-rs の `gdb --reset-halt` と同じ意味)。riscv-dm の reset(halt)。
+- `--no-flash`: `load`(vFlash)を断る(GDB はエラーを出す)。
+- **`load`**: GDB に memory map(code flash を 0x0000_0000 の別名と 0x0800_0000 に。大きさは DB の型番、消去単位は loader の page。ほかは RAM)を渡し、vFlash で受ける。書き込みは `flash` と同じ RAM loader(reset-halt してから書き、照合する)。書き込みの後、core の設定(ebreak、trigger)を入れ直す。
+- **`monitor` コマンド**(GDB の front end が OpenOCD に送るもの): `reset halt` / `reset init`(reset してリセットベクタで止める)、`reset` / `reset run`、`halt`、`resume`、`gdb_sync`(次の `stepi` を、step せずに止まったことにする。OpenOCD と同じ)。ほかは一覧を返す。
+- memory map があると GDB は flash の番地に自分で HW breakpoint(Z1)を使うので、trigger の無い core(や slot の尽きた core)は Z1 を flash SW breakpoint(下)で張る。
 
-- **attach 時に target flash を書き換えない**(WCH OpenOCD の挙動を再現しない)。`load`(vFlash)は持たない(書き込みは `flash`)。
-- HW breakpoint(RISC-V trigger module)は **core が実際に trigger slot を持つ場合のみ GDB に広告する**(minichlink の `hwbreak+` 偽装をしない)。**有無は misa や core 世代と一致しない**ので、attach 時に tselect/tdata1 を実際に叩いて**動的に**数える(下表)。`support_hw_breakpoint` は slot>0 のときだけ `Some`、attach ログにも実 slot 数を出す。
+**OpenOCD として**: 最初の引数が OpenOCD の option(`-f` / `--file` / `-s` / `--search` / `-c` / `--command` / `-d<N>` / `-l` / `--log_output`)か、実行ファイルの名前が `openocd` なら、OpenOCD の GDB server として動く(arduino-cli の `debug`、cortex-debug 経由の Arduino IDE 2 が OpenOCD の代わりに起動する)。ArduinoCore-CH32RV は `debug.server.openocd.path` をこの ch32rv にする。
+
+- `-c "gdb_port pipe"` は `--pipe`、`-c "gdb_port N"` は TCP の N で待ち、stderr に `Info : Listening on port N for gdb connections`(cortex-debug が待つ行)を出す。`-c "bindto HOST"` は待ち受けの番地(既定 127.0.0.1)。既定は 3333。ほかの `-c`(`telnet_port`、`tcl_port`、cortex-debug の `CDLiveWatchSetup` など)は無視する。
+- `-f` / `--file` の値 `ch32rv:chip=<chip>`、`ch32rv:probe=<アドレス>`、`ch32rv:speed=<速度>` が `--chip` / `--probe` / `--speed` になる。値が空か、arduino-cli が展開しなかったプロパティ(`-p` 無しの `{debug.port}`)なら指定なし。ほかのファイル(OpenOCD の script、cortex-debug の `openocd-helpers.tcl`)は読まない。`-s` は無視する。
+- 実機確認(2026-11-30): CH32V203C8T6(OEP の probe、pipe)と CH32V203RBT6(WCH-Link、TCP 50000、cortex-debug と同じ引数)で、`monitor reset halt` → `load` → `monitor reset halt` → `monitor gdb_sync` → `stepi` → `break loop` → `continue` ×2 → `monitor halt` / `resume` / `reset` → `detach`。後の `verify` で一致(flash に `ebreak` が残らない)。
+
+- **attach 時に target flash を書き換えない**(WCH OpenOCD の挙動を再現しない)。flash を書くのは GDB の `load` だけ。
+- HW breakpoint(RISC-V trigger module)の slot は、**有無が misa や core 世代と一致しない**ので、attach 時に tselect/tdata1 を実際に叩いて**動的に**数える(下表)。attach ログに実 slot 数を出す。memory map を渡す今の server は Z1 を常に受け、slot が無ければ(尽きたら)flash の番地は flash SW breakpoint で張る(minichlink の `hwbreak+` 偽装と違い、張れない番地は断る)。
 
   | 実測 | core | family | trigger slot |
   |---|---|---|---|

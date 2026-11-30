@@ -2446,8 +2446,23 @@ pub(crate) fn gdb(cli: &Cli, args: &crate::args::GdbArgs, a: &OepAddr) -> ExitCo
         let flash = profile
             .filter(|p| p.gdb_breakpoints)
             .map(|p| (p.page_size, p.mode));
+        // en: `load` (vFlash) and the `monitor` commands: the reset and the loader the `flash`
+        // command uses, over the same connection. ja: `load` と `monitor`(flash と同じ reset と loader)。
+        let host = GdbHost {
+            plan: x
+                .family
+                .as_deref()
+                .and_then(ch32rv_flash::loader::plan_for_family),
+            no_flash: args.no_flash,
+        };
+        let map = ch32rv_debug::FlashMap {
+            size: part_of(cli, x.chip_id)
+                .geometry
+                .map_or(GDB_UNKNOWN_FLASH, |(f, _)| f),
+            block: host.plan.map_or(256, |p| p.page),
+        };
         let mut target = match ch32rv_debug::Ch32Target::new(&mut x.t, flash) {
-            Ok(t) => t,
+            Ok(t) => t.with_host(Box::new(host), map),
             Err(e) => {
                 return fail(
                     cli,
@@ -2463,6 +2478,55 @@ pub(crate) fn gdb(cli: &Cli, args: &crate::args::GdbArgs, a: &OepAddr) -> ExitCo
         let _ = target.resume_if_halted();
         code
     })
+}
+
+/// en: The code flash GDB's memory map shows when the DB does not say the part's (the largest).
+/// ja: DB が型番の flash を言わないときに GDB の memory map に出す大きさ(最大)。
+const GDB_UNKNOWN_FLASH: u32 = 0x10_0000;
+
+/// en: The gdb server's reset and code-flash write ([`ch32rv_debug::Host`]): the probe's reset,
+/// and the RAM loader the `flash` command uses (after a reset-halt, so a running watchdog cannot
+/// reset the part mid-write; the loader verifies).
+/// ja: gdb server の reset と code flash の書き込み。probe の reset と、`flash` と同じ RAM loader。
+struct GdbHost {
+    plan: Option<ch32rv_flash::loader::LoaderPlan>,
+    no_flash: bool,
+}
+
+impl ch32rv_debug::Host<&mut OepDtm<'_>> for GdbHost {
+    fn reset(&mut self, dtm: &mut &mut OepDtm<'_>, halt: bool) -> Result<(), String> {
+        let mode = if halt {
+            ResetMode::HaltAtReset
+        } else {
+            ResetMode::Run
+        };
+        dtm.reset(mode).map(|_| ()).map_err(|e| e.to_string())
+    }
+
+    fn program(
+        &mut self,
+        dtm: &mut &mut OepDtm<'_>,
+        segments: &[(u32, Vec<u8>)],
+    ) -> Result<(), String> {
+        if self.no_flash {
+            return Err("--no-flash: load is refused".to_owned());
+        }
+        let Some(plan) = self.plan else {
+            return Err("the device DB has no loader plan for this chip".to_owned());
+        };
+        let segs: Vec<ch32rv_flash::Segment> = segments
+            .iter()
+            .map(|(addr, data)| ch32rv_flash::Segment {
+                addr: *addr,
+                data: data.clone(),
+            })
+            .collect();
+        dtm.reset(ResetMode::HaltAtReset)
+            .map_err(|e| format!("reset-halt: {e}"))?;
+        ch32rv_flash::loader::program(&mut **dtm, plan, &segs, &mut |_, _| {})
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
 }
 
 /// The DB SKU of a chip id (flash / SRAM sizes).

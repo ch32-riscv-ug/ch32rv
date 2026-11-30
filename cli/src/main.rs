@@ -30,6 +30,7 @@ mod cmd_write;
 mod config;
 mod mdns;
 mod oep;
+mod openocd;
 mod optbytes;
 mod parse;
 mod progress;
@@ -45,7 +46,11 @@ use args::*;
 use ch32rv_contract::{self as contract, ErrorKind, ResultEnvelope};
 
 fn main() -> std::process::ExitCode {
-    let matches = Cli::command().get_matches();
+    // en: Started with OpenOCD's arguments (an IDE that starts OpenOCD for debugging): `gdb`.
+    // ja: OpenOCD の引数で起動されたら(デバッグに OpenOCD を起動する IDE)`gdb` として。
+    let argv: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    let argv = openocd::translate(&argv).unwrap_or(argv);
+    let matches = Cli::command().get_matches_from(argv);
     let mut cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
     cli.probe_on_command_line = probe_on_command_line(&matches);
     JSON.store(cli.json, Ordering::Relaxed);

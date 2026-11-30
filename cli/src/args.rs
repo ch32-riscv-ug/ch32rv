@@ -553,6 +553,13 @@ pub struct GdbArgs {
     /// Refuse vFlash (load)
     #[arg(long)]
     pub no_flash: bool,
+    /// Speak to GDB on stdin/stdout instead of TCP (`target extended-remote | ch32rv gdb --pipe`);
+    /// the log goes to stderr
+    #[arg(long, conflicts_with = "listen")]
+    pub pipe: bool,
+    /// Started with OpenOCD's arguments (docs/cli.ja.md §4.6): print OpenOCD's listening line
+    #[arg(long, hide = true)]
+    pub openocd: bool,
 }
 
 // en: §4.7 isp. / ja: §4.7 isp。

@@ -1,40 +1,103 @@
-//! en: `gdb` (docs/cli.ja.md §4.6): a GDB Remote Serial Protocol server over TCP. Attaches to
-//! a halted core (never modifying flash), then drives it via gdbstub's blocking event loop.
-//! Connect from GDB with `target remote <listen>`.
-//! ja: `gdb`。TCP 上の GDB Remote Serial Protocol server。halt した core に attach(flash を
-//! 書き換えない)し gdbstub の blocking event loop で駆動する。`target remote <listen>` で接続。
+//! en: `gdb` (docs/cli.ja.md §4.6): a GDB Remote Serial Protocol server, on TCP or on
+//! stdin/stdout (`--pipe`). It is one of the probe's broker's clients (a monitor open on the same
+//! probe keeps streaming), attaches without modifying flash, and offers `load` (vFlash) and the
+//! `monitor` commands GDB front ends send to OpenOCD. Started with OpenOCD's arguments it acts as
+//! OpenOCD's GDB server (see [`crate::openocd`]).
+//! ja: `gdb`。TCP か stdin/stdout(`--pipe`)の GDB Remote Serial Protocol server。probe の
+//! ブローカーの client(同じ probe の monitor は流れ続ける)。attach で flash を書き換えず、`load`
+//! (vFlash)と GDB の front end が OpenOCD に送る `monitor` コマンドを受ける。OpenOCD の引数で
+//! 起動すると OpenOCD の GDB server として動く。
 
+use std::collections::VecDeque;
+use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::process::ExitCode;
+use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::Duration;
 
 use ch32rv_contract::ErrorKind;
 use ch32rv_debug::Ch32Target;
-use ch32rv_wchlink::WchLink;
 use gdbstub::conn::{Connection, ConnectionExt};
 use gdbstub::stub::run_blocking::{BlockingEventLoop, Event, WaitForStopReasonError};
 use gdbstub::stub::{DisconnectReason, GdbStub, SingleThreadStopReason};
 use gdbstub::target::Target;
 
 use crate::args::{Cli, GdbArgs};
-use crate::cmd_probe::{fail, mode_str, select_entry};
-use crate::parse;
+use crate::cmd_probe::{fail, fail_with_candidates, mode_str, select_entry};
+use crate::oep::OepAddr;
 
 pub fn gdb(cli: &Cli, args: &GdbArgs) -> ExitCode {
-    const CMD: &str = "gdb";
-    // An OEP probe, or a WCH-Link whose broker runs: gdb is one of the broker's clients, so a
-    // monitor open on the same probe keeps streaming.
-    match crate::oep::addr(cli, CMD) {
-        Ok(Some(a)) => return crate::oep::gdb(cli, args, &a),
-        Ok(None) => {}
-        Err(c) => return c,
-    }
-    let entry = match select_entry(cli, CMD) {
-        Ok(e) => e,
+    // en: Always a broker's client - an OEP probe's, or the WCH-Link's (started when none runs) -
+    // so that a monitor on the same probe (the IDE keeps one open while debugging) and the
+    // session share it.
+    // ja: 常にブローカーの client(OEP の probe か WCH-Link。無ければ起動)。同じ probe の monitor
+    // (IDE はデバッグ中も開いたまま)と共有する。
+    let a = match route(cli) {
+        Ok(a) => a,
         Err(c) => return c,
     };
+    crate::oep::gdb(cli, args, &a)
+}
+
+/// en: The probe the session goes to. With no `--probe`, the only debug probe there is, of
+/// either kind (a WCH-Link in RISC-V mode, or an OEP probe on USB); several are refused with the
+/// list. ja: 行き先の probe。`--probe` が無ければ、ある debug probe が 1 つならそれ(WCH-Link か OEP)。
+fn route(cli: &Cli) -> Result<OepAddr, ExitCode> {
+    const CMD: &str = "gdb";
+    if let Some(a) = crate::oep::addr(cli, CMD)? {
+        return Ok(a);
+    }
+    if cli.probe.is_none() {
+        let wch: Vec<_> = crate::cmd_probe::wch_devices()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|e| e.mode == ch32rv_contract::ProbeMode::Riscv)
+            .collect();
+        let oep: Vec<String> = ch32rv_usb::enumerate()
+            .unwrap_or_default()
+            .iter()
+            .filter(|d| crate::oep::oep_port(d).is_some())
+            .map(|d| format!("oep://{}", crate::oep::probe_id(d)))
+            .collect();
+        match (wch.len(), oep.as_slice()) {
+            (0, [one]) => {
+                return crate::oep::resolve_oep_url(one)
+                    .map_err(|m| fail(cli, CMD, ErrorKind::DeviceNotFound, m, None));
+            }
+            (0, []) => {
+                return Err(fail(
+                    cli,
+                    CMD,
+                    ErrorKind::DeviceNotFound,
+                    "no debug probe found (a WCH-Link in RISC-V mode, or an OEP probe)",
+                    Some("run `ch32rv probe list` to see available probes"),
+                ));
+            }
+            (1, []) => {}
+            _ => {
+                let mut candidates: Vec<serde_json::Value> = wch
+                    .iter()
+                    .map(|e| {
+                        serde_json::json!({
+                            "address": format!("wchlink://{}", e.dev.serial().unwrap_or_default()),
+                        })
+                    })
+                    .collect();
+                candidates.extend(oep.iter().map(|a| serde_json::json!({ "address": a })));
+                return Err(fail_with_candidates(
+                    cli,
+                    CMD,
+                    ErrorKind::DeviceAmbiguous,
+                    "more than one debug probe is connected; name one",
+                    Some("give --probe <address> (one of the candidates)"),
+                    candidates,
+                ));
+            }
+        }
+    }
+    let entry = select_entry(cli, CMD)?;
     if entry.mode != ch32rv_contract::ProbeMode::Riscv {
-        return fail(
+        return Err(fail(
             cli,
             CMD,
             ErrorKind::CapabilityUnsupported,
@@ -43,99 +106,32 @@ pub fn gdb(cli: &Cli, args: &GdbArgs) -> ExitCode {
                 mode_str(entry.mode)
             ),
             None,
-        );
+        ));
     }
-    let (speed, _warnings) = match parse::speed(&cli.speed) {
-        Ok(v) => v,
-        Err(m) => return fail(cli, CMD, ErrorKind::Usage, m, None),
-    };
-
-    // Hold the per-probe advisory lock for the whole gdb session (docs/cli.ja.md §3.7): the server
-    // owns the probe until it exits, so a concurrent flash/monitor on the same probe must wait
-    // rather than collide. `_lock` is released when this function returns.
-    let _lock = match crate::cmd_probe::lock_probe(cli, CMD, &entry) {
-        Ok(l) => l,
-        Err(c) => return c,
-    };
-
-    // Open a raw link and attach so the gdb target OWNS the transport (no lifetime on the
-    // target type, which BlockingEventLoop::Target requires). We detach on the way out.
-    let mut link = match WchLink::open(&entry.dev) {
-        Ok(l) => l,
-        Err(e) => return fail(cli, CMD, ErrorKind::DeviceOpenFailed, e.to_string(), None),
-    };
-    link.set_timeout(Duration::from_millis(3000));
-    let _ = link.detach_chip();
-    let _ = link.set_speed_default(speed);
-    let attach = match link.attach_chip() {
-        Ok(a) => a,
-        Err(e) => return fail(cli, CMD, ErrorKind::AttachFailed, e.to_string(), None),
-    };
-    let _ = link.set_speed(attach.family_byte, speed);
-
-    // On chips whose AttachChip corrupts a live GPR (CH32V103 s1, CH32V205 s0, CH32H417 core 0's
-    // a0 when only core 0 ran), soft-reset so the program re-runs and re-establishes its
-    // registers before we halt it - otherwise the resumed program faults on its next use of that
-    // register. This restarts the target (reset-attach semantics) but is the only way to debug it
-    // cleanly.
-    let profile = ch32rv_flash::flash_controller_profile(attach.family_byte);
-    let ran = crate::session::harts_that_ran(&mut link, attach.family_byte);
-    if crate::session::attach_corrupted_register_in(attach.family_byte, attach.chip_id, ran)
-        .is_some()
-    {
-        let _ = crate::cmd_flash::soft_reset_and_run_link(&mut link);
-        let _ = link.select_hart(0);
-        std::thread::sleep(Duration::from_millis(50));
-        eprintln!(
-            "gdb: soft-reset after attach (this core's attach corrupts a register; the target restarted)"
-        );
-    }
-
-    let stream = match listen(cli, args) {
-        Ok(s) => s,
-        Err(c) => return c,
-    };
-    if args.reset_halt
-        && let Err(e) = ch32rv_dmi::DebugModule::new(&mut link).reset_halt()
-    {
-        return fail(
-            cli,
-            CMD,
-            ErrorKind::AttachFailed,
-            format!("--reset-halt: {e}"),
-            None,
-        );
-    }
-
-    // Flash software breakpoints need a verified controller profile (reset-after-attach already
-    // handled above for families whose attach corrupts registers).
-    let flash = profile
-        .filter(|p| p.gdb_breakpoints)
-        .map(|p| (p.page_size, p.mode));
-    let mut target = match Ch32Target::new(link, flash) {
-        Ok(t) => t,
-        Err(e) => {
-            return fail(
-                cli,
-                CMD,
-                ErrorKind::AttachFailed,
-                format!("halt for gdb failed: {e}"),
-                None,
-            );
-        }
-    };
-    let code = run_session(cli, &mut target, stream);
-    let mut link = target.into_inner();
-    let _ = link.detach_chip();
-    code
+    Ok(OepAddr::Wch(crate::broker::BrokerTarget::wch(&entry)))
 }
 
-/// en: Bind `--listen`, say where, and wait for the one GDB connection. With `--reset-halt` the
-/// caller then resets the target and holds it at its reset vector before serving GDB.
-/// ja: `--listen` で待ち受け、場所を出し、GDB の接続を 1 つ待つ。`--reset-halt` なら呼び出し側が
-/// その後 target を reset してリセットベクタで止めてから GDB の相手をする。
-pub(crate) fn listen(cli: &Cli, args: &GdbArgs) -> Result<TcpStream, ExitCode> {
+/// en: Where GDB is: one TCP connection, or the pipe GDB started us on (stdin/stdout).
+/// ja: GDB の居場所。TCP の接続 1 つか、GDB が起動したパイプ(stdin/stdout)。
+pub(crate) enum Peer {
+    Tcp(TcpStream),
+    Pipe,
+}
+
+/// en: Bind `--listen`, say where, and wait for the one GDB connection; with `--pipe`, GDB is on
+/// stdin/stdout already. With `--reset-halt` the caller then resets the target and holds it at
+/// its reset vector before serving GDB.
+/// ja: `--listen` で待ち受け、場所を出し、GDB の接続を 1 つ待つ。`--pipe` なら GDB は既に
+/// stdin/stdout に居る。`--reset-halt` なら呼び出し側が reset して止めてから相手をする。
+pub(crate) fn listen(cli: &Cli, args: &GdbArgs) -> Result<Peer, ExitCode> {
     const CMD: &str = "gdb";
+    if args.no_flash {
+        eprintln!("gdb: --no-flash: vFlash (load) is not offered");
+    }
+    if args.pipe {
+        eprintln!("gdb: serving GDB on stdin/stdout");
+        return Ok(Peer::Pipe);
+    }
     let listener = TcpListener::bind(&args.listen).map_err(|e| {
         fail(
             cli,
@@ -149,15 +145,18 @@ pub(crate) fn listen(cli: &Cli, args: &GdbArgs) -> Result<TcpStream, ExitCode> {
         .local_addr()
         .map(|a| a.to_string())
         .unwrap_or_else(|_| args.listen.clone());
-    eprintln!("gdb: listening on {local} (connect with: target remote {local})");
-    if args.no_flash {
-        eprintln!("gdb: --no-flash: vFlash (load) is not offered");
+    if args.openocd {
+        // en: The line OpenOCD prints, which GDB front ends (cortex-debug) wait for.
+        // ja: OpenOCD が出す行。GDB の front end(cortex-debug)はこれを待つ。
+        let port = listener.local_addr().map(|a| a.port()).unwrap_or(0);
+        eprintln!("Info : Listening on port {port} for gdb connections");
     }
+    eprintln!("gdb: listening on {local} (connect with: target remote {local})");
     let (stream, peer) = listener
         .accept()
         .map_err(|e| fail(cli, CMD, ErrorKind::Usage, format!("accept: {e}"), None))?;
     eprintln!("gdb: client connected from {peer}");
-    Ok(stream)
+    Ok(Peer::Tcp(stream))
 }
 
 /// en: Serve one GDB session on `stream` until the client leaves, then take out every flash
@@ -167,7 +166,7 @@ pub(crate) fn listen(cli: &Cli, args: &GdbArgs) -> Result<TcpStream, ExitCode> {
 pub(crate) fn run_session<T: ch32rv_dmi::DtmAccess>(
     cli: &Cli,
     target: &mut Ch32Target<T>,
-    stream: TcpStream,
+    peer: Peer,
 ) -> ExitCode {
     const CMD: &str = "gdb";
     let hw = target.hw_trigger_count();
@@ -187,7 +186,12 @@ pub(crate) fn run_session<T: ch32rv_dmi::DtmAccess>(
         }
     );
 
-    let gdb = GdbStub::new(GdbConn(stream));
+    let conn = match peer {
+        Peer::Tcp(s) => GdbConn::Tcp(s),
+        Peer::Pipe => GdbConn::pipe(),
+    };
+    let piped = matches!(conn, GdbConn::Pipe { .. });
+    let gdb = GdbStub::new(conn);
     let outcome = gdb.run_blocking::<Ch32EventLoop<T>>(target);
     for page in target.restore_flash_breakpoints() {
         eprintln!(
@@ -208,6 +212,11 @@ pub(crate) fn run_session<T: ch32rv_dmi::DtmAccess>(
             }
             ExitCode::SUCCESS
         }
+        // GDB that started us on a pipe leaves by closing it.
+        Err(e) if piped && e.is_connection_error() => {
+            eprintln!("gdb: GDB closed the pipe");
+            ExitCode::SUCCESS
+        }
         Err(e) => fail(
             cli,
             CMD,
@@ -218,45 +227,124 @@ pub(crate) fn run_session<T: ch32rv_dmi::DtmAccess>(
     }
 }
 
-/// A gdbstub Connection over a TCP stream (byte-at-a-time, as gdbstub expects).
-struct GdbConn(TcpStream);
+/// en: A gdbstub Connection over a TCP stream, or over stdin/stdout (a reader thread feeds stdin
+/// in, so that a peek does not block). ja: TCP か stdin/stdout の Connection(stdin は読む thread 経由)。
+enum GdbConn {
+    Tcp(TcpStream),
+    Pipe {
+        rx: Receiver<Vec<u8>>,
+        buf: VecDeque<u8>,
+        closed: bool,
+    },
+}
+
+impl GdbConn {
+    fn pipe() -> Self {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut stdin = std::io::stdin();
+            let mut b = [0u8; 4096];
+            loop {
+                match stdin.read(&mut b) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if tx.send(b[..n].to_vec()).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        GdbConn::Pipe {
+            rx,
+            buf: VecDeque::new(),
+            closed: false,
+        }
+    }
+}
+
+fn eof() -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "GDB closed the pipe")
+}
 
 impl Connection for GdbConn {
     type Error = std::io::Error;
 
     fn write(&mut self, byte: u8) -> Result<(), Self::Error> {
-        std::io::Write::write_all(&mut self.0, &[byte])
+        self.write_all(&[byte])
     }
 
     fn write_all(&mut self, buf: &[u8]) -> Result<(), Self::Error> {
-        std::io::Write::write_all(&mut self.0, buf)
+        match self {
+            GdbConn::Tcp(s) => Write::write_all(s, buf),
+            GdbConn::Pipe { .. } => std::io::stdout().lock().write_all(buf),
+        }
     }
 
     fn flush(&mut self) -> Result<(), Self::Error> {
-        std::io::Write::flush(&mut self.0)
+        match self {
+            GdbConn::Tcp(s) => Write::flush(s),
+            GdbConn::Pipe { .. } => std::io::stdout().lock().flush(),
+        }
     }
 }
 
 impl ConnectionExt for GdbConn {
     fn read(&mut self) -> Result<u8, Self::Error> {
-        use std::io::Read;
-        self.0.set_nonblocking(false)?;
-        let mut b = [0u8; 1];
-        self.0.read_exact(&mut b)?;
-        Ok(b[0])
+        match self {
+            GdbConn::Tcp(s) => {
+                s.set_nonblocking(false)?;
+                let mut b = [0u8; 1];
+                s.read_exact(&mut b)?;
+                Ok(b[0])
+            }
+            GdbConn::Pipe { rx, buf, closed } => loop {
+                if let Some(b) = buf.pop_front() {
+                    return Ok(b);
+                }
+                if *closed {
+                    return Err(eof());
+                }
+                match rx.recv() {
+                    Ok(v) => buf.extend(v),
+                    Err(_) => *closed = true,
+                }
+            },
+        }
     }
 
     fn peek(&mut self) -> Result<Option<u8>, Self::Error> {
-        self.0.set_nonblocking(true)?;
-        let mut b = [0u8; 1];
-        let r = match self.0.peek(&mut b) {
-            Ok(0) => Ok(None),
-            Ok(_) => Ok(Some(b[0])),
-            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
-            Err(e) => Err(e),
-        };
-        let _ = self.0.set_nonblocking(false);
-        r
+        match self {
+            GdbConn::Tcp(s) => {
+                s.set_nonblocking(true)?;
+                let mut b = [0u8; 1];
+                let r = match TcpStream::peek(s, &mut b) {
+                    Ok(0) => Ok(None),
+                    Ok(_) => Ok(Some(b[0])),
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
+                    Err(e) => Err(e),
+                };
+                let _ = s.set_nonblocking(false);
+                r
+            }
+            GdbConn::Pipe { rx, buf, closed } => {
+                loop {
+                    match rx.try_recv() {
+                        Ok(v) => buf.extend(v),
+                        Err(TryRecvError::Empty) => break,
+                        Err(TryRecvError::Disconnected) => {
+                            *closed = true;
+                            break;
+                        }
+                    }
+                }
+                match buf.front() {
+                    Some(b) => Ok(Some(*b)),
+                    None if *closed => Err(eof()),
+                    None => Ok(None),
+                }
+            }
+        }
     }
 }
 
