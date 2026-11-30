@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.40.0 - 2026-11-30
+
 - (EN) `gdb` offers `load` and the `monitor` commands GDB front ends send to OpenOCD. `load` writes code flash through vFlash, with a memory map (code flash at 0x0000_0000 and 0x0800_0000, the part's size from the DB), using the RAM loader `flash` uses (reset-halt, write, verify). The `monitor` commands are `reset halt` / `reset init`, `reset` / `reset run`, `halt`, `resume` and `gdb_sync`. With the memory map, GDB asks for hardware breakpoints at flash addresses by itself; a core without trigger slots takes them as flash software breakpoints. `--no-flash` now refuses `load`.
 - (JA) `gdb` は `load` と、GDB の front end が OpenOCD に送る `monitor` コマンドを受ける。`load` は vFlash で code flash を書く。memory map(code flash は 0x0000_0000 と 0x0800_0000、大きさは DB の型番)を渡し、`flash` と同じ RAM loader(reset-halt、書き込み、照合)を使う。`monitor` コマンドは `reset halt` / `reset init`、`reset` / `reset run`、`halt`、`resume`、`gdb_sync`。memory map があると GDB は flash の番地に自分で HW breakpoint を使うので、trigger slot の無い core は flash SW breakpoint で受ける。`--no-flash` は `load` を断るようになった。
 - (EN) `gdb` is always a client of the probe's broker: a WCH-Link's broker is started when none runs, so a monitor on the same Link (dmdata / dmseq / sdi) and the debug session share it. A WCH-Link `arduino monitor` on Auto still opens the Link itself, and a debug session waits while it is open. With no `--probe`, `gdb` uses the one debug probe there is (a WCH-Link in RISC-V mode or an OEP probe on USB). If there are several, it lists them and exits 14. `--pipe` speaks to GDB on stdin/stdout (`target extended-remote | ch32rv gdb --pipe`).
