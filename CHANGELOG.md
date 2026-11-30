@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- (EN) Fix: a write to a WCH-Link while a `gdb` session ran on it, and the other commands that borrow the Link from its broker (`dbg`, `erase`, `write`, `run`, `recover`, an rtt / Auto monitor), were refused only by the probe's lock ("the probe holds its lock for another session"). They now give the gdb session's refusal (exit 13, naming its pid), as over an OEP probe.
+- (JA) 修正: `gdb` の session が走っている WCH-Link への書き込み、および Link をブローカーから借りるほかのコマンド(`dbg`、`erase`、`write`、`run`、`recover`、rtt / Auto の monitor)は、probe の lock の文(「the probe holds its lock for another session」)で断られていた。今は OEP の probe と同じく gdb の session の断り(exit 13、その pid を名指す)になる。
 ## 0.41.0 - 2026-11-30
 
 - (EN) Fix: a command that attached to a probe while a `gdb` session ran on it broke the session. The broker lends one connection to all its clients, and the other command's halt, resume or write came between the session's Debug Module steps. A second `arduino-cli debug`, started while the first one's server was still up, ended the session with "dmi operation failed (op state: cmderr 4)" in the middle of a flash breakpoint's page write on a CH32V203. While a `gdb` session runs, any other command that attaches to the same probe (another `gdb`, `flash`, `target info`, ...) is now refused at once: exit 13, naming the session's pid. A monitor's console keeps streaming. Other commands hold the same lock while they run, so a `gdb` waits for them (`--lock-timeout`).

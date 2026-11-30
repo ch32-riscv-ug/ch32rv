@@ -649,6 +649,14 @@ fn flash_once(cli: &Cli, args: &FlashArgs, addr: Option<crate::oep::OepAddr>) ->
     // An OEP probe (`oep://`, a serial port no WCH-Link owns) takes the OEP path. A
     // WCH-Link whose broker runs (an open monitor) is borrowed from it for the direct path below -
     // WCH's stub stays - and handed back when this returns.
+    // A gdb session on the Link's target refuses the write, naming itself (oep::take_hold).
+    let _hold = match &addr {
+        Some(a @ crate::oep::OepAddr::Wch(_)) => match crate::oep::take_hold(cli, CMD, a) {
+            Ok(h) => Some(h),
+            Err(c) => return c,
+        },
+        _ => None,
+    };
     let _lend = match addr {
         Some(crate::oep::OepAddr::Wch(t)) => match crate::broker::lend(&t) {
             Ok(l) => Some(crate::broker::LendScope::new(l)),

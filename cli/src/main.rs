@@ -114,7 +114,12 @@ fn main() -> std::process::ExitCode {
 /// ja: WCH-Link を自分で開くコマンドは、その Link のブローカーが動いていれば Link を借り、終わったら
 /// 返す。自分でブローカーを通るコマンドは対象外。別の版のブローカーが `--lock-timeout` の後も
 /// Link を持っていれば Err(exit 13)。
-fn borrow_link(cli: &Cli) -> Result<Option<broker::Lend>, broker::ClientLinkError> {
+/// While a `gdb` session holds the Link's target, the command is refused, naming it
+/// ([`oep::take_hold`]); otherwise it holds the target as long as it runs.
+/// ja: gdb の session が target を持っていれば断る。そうでなければ走る間 hold を持つ。
+fn borrow_link(
+    cli: &Cli,
+) -> Result<Option<(oep::TargetHold, broker::Lend)>, std::process::ExitCode> {
     if cli.core != 0 {
         return Ok(None);
     }
@@ -136,12 +141,19 @@ fn borrow_link(cli: &Cli) -> Result<Option<broker::Lend>, broker::ClientLinkErro
     if !direct {
         return Ok(None);
     }
+    let cmd = canonical_name(&cli.command);
     match oep::running_wch_broker(cli, "broker") {
-        Some(oep::OepAddr::Wch(t)) => match broker::lend(&t) {
-            Ok(l) => Ok(Some(l)),
-            Err(e) if e.other_version => Err(e),
-            Err(_) => Ok(None),
-        },
+        Some(a @ oep::OepAddr::Wch(_)) => {
+            let hold = oep::take_hold(cli, cmd, &a)?;
+            let oep::OepAddr::Wch(t) = &a else {
+                return Ok(None);
+            };
+            match broker::lend(t) {
+                Ok(l) => Ok(Some((hold, l))),
+                Err(e) if e.other_version => Err(oep::broker_fail(cli, cmd, e)),
+                Err(_) => Ok(None),
+            }
+        }
         _ => Ok(None),
     }
 }
@@ -305,7 +317,7 @@ fn run_command(cli: &Cli) -> std::process::ExitCode {
     }
     let _lend = match borrow_link(cli) {
         Ok(l) => l,
-        Err(e) => return oep::broker_fail(cli, canonical_name(&cli.command), e),
+        Err(c) => return c,
     };
     match &cli.command {
         Command::Version => cmd_version(cli),
