@@ -53,10 +53,9 @@ fn route(cli: &Cli) -> Result<OepAddr, ExitCode> {
             .into_iter()
             .filter(|e| e.mode == ch32rv_contract::ProbeMode::Riscv)
             .collect();
-        let oep: Vec<String> = ch32rv_usb::enumerate()
-            .unwrap_or_default()
+        // The OEP probes are the project's VID:PID only (oep-transports §3), one line each.
+        let oep: Vec<String> = crate::oep::oep_devices()
             .iter()
-            .filter(|d| crate::oep::oep_port(d).is_some())
             .map(|d| format!("oep://{}", crate::oep::probe_id(d)))
             .collect();
         match (wch.len(), oep.as_slice()) {

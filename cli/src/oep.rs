@@ -1368,6 +1368,10 @@ pub(crate) fn flash(cli: &Cli, args: &FlashArgs, bytes: &[u8], a: &OepAddr) -> E
             Some("use oep://<probe>[/<port>] (`ch32rv arduino discovery` lists them)"),
         );
     }
+    let _hold = match take_hold(cli, CMD, a) {
+        Ok(h) => h,
+        Err(c) => return c,
+    };
     let mut p = match connect(cli, CMD, a) {
         Ok(p) => p,
         Err(c) => return c,
@@ -2287,6 +2291,93 @@ fn nrst_line(p: &mut Probe, a: &OepAddr) -> Result<u16, String> {
     })
 }
 
+/// en: The hold a `gdb` session keeps on its probe for as long as it runs, so that no other
+/// command attaches meanwhile: the broker lends one connection to all its clients, and another
+/// command's halt, resume or flash write between the session's Debug Module steps broke it (a
+/// second `arduino-cli debug` while the first one's server was still up: cmderr 4 in the middle
+/// of a flash breakpoint's page write, 2026-11-30). A command (the other gdb included) is refused
+/// at once, naming the session; a monitor's console does not attach and keeps streaming. Other
+/// commands hold it too while they run, so a gdb waits for them (`--lock-timeout`).
+/// ja: `gdb` の session が走っている間 probe に持つ hold。ブローカーは 1 本の接続を全 client に貸す
+/// ので、別のコマンドの halt / resume / flash 書き込みが session の Debug Module の手順の間に入ると
+/// 壊れた(1 回目の `arduino-cli debug` の server が残ったまま 2 回目を始め、flash breakpoint の page
+/// 書き込みの途中で cmderr 4)。ほかのコマンド(別の gdb も)はすぐ断り、session を名指す。monitor の
+/// console は attach しないので流れ続ける。ほかのコマンドも走る間は持つので、gdb はそれを待つ。
+pub(crate) struct TargetHold {
+    _lock: ch32rv_usb::DeviceLock,
+    marker: Option<std::path::PathBuf>,
+}
+
+impl Drop for TargetHold {
+    fn drop(&mut self) {
+        if let Some(m) = self.marker.take() {
+            let _ = std::fs::remove_file(m);
+        }
+    }
+}
+
+/// The probe a hold is keyed by: its unit id, or its broker's key (a WCH-Link, a serial port).
+fn hold_key(a: &OepAddr) -> String {
+    let probe = match a {
+        OepAddr::Named { place, .. } => place.unit.to_ascii_lowercase(),
+        _ => a.broker_target().map(|t| t.key()).unwrap_or_default(),
+    };
+    format!("target-{probe}")
+}
+
+/// en: Take the probe's hold for `cmd`: a `gdb` marks it as its own (its pid) for the others to
+/// name. Refused at once while a gdb session holds it; otherwise waited for up to `--lock-timeout`.
+/// ja: `cmd` の hold を取る。gdb は自分の印(pid)を置く。gdb が持っていればすぐ断り、ほかは待つ。
+pub(crate) fn take_hold(cli: &Cli, cmd: &str, a: &OepAddr) -> Result<TargetHold, ExitCode> {
+    let key = hold_key(a);
+    let marker = ch32rv_usb::runtime_dir().join(format!("{key}.gdb"));
+    let busy = |pid: &str| {
+        fail(
+            cli,
+            cmd,
+            ErrorKind::DeviceBusy,
+            format!(
+                "a gdb session (ch32rv pid {pid}) is debugging the target on this probe; nothing else may attach while it runs"
+            ),
+            Some(
+                "end that debug session first (quit GDB, or stop the debugger in the IDE); a monitor can stay open",
+            ),
+        )
+    };
+    let lock = match ch32rv_usb::DeviceLock::acquire(&key, Duration::ZERO) {
+        Ok(l) => l,
+        Err(_) => {
+            if let Ok(pid) = std::fs::read_to_string(&marker) {
+                return Err(busy(pid.trim()));
+            }
+            ch32rv_usb::DeviceLock::acquire(&key, lock_wait()).map_err(|e| {
+                // A gdb that took it meanwhile is named; anything else is a plain busy.
+                if let Ok(pid) = std::fs::read_to_string(&marker) {
+                    return busy(pid.trim());
+                }
+                fail(
+                    cli,
+                    cmd,
+                    ErrorKind::DeviceBusy,
+                    e.to_string(),
+                    Some("another ch32rv command is using the target on this probe; wait for it, or raise --lock-timeout"),
+                )
+            })?
+        }
+    };
+    let marker = (cmd == "gdb")
+        .then(|| {
+            std::fs::write(&marker, std::process::id().to_string())
+                .ok()
+                .map(|()| marker)
+        })
+        .flatten();
+    Ok(TargetHold {
+        _lock: lock,
+        marker,
+    })
+}
+
 /// [`with_attached`], optionally holding the port's NRST line through the attach (`under_reset`).
 pub(crate) fn with_attached_reset(
     cli: &Cli,
@@ -2296,6 +2387,10 @@ pub(crate) fn with_attached_reset(
     under_reset: bool,
     f: impl FnOnce(&mut Attached<'_>) -> ExitCode,
 ) -> ExitCode {
+    let _hold = match take_hold(cli, cmd, a) {
+        Ok(h) => h,
+        Err(c) => return c,
+    };
     let mut p = match connect(cli, cmd, a) {
         Ok(p) => p,
         Err(c) => return c,
