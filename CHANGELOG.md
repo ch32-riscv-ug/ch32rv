@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.42.0 - 2026-11-30
+
 - (EN) Fix: a write to a WCH-Link while a `gdb` session ran on it, and the other commands that borrow the Link from its broker (`dbg`, `erase`, `write`, `run`, `recover`, an rtt / Auto monitor), were refused only by the probe's lock ("the probe holds its lock for another session"). They now give the gdb session's refusal (exit 13, naming its pid), as over an OEP probe.
 - (JA) 修正: `gdb` の session が走っている WCH-Link への書き込み、および Link をブローカーから借りるほかのコマンド(`dbg`、`erase`、`write`、`run`、`recover`、rtt / Auto の monitor)は、probe の lock の文(「the probe holds its lock for another session」)で断られていた。今は OEP の probe と同じく gdb の session の断り(exit 13、その pid を名指す)になる。
 ## 0.41.0 - 2026-11-30
