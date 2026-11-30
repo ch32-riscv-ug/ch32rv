@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.43.0 - 2026-11-30
+
 - (EN) `arduino monitor` on Auto for a WCH-Link whose target a `gdb` session holds reads the UART at once, and its warning names the session ("reading the UART only; the debug paths did not open: a gdb session (ch32rv pid N) is debugging the target on this probe; ..."). Before, it waited `--lock-timeout` (10 s) for the Link and then said "the device is in use by another process".
 - (JA) `gdb` の session が target を持っている WCH-Link で `arduino monitor` を Auto で開くと、すぐ UART だけを読み、warning で session を名指す(「reading the UART only; the debug paths did not open: a gdb session (ch32rv pid N) is debugging the target on this probe; ...」)。以前は Link を `--lock-timeout`(10 秒)待ってから「the device is in use by another process」と言っていた。
 ## 0.42.0 - 2026-11-30
