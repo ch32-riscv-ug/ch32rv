@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.41.0 - 2026-11-30
+
 - (EN) Fix: a command that attached to a probe while a `gdb` session ran on it broke the session. The broker lends one connection to all its clients, and the other command's halt, resume or write came between the session's Debug Module steps. A second `arduino-cli debug`, started while the first one's server was still up, ended the session with "dmi operation failed (op state: cmderr 4)" in the middle of a flash breakpoint's page write on a CH32V203. While a `gdb` session runs, any other command that attaches to the same probe (another `gdb`, `flash`, `target info`, ...) is now refused at once: exit 13, naming the session's pid. A monitor's console keeps streaming. Other commands hold the same lock while they run, so a `gdb` waits for them (`--lock-timeout`).
 - (JA) 修正: `gdb` の session が走っている probe に別のコマンドが attach すると、session が壊れた。ブローカーは 1 本の接続を全 client に貸すので、別のコマンドの halt / resume / 書き込みが session の Debug Module の手順の間に入った。1 回目の server が残ったまま 2 回目の `arduino-cli debug` を始めると、CH32V203 の flash breakpoint の page 書き込みの途中で「dmi operation failed (op state: cmderr 4)」になって終わった。今は `gdb` が走っている間、同じ probe に attach するほかのコマンド(別の `gdb`、`flash`、`target info` など)をすぐ断る(exit 13、session の pid を名指す)。monitor の console は流れ続ける。ほかのコマンドも走る間は同じ lock を持つので、`gdb` はそれを待つ(`--lock-timeout`)。
 - (EN) `gdb` with no `--probe` lists only debug probes when there are several (WCH-Links in RISC-V mode and OEP probes, 1209:4F45), one line each. Before, every USB serial device was listed as an OEP probe, some of them under several names.
