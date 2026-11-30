@@ -1708,7 +1708,7 @@ fn session(client: &str, address: &str, shared: &Shared, env: &Env, slot: &OpenS
 /// 可能性がある。IDE の利用者が読むのはモニタだけなので、そこに全 target で「可能性」として出す。
 fn say_reclock(sock: &mut TcpStream, source: MonitorSource, wch_link: bool) {
     // Only a WCH-Link's attach touches the clock; an OEP probe's does not.
-    // `auto` resets the target after its attach, which undoes it.
+    // `auto` leaves it to ArduinoCore-CH32RV, whose SysTick handler puts its clock back.
     if matches!(source, MonitorSource::Uart | MonitorSource::Auto) || !wch_link {
         return;
     }

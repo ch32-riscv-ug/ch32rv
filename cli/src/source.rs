@@ -52,9 +52,6 @@ const RTT_MAX_BUF: u32 = 0x1_0000;
 const RTT_MAX_CHANNELS: u32 = 16;
 /// Scan length when the target's SRAM size is unknown (the `_SEGGER_RTT` block lives in early .bss).
 const RTT_DEFAULT_SCAN: u32 = 8 * 1024;
-/// The WCH-Link's bulk read rejects/times-out on a very large single region, so read the scan
-/// window in transfers this size (8 KiB is proven to work well within the transport timeout).
-const RTT_READ_CHUNK: u32 = 8192;
 /// Header: id[16] + max_up(4) + max_down(4); then `max_up` up descriptors, then the down ones.
 const RTT_HEADER_LEN: u32 = 24;
 /// One ring descriptor: name(+0) buffer(+4) size(+8) write_off(+12) read_off(+16) flags(+20).
@@ -271,29 +268,6 @@ impl RttTarget for Session {
     }
 }
 
-/// en: Read `len` bytes of target memory into one buffer, chunked so each transfer stays small.
-/// Stops early (returning what it has) if a later chunk fails, so a short read still lets the scan
-/// try; a failure on the first chunk is the error itself (no RAM read at all is not "no control
-/// block": a CH32H417 running a V5F build answers no memory access through core 0, 2026-11-13).
-/// ja: RAM を塊ごとに読む。途中の塊で失敗したら読めた分を返す。最初の塊の失敗はそのままエラー
-/// (何も読めないのは「control block が無い」ではない)。
-fn read_region(t: &mut impl RttTarget, base: u32, len: u32) -> Result<Vec<u8>, DmiError> {
-    let mut buf = Vec::with_capacity(len as usize);
-    let mut off = 0u32;
-    while off < len {
-        let want = RTT_READ_CHUNK.min(len - off);
-        match t.read(base + off, want) {
-            Ok(mut chunk) => {
-                buf.append(&mut chunk);
-                off += want;
-            }
-            Err(e) if off == 0 => return Err(e),
-            Err(_) => break,
-        }
-    }
-    Ok(buf)
-}
-
 /// en: Find the RTT control block in the first `scan_len` bytes of RAM (retried while the target
 /// is still starting up) and leave the hart HALTED; the caller resumes it. A block with more
 /// than one channel per direction is warned about: only channel 0 is streamed.
@@ -308,28 +282,100 @@ pub(crate) fn rtt_find(
 }
 
 /// [`rtt_find`] with `tries` scans (100 ms apart); the core runs between and after a failed one.
+/// Each scan goes in [`RttScan`] steps, so the hart stops only briefly at a time.
 pub(crate) fn rtt_find_tries(
     t: &mut impl RttTarget,
     window: RttWindow,
     warnings: &mut Vec<Warning>,
     tries: usize,
 ) -> Result<RttChannels, OpenError> {
-    let mut found = None;
     for i in 0..tries {
         if i > 0 {
             std::thread::sleep(Duration::from_millis(100));
         }
+        let mut scan = RttScan::new(window);
+        loop {
+            match scan.step(t, warnings)? {
+                ScanStep::Found(ch) => return Ok(ch),
+                ScanStep::More => {}
+                ScanStep::Done => break,
+            }
+        }
+    }
+    Err(OpenError::NoControlBlock { window })
+}
+
+/// en: How much RAM one scan step reads with the hart stopped: a few milliseconds over a
+/// WCH-Link, where a whole 64 KiB window in one stop held a running sketch for hundreds of ms
+/// (millis() jumped 685 ms on a CH32V307, 2026-11-30).
+/// ja: 走査の 1 歩で hart を止めて読む量。64 KiB を一度に読むと、走っているスケッチを数百 ms 止めた
+/// (V307 で millis() が 685 ms 飛んだ)。
+const RTT_SCAN_STEP: u32 = 2048;
+
+/// en: A scan for the RTT control block in steps: each halts the hart, reads one step of the
+/// window (plus a header and a descriptor past it, so a block across the boundary is seen
+/// whole), and lets the hart run again unless the block is there (then it stays HALTED, as
+/// [`rtt_find`] leaves it).
+/// ja: 歩みに分けた control block の走査。1 歩ごとに止めて読み、見つからなければ走らせる。
+pub(crate) struct RttScan {
+    window: RttWindow,
+    at: u32,
+}
+
+/// What one step of an [`RttScan`] found.
+pub(crate) enum ScanStep {
+    /// The control block (the hart is left halted).
+    Found(RttChannels),
+    /// Not in this step; more of the window is left.
+    More,
+    /// The whole window was read without finding it.
+    Done,
+}
+
+impl RttScan {
+    pub(crate) fn new(window: RttWindow) -> Self {
+        RttScan { window, at: 0 }
+    }
+
+    pub(crate) fn step(
+        &mut self,
+        t: &mut impl RttTarget,
+        warnings: &mut Vec<Warning>,
+    ) -> Result<ScanStep, OpenError> {
+        let w = self.window;
+        if self.at >= w.len {
+            return Ok(ScanStep::Done);
+        }
+        let len = (RTT_SCAN_STEP + RTT_HEADER_LEN + RTT_DESC_LEN).min(w.len - self.at);
         t.halt()?;
-        let snap = read_region(t, window.base, window.len)?;
+        let snap = match t.read(w.base + self.at, len) {
+            Ok(b) => b,
+            // The first read failing is an error; a later one ends the window there.
+            Err(e) if self.at == 0 => {
+                let _ = t.resume();
+                return Err(e.into());
+            }
+            Err(_) => {
+                t.resume()?;
+                self.at = w.len;
+                return Ok(ScanStep::Done);
+            }
+        };
         if let Some(h) = find_control_block(&snap) {
-            found = Some(h);
-            break;
+            return Ok(ScanStep::Found(channels_of(h, w.base + self.at, warnings)));
         }
         t.resume()?;
+        self.at += RTT_SCAN_STEP;
+        Ok(if self.at >= w.len {
+            ScanStep::Done
+        } else {
+            ScanStep::More
+        })
     }
-    let Some(h) = found else {
-        return Err(OpenError::NoControlBlock { window });
-    };
+}
+
+/// The channels of a control block found at `h.offset` from `base`.
+fn channels_of(h: RttHeader, base: u32, warnings: &mut Vec<Warning>) -> RttChannels {
     if h.max_up > 1 || h.max_down > 1 {
         warnings.push(Warning {
             code: "rtt-channels".to_owned(),
@@ -339,10 +385,10 @@ pub(crate) fn rtt_find_tries(
             ),
         });
     }
-    let base = window.base + h.offset as u32;
-    let up = base + RTT_HEADER_LEN;
+    let block = base + h.offset as u32;
+    let up = block + RTT_HEADER_LEN;
     let down = (h.max_down >= 1).then_some(up + RTT_DESC_LEN * h.max_up);
-    Ok(RttChannels { up, down })
+    RttChannels { up, down }
 }
 
 /// en: One RTT exchange: halt (unless already halted, as a semihosting stop `run` services is),

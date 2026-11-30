@@ -18,6 +18,7 @@
 //! 消える)。郵便受けは 1 つの読み手が語の形で見分ける。OEP は reset せず、方式を順に試す。
 
 use std::io::{Read, Write};
+use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 use ch32rv_contract::Warning;
@@ -109,6 +110,8 @@ struct Wch {
     /// When the RTT scan schedule started (the open, or the last restart).
     rtt_from: Instant,
     rtt_scans: usize,
+    /// The scan under way, one step per round (each stops the hart for a few ms only).
+    scan: Option<crate::source::RttScan>,
     /// dmseq restarts seen.
     restarts: u64,
     /// When DMSTATUS was last looked at for a reset.
@@ -160,6 +163,31 @@ struct Oep {
     rtt_tried: bool,
     rtt_polled: Instant,
     opened: Instant,
+    /// en: A console or RTT stream being opened on its own thread: an open attaches and an RTT
+    /// one scans RAM (seconds when no block is there), and done in the round it held the fixture
+    /// UART back (3.2 s of a CH32V203's lines came out at once, 2026-11-30).
+    /// ja: 別 thread で開いている console / RTT。開くのは attach と RAM の走査で、1 周の中でやると
+    /// fixture UART の行を止めていた(V203 で 3.2 秒分がまとめて出た)。
+    mail_pending: Option<Receiver<Option<crate::oep::ConsoleSession>>>,
+    rtt_pending: Option<Receiver<Option<crate::oep::ConsoleSession>>>,
+}
+
+/// en: Open an OEP stream on a thread of its own; the answer (None: it did not open) comes on
+/// the channel. ja: OEP の stream を別 thread で開く(開けなければ None)。
+fn open_in_background(
+    addr: &crate::oep::OepAddr,
+    wanted: crate::oep::StreamWanted,
+    chip: Option<&str>,
+    speed: Option<u32>,
+) -> Receiver<Option<crate::oep::ConsoleSession>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let addr = addr.clone();
+    let chip = chip.map(str::to_owned);
+    std::thread::spawn(move || {
+        let s = crate::oep::ConsoleSession::open(&addr, wanted, chip.as_deref(), speed).ok();
+        let _ = tx.send(s);
+    });
+    rx
 }
 
 pub(crate) struct Auto {
@@ -267,9 +295,9 @@ impl Auto {
         a
     }
 
-    /// en: A WCH-Link: its CDC (`uart`, if it has one), then attach, empty the mailbox, reset to
-    /// run. The CDC is opened first so that the sketch's first lines are not missed.
-    /// ja: WCH-Link。CDC(あれば)を先に開き、attach → 郵便受けを空に → reset して走らせる。
+    /// en: A WCH-Link: its CDC (`uart`, if it has one), then attach, empty the mailbox, and reset
+    /// only on the families whose attach overwrites a register. The CDC is opened first so that the sketch's first lines are not missed.
+    /// ja: WCH-Link。CDC(あれば)を先に開き、attach → 郵便受けを空に →(レジスタを壊す系列だけ)reset。
     pub(crate) fn open_wch(
         entry: &Entry,
         port: Option<Box<dyn SerialPort>>,
@@ -294,14 +322,31 @@ impl Auto {
             .dm()
             .dmdata_clear()
             .map_err(|e| format!("mailbox: {e}"))?;
-        // The reset undoes what the attach did (the clock, a V103 / V205 / H417 register).
-        // What the UART had before the reset is not the restarted sketch's (cleared before the
-        // reset: after it, the sketch's first byte may already be in).
+        // en: Reset only when the attach overwrote a register the running sketch cannot survive
+        // (CH32V103 s1, CH32V205 / M030 s0, CH32H417 a0): opening a monitor should not restart the
+        // sketch (it did, on every open, measured on a CH32V307: its millis() started from 0).
+        // The clock the attach may have reprogrammed is put back by ArduinoCore-CH32RV itself,
+        // within a millisecond (its SysTick handler re-runs SystemInit when the clock is not its
+        // own). What the UART had before a reset is not the restarted sketch's (cleared before
+        // it: after it, the sketch's first byte may already be in).
+        // ja: attach が走っているスケッチの耐えられないレジスタを上書きしたときだけ reset する
+        // (V103 の s1、V205 / M030 の s0、H417 の a0)。モニタを開いただけでスケッチを再起動しない
+        // (以前は毎回 reset し、V307 で millis() が 0 から始まった)。attach が変えたかもしれない
+        // クロックは、ArduinoCore-CH32RV が自分で 1 ms 以内に戻す(SysTick の割り込みが SystemInit を
+        // やり直す)。
+        let must_reset = warnings.iter().any(|w| {
+            matches!(
+                w.code.as_str(),
+                "attach-corrupts-register" | "attach-may-corrupt-register"
+            )
+        });
         let mut port = port;
-        if let Some(p) = port.as_mut() {
-            let _ = p.clear(serialport::ClearBuffer::Input);
+        if must_reset {
+            if let Some(p) = port.as_mut() {
+                let _ = p.clear(serialport::ClearBuffer::Input);
+            }
+            crate::cmd_flash::soft_reset_and_run(&mut session)?;
         }
-        crate::cmd_flash::soft_reset_and_run(&mut session)?;
         follow_running_hart(&mut session);
         let armed = arm_restart_watch(&mut session);
         // The attach's own warnings (re-clocking, corrupted registers) no longer apply.
@@ -323,6 +368,7 @@ impl Auto {
                 rtt_polled: now,
                 rtt_from: now,
                 rtt_scans: 0,
+                scan: None,
                 restarts: 0,
                 reset_checked: now,
                 armed,
@@ -364,6 +410,8 @@ impl Auto {
             rtt_tried: false,
             rtt_polled: Instant::now(),
             opened: Instant::now(),
+            mail_pending: None,
+            rtt_pending: None,
         };
         oep.mail = oep.open_mail(0).ok();
         if oep.fixture.is_none() && oep.mail.is_none() {
@@ -688,6 +736,7 @@ impl Wch {
                 self.other_run = 0;
                 self.rtt = None;
                 self.rtt_scans = 0;
+                self.scan = None;
                 self.rtt_from = Instant::now();
                 got.restarted = true;
             }
@@ -744,6 +793,7 @@ impl Wch {
                     got.restarted = true;
                     self.rtt = None;
                     self.rtt_scans = 0;
+                    self.scan = None;
                     self.rtt_from = Instant::now();
                 }
             }
@@ -751,7 +801,8 @@ impl Wch {
         // RTT: scan on schedule; poll at RTT's pace once found.
         match &mut self.rtt {
             None => {
-                if self.rtt_scans < RTT_SCANS_MS.len()
+                if self.scan.is_none()
+                    && self.rtt_scans < RTT_SCANS_MS.len()
                     && self.rtt_from.elapsed()
                         >= Duration::from_millis(RTT_SCANS_MS[self.rtt_scans])
                 {
@@ -760,18 +811,32 @@ impl Wch {
                         self.session.db(),
                         Some(self.session.attach.chip_id),
                     );
+                    self.scan = Some(crate::source::RttScan::new(window));
+                }
+                // en: One step a round: the UART and the mailbox keep flowing between steps, and
+                // the hart stops for a few ms at a time, not for the whole window.
+                // ja: 1 周に 1 歩。歩みの間も UART と mailbox は流れ、hart は数 ms ずつしか止まらない。
+                if let Some(scan) = self.scan.as_mut() {
                     let mut keep = KeepMailbox {
                         session: &mut self.session,
                         saved: None,
                     };
-                    if let Ok(ch) =
-                        crate::source::rtt_find_tries(&mut keep, window, &mut Vec::new(), 1)
-                    {
-                        self.rtt = Some(ch);
-                        self.rtt_polled = Instant::now();
+                    match scan.step(&mut keep, &mut Vec::new()) {
+                        Ok(crate::source::ScanStep::Found(ch)) => {
+                            self.rtt = Some(ch);
+                            self.rtt_polled = Instant::now();
+                            self.scan = None;
+                            // Found: the core runs on (with its mailbox put back).
+                            let _ = keep.resume();
+                        }
+                        Ok(crate::source::ScanStep::More) => {}
+                        // Not there: the step has let the core run already.
+                        Ok(crate::source::ScanStep::Done) => self.scan = None,
+                        Err(_) => {
+                            self.scan = None;
+                            let _ = keep.resume();
+                        }
                     }
-                    // Found or not, the core runs on (with its mailbox put back).
-                    let _ = keep.resume();
                     self.rearm();
                 }
             }
@@ -793,16 +858,20 @@ impl Wch {
 }
 
 impl Oep {
-    fn open_mail(&self, i: usize) -> Result<crate::oep::ConsoleSession, String> {
+    /// The mechanism [`OEP_ORDER`]'s `i`th source is.
+    fn mechanism(i: usize) -> ch32rv_oep::stream::Mechanism {
         use ch32rv_oep::stream::Mechanism;
-        let mech = match OEP_ORDER[i] {
+        match OEP_ORDER[i] {
             MonitorSource::Dmseq => Mechanism::Dmseq,
             MonitorSource::Sdi => Mechanism::Sdi,
             _ => Mechanism::Dmdata,
-        };
+        }
+    }
+
+    fn open_mail(&self, i: usize) -> Result<crate::oep::ConsoleSession, String> {
         crate::oep::ConsoleSession::open(
             &self.addr,
-            crate::oep::StreamWanted::Console(mech),
+            crate::oep::StreamWanted::Console(Self::mechanism(i)),
             self.chip.as_deref(),
             self.speed,
         )
@@ -842,22 +911,48 @@ impl Oep {
                 .checked_sub(OEP_TRY)
                 .unwrap_or_else(Instant::now);
         }
-        if !self.locked && self.since.elapsed() >= OEP_TRY {
+        // A stream opened on its own thread: taken when it is ready (its trial starts then).
+        if let Some(rx) = &self.mail_pending {
+            match rx.try_recv() {
+                Ok(m) => {
+                    self.mail = m;
+                    self.mail_pending = None;
+                    self.since = Instant::now();
+                }
+                Err(TryRecvError::Disconnected) => self.mail_pending = None,
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(rx) = &self.rtt_pending {
+            match rx.try_recv() {
+                Ok(r) => {
+                    self.rtt = r;
+                    self.rtt_pending = None;
+                }
+                Err(TryRecvError::Disconnected) => self.rtt_pending = None,
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        if !self.locked && self.mail_pending.is_none() && self.since.elapsed() >= OEP_TRY {
             // Not this one: the next mechanism (a wrong one only stays quiet).
             self.mail = None;
             self.trying = (self.trying + 1) % OEP_ORDER.len();
             self.since = Instant::now();
-            self.mail = self.open_mail(self.trying).ok();
+            self.mail_pending = Some(open_in_background(
+                &self.addr,
+                crate::oep::StreamWanted::Console(Self::mechanism(self.trying)),
+                self.chip.as_deref(),
+                self.speed,
+            ));
         }
         if !self.rtt_tried && self.opened.elapsed() >= Duration::from_millis(RTT_SCANS_MS[0]) {
             self.rtt_tried = true;
-            self.rtt = crate::oep::ConsoleSession::open(
+            self.rtt_pending = Some(open_in_background(
                 &self.addr,
                 crate::oep::StreamWanted::Rtt,
                 self.chip.as_deref(),
                 self.speed,
-            )
-            .ok();
+            ));
         }
         if let Some(r) = self.rtt.as_mut()
             && self.rtt_polled.elapsed() >= RTT_EVERY
