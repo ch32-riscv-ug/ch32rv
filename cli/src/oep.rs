@@ -1883,6 +1883,99 @@ enum Backing {
     },
 }
 
+/// en: A monitor's link to the probe through its broker, with a session open (shared).
+/// ja: monitor の probe への link(ブローカー経由)と、開いた session(相乗り)。
+fn monitor_probe(a: &OepAddr) -> Result<Probe, String> {
+    crate::cmd_arduino::mlog(format_args!("oep: linking to the broker"));
+    let mut link = match (a.broker_target(), a) {
+        (Some(t), _) => crate::broker::client_link_for(&t)?,
+        (
+            None,
+            OepAddr::Named {
+                route: Route::Broker(t),
+                ..
+            },
+        ) => open_broker_directly(t).map_err(|(_, m)| m)?,
+        (None, _) => return Err("no route".into()),
+    };
+    crate::cmd_arduino::mlog(format_args!("oep: broker link up"));
+    apply_timeout(&mut link);
+    let mut probe = Probe::connect(link).map_err(|e| e.to_string())?;
+    crate::cmd_arduino::mlog(format_args!("oep: probe connected"));
+    probe.set_share(true);
+    if let Some(place) = a.place() {
+        verify_unit(&mut probe, &place.unit)?;
+    }
+    let owner = format!("ch32rv monitor pid {}", std::process::id());
+    // A probe on TCP may still be held by another host's session - a broker on its other
+    // transport lingering after its last client, ending it seconds later: wait out its
+    // lease as the other commands do (a broker answers open itself and never refuses).
+    open_with_lock_rule(&mut probe, false, &owner, 3000).map_err(|e| e.to_string())?;
+    crate::cmd_arduino::mlog(format_args!("oep: session open"));
+    Ok(probe)
+}
+
+/// en: The target's mailbox (DATA0 / DATA1) read through the probe's riscv-dm, without halting
+/// and without answering: `auto` tells the sketch's console framing from the words a target
+/// posts, then opens the probe's console with that mechanism (instead of trying each one for
+/// seconds: a dmdata sketch's first line came 6.9 s after the open, 2026-12-01).
+/// ja: probe の riscv-dm で郵便受けを読む(止めず、答えない)。`auto` は target の置いた語の形で
+/// console の方式を決め、その方式で console を開く(方式を秒単位で順に試すと、dmdata の最初の行が
+/// 6.9 秒後だった)。
+pub(crate) struct MailboxPeek {
+    probe: Probe,
+    wire: WireKind,
+    connection: u32,
+    parts: (u16, usize, u32, ch32rv_oep::target::Offered),
+}
+
+impl MailboxPeek {
+    pub(crate) fn open(
+        a: &OepAddr,
+        chip: Option<&str>,
+        max_speed_hz: Option<u32>,
+    ) -> Result<Self, String> {
+        let mut probe = monitor_probe(a)?;
+        let place = choose_place(&mut probe, a, chip)?;
+        let wire = place.wire;
+        let at = attach_at(&mut probe, wire, place.options(false, max_speed_hz))
+            .map_err(|e| e.to_string())?;
+        check_family_text(at.wch_chip_id, chip)?;
+        let parts = OepDtm::new(&mut probe, at.connection)
+            .map_err(|e| e.to_string())?
+            .parts();
+        Ok(MailboxPeek {
+            probe,
+            wire,
+            connection: at.connection,
+            parts,
+        })
+    }
+
+    /// DATA0 and DATA1 as they are (read only).
+    pub(crate) fn words(&mut self) -> Result<(u32, u32), String> {
+        use ch32rv_dmi::DtmAccess;
+        let mut t = OepDtm::from_parts(&mut self.probe, self.connection, self.parts);
+        let d0 = t.dmi_read(0x04).map_err(|e| e.to_string())?;
+        let d1 = t.dmi_read(0x05).map_err(|e| e.to_string())?;
+        Ok((d0, d1))
+    }
+
+    /// Write DATA0 = 0 (a word no framing has, left by attach or flash, is emptied).
+    pub(crate) fn clear(&mut self) {
+        use ch32rv_dmi::DtmAccess;
+        let mut t = OepDtm::from_parts(&mut self.probe, self.connection, self.parts);
+        let _ = t.dmi_write(0x04, 0);
+    }
+}
+
+impl Drop for MailboxPeek {
+    fn drop(&mut self) {
+        let _ = detach(&mut self.probe, self.wire, self.connection);
+        let _ = self.probe.end();
+    }
+}
+
 impl ConsoleSession {
     pub(crate) fn open(
         a: &OepAddr,
@@ -1890,32 +1983,7 @@ impl ConsoleSession {
         chip: Option<&str>,
         max_speed_hz: Option<u32>,
     ) -> Result<Self, String> {
-        crate::cmd_arduino::mlog(format_args!("oep: linking to the broker"));
-        let mut link = match (a.broker_target(), a) {
-            (Some(t), _) => crate::broker::client_link_for(&t)?,
-            (
-                None,
-                OepAddr::Named {
-                    route: Route::Broker(t),
-                    ..
-                },
-            ) => open_broker_directly(t).map_err(|(_, m)| m)?,
-            (None, _) => return Err("no route".into()),
-        };
-        crate::cmd_arduino::mlog(format_args!("oep: broker link up"));
-        apply_timeout(&mut link);
-        let mut probe = Probe::connect(link).map_err(|e| e.to_string())?;
-        crate::cmd_arduino::mlog(format_args!("oep: probe connected"));
-        probe.set_share(true);
-        if let Some(place) = a.place() {
-            verify_unit(&mut probe, &place.unit)?;
-        }
-        let owner = format!("ch32rv monitor pid {}", std::process::id());
-        // A probe on TCP may still be held by another host's session - a broker on its other
-        // transport lingering after its last client, ending it seconds later: wait out its
-        // lease as the other commands do (a broker answers open itself and never refuses).
-        open_with_lock_rule(&mut probe, false, &owner, 3000).map_err(|e| e.to_string())?;
-        crate::cmd_arduino::mlog(format_args!("oep: session open"));
+        let mut probe = monitor_probe(a)?;
         let mut relink = None;
         let mut source_name = match wanted {
             StreamWanted::FixtureUart(_) => "fixture-uart",
@@ -2198,6 +2266,12 @@ impl ConsoleSession {
 
 impl Drop for ConsoleSession {
     fn drop(&mut self) {
+        // en: The stream first: the probe stops answering the mailbox when it closes, and a
+        // dmseq target then knows at once that nobody reads (it does not wait on a host that is
+        // leaving). ja: 先にストリームを閉じる(probe は郵便受けに答えるのをやめ、target はすぐ知る)。
+        if let Backing::Stream(s) = &self.stream {
+            let _ = s.close(&mut self.probe);
+        }
         if let Some((wire, conn)) = self.attached {
             let _ = detach(&mut self.probe, wire, conn);
         }

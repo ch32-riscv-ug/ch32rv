@@ -117,6 +117,9 @@ const MECHANISMS: [&str; 3] = [
 ];
 
 struct Console {
+    /// The client that opened it: it goes when that client does (core §9), so the mailbox is not
+    /// answered for a reader that has left (a target then knows at once that nobody reads).
+    owner: u64,
     src: DmiSource,
     /// The mechanism's place in [`MECHANISMS`] (1-based).
     mech: u8,
@@ -293,7 +296,7 @@ impl WchUpstream {
             f if f == oep_core::FN => self.core(c),
             FN_RVSWD | FN_SWIO => self.wire(c),
             FN_DM => self.riscv_dm(c),
-            FN_CONSOLE => self.console(c),
+            FN_CONSOLE => self.console(id, c),
             _ => rejected(reject_reasons::UNKNOWN_FUNCTION),
         }
     }
@@ -509,6 +512,7 @@ impl WchUpstream {
         if self.lent.is_some_and(|(who, _)| who == id) {
             let _ = self.reclaim();
         }
+        self.consoles.retain(|_, c| c.owner != id);
     }
 
     fn model(&self) -> &'static str {
@@ -839,7 +843,7 @@ impl WchUpstream {
         }
     }
 
-    fn console(&mut self, c: &Call) -> Reply {
+    fn console(&mut self, id_client: u64, c: &Call) -> Reply {
         let p = &c.payload;
         match c.op {
             // conn(u32) mech(u8: the place in MECHANISMS) -> stream(u32) (oep-if-console §1).
@@ -875,6 +879,7 @@ impl WchUpstream {
                 self.consoles.insert(
                     id,
                     Console {
+                        owner: id_client,
                         src,
                         mech,
                         buf: VecDeque::new(),

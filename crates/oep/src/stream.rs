@@ -374,6 +374,18 @@ impl PosStream {
     /// offer it takes no input - an error the caller reports. At most what fits max_frame
     /// (header 10, stream 4, count 2) goes in one request.
     /// ja: 入力を送る。write は任意の op で、無ければ入力を受けない(エラー)。max_frame に入る分だけ。
+    /// en: Close a console stream (oep-if-console: `close`): the probe stops answering the
+    /// target's mailbox at once, so a target learns without delay that nobody reads. A fixture
+    /// UART has no close; nothing is sent for it.
+    /// ja: console のストリームを閉じる。probe はすぐ郵便受けに答えるのをやめるので、target は
+    /// 読み手が居なくなったことを待たずに知る。fixture UART には close が無いので何もしない。
+    pub fn close(&self, p: &mut Probe) -> Result<(), OepError> {
+        let Kind::Console { func, stream } = self.kind else {
+            return Ok(());
+        };
+        check(p.call(func, console::op::CLOSE, stream.to_le_bytes().to_vec())?).map(|_| ())
+    }
+
     pub fn write(&self, p: &mut Probe, data: &[u8]) -> Result<usize, OepError> {
         let (func, mut pl) = self.head();
         let op = match self.kind {

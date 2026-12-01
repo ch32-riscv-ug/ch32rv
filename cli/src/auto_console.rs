@@ -1,21 +1,22 @@
 //! en: The `auto` monitor source: whatever the target talks on, read at once and merged into one
 //! stream - the UART group (a serial port's / a WCH-Link CDC's `uart`, an OEP probe's
-//! `fixture-uart`), one mailbox console (dmseq, sdi or dmdata, whichever the sketch uses) and RTT
-//! (when its control block is there). What the user types goes to the path the sketch's output
+//! `fixture-uart`) and one mailbox console (dmseq, sdi or dmdata, whichever the sketch uses). RTT
+//! is not looked for: on a CH32 the probe reads memory only with the hart halted, so a scan and
+//! every poll stop the sketch (7-15 ms each, measured 2026-12-01); `--source rtt` still reads it.
+//! What the user types goes to the path the sketch's output
 //! last came from (sdi carries nothing back, so then to the UART; before any output, to the
 //! UART), in order and never dropped, except at a target restart.
 //!
-//! On a WCH-Link the target is attached, its mailbox emptied and reset to run (which also undoes
-//! what the attach did to its clock and registers); one reader tells the mailbox framings apart by
-//! the word's shape. An OEP probe's target is not reset; its console mechanisms are tried in turn
+//! On a WCH-Link the target is attached and reset only on the families whose attach overwrites a
+//! register; one reader tells the mailbox framings apart by the word's shape. An OEP probe's target is not reset; its console mechanisms are tried in turn
 //! (dmseq, sdi, dmdata) until one carries data.
 //!
 //! ja: monitor の `auto`。target が使う経路を全部同時に読み、1 本にまとめる: UART 系(serial の口 /
 //! WCH-Link の CDC の uart、OEP の fixture-uart)、郵便受けの console 1 つ(dmseq / sdi / dmdata の
-//! sketch が使うもの)、RTT(control block があれば)。入力は sketch の出力が最後に来た経路へ送る
+//! sketch が使うもの)。RTT は探さない(CH32 では hart を止めないとメモリを読めず、探すのも読むのも
+//! sketch を止める。`--source rtt` では読む)。入力は sketch の出力が最後に来た経路へ送る
 //! (sdi は返せないので UART。出力の前も UART)。順を保ち、落とさない(target の再起動では捨てる)。
-//! WCH-Link は attach → 郵便受けを空に → reset して走らせる(attach のクロックとレジスタの副作用も
-//! 消える)。郵便受けは 1 つの読み手が語の形で見分ける。OEP は reset せず、方式を順に試す。
+//! WCH-Link は attach し、レジスタを壊す系列だけ reset する。郵便受けは 1 つの読み手が語の形で見分ける。OEP は reset せず、方式を順に試す。
 
 use std::io::{Read, Write};
 use std::sync::mpsc::{Receiver, TryRecvError};
@@ -28,67 +29,79 @@ use serialport::SerialPort;
 
 use crate::cmd_probe::Entry;
 use crate::session::Session;
-use crate::source::{DmiSource, RttChannels, RttTarget};
+use crate::source::DmiSource;
 
-/// en: RTT on a session whose mailbox a console is using: a memory access through the Debug Module
-/// goes through DATA0 / DATA1, so they are saved once the hart is halted and put back before it
-/// runs (measured: RTT scans and polls cut SDI and DMDATA input and output off on a CH32V307).
-/// ja: 郵便受けを console が使っている session での RTT。DM 越しのメモリの読み書きは DATA0 / DATA1
-/// を通るので、止めたら控え、走らせる前に戻す(V307 で RTT が SDI と DMDATA を切った実測)。
-struct KeepMailbox<'a> {
-    session: &'a mut Session,
-    saved: Option<(u32, u32)>,
+/// en: How long a word that fits both dmseq and dmdata may stay before it is taken as dmseq (a
+/// target waiting for an answer leaves its word; dmseq is the safer guess: answered as dmdata, a
+/// dmseq target only waits, while a dmdata target answered as dmseq stops until looked at again).
+/// ja: dmseq と dmdata の両方に合う語が変わらないとき、dmseq とみなすまでの時間。
+const AMBIGUOUS_STAYS: Duration = Duration::from_secs(1);
+
+/// en: Whether DATA0 has the dmdata frame's shape: bit 7 set and a count field (low 6 bits) of
+/// 4..=11. ja: DATA0 が dmdata のフレームの形か(bit 7 と数の欄 4..=11)。
+fn dmdata_shaped(d0: u32) -> bool {
+    d0 & 0x80 != 0 && (4..=11).contains(&(d0 & 0x3f))
 }
 
-impl RttTarget for KeepMailbox<'_> {
-    fn is_halted(&mut self) -> Result<bool, ch32rv_dmi::DmiError> {
-        self.session.is_halted()
-    }
-    fn halt(&mut self) -> Result<(), ch32rv_dmi::DmiError> {
-        self.session.halt()?;
-        if self.saved.is_none() {
-            self.saved = Some(self.session.dm().mailbox_words()?);
-        }
-        Ok(())
-    }
-    fn resume(&mut self) -> Result<(), ch32rv_dmi::DmiError> {
-        if let Some((d0, d1)) = self.saved.take() {
-            self.session.dm().set_mailbox_words(d0, d1)?;
-        }
-        self.session.resume()
-    }
-    fn read(&mut self, addr: u32, len: u32) -> Result<Vec<u8>, ch32rv_dmi::DmiError> {
-        self.session.read(addr, len)
-    }
-    fn write(&mut self, addr: u32, data: &[u8]) -> Result<(), ch32rv_dmi::DmiError> {
-        RttTarget::write(self.session, addr, data)
-    }
-}
-
-/// en: When (after the open, or a target restart) a WCH-Link target's RAM is scanned for an RTT
-/// control block, once each: a scan halts the hart, so not forever.
-/// ja: RTT の control block を探す時刻(開いた後、再起動の後)。探すと hart が止まるので数回だけ。
-const RTT_SCANS_MS: [u64; 3] = [500, 2000, 4000];
-/// How often a found RTT ring is polled (each poll halts the hart briefly).
-const RTT_EVERY: Duration = Duration::from_millis(50);
-/// en: How long an OEP console mechanism is given to carry data before the next is tried.
-/// ja: OEP の console の方式 1 つに、データが来るのを待つ時間。
-const OEP_TRY: Duration = Duration::from_secs(3);
-/// The order the mailbox consoles are tried in on an OEP probe.
-const OEP_ORDER: [MonitorSource; 3] = [
-    MonitorSource::Dmseq,
-    MonitorSource::Sdi,
-    MonitorSource::Dmdata,
-];
 /// Unknown words in a row before an unattended mailbox is emptied (what attach / flash left).
 const LEFTOVER_READS: u8 = 3;
+
+/// What one look at the mailbox says about the sketch's console framing.
+#[derive(Debug, PartialEq, Eq)]
+enum Verdict {
+    /// Not decided yet.
+    Wait,
+    /// A word no framing has (what attach / flash left) stayed: empty the mailbox.
+    Clear,
+    Found(MonitorSource),
+}
+
+/// en: Tells the mailbox framings apart from the words a target posts, without answering (one
+/// rule for a WCH-Link and an OEP probe): sdi has bit 7 clear and a count of 1..=7, dmseq passes
+/// its CRC, dmdata has a count field of 4..=11. A word that fits both dmseq and dmdata waits for
+/// the next, different word, or is taken as dmseq when it stays (see [`AMBIGUOUS_STAYS`]).
+/// ja: target の置いた語から郵便受けの framing を見分ける(答えない。WCH-Link と OEP で同じ規則)。
+#[derive(Default)]
+struct Vote {
+    ambiguous: Option<(u32, u32, Instant)>,
+    other_run: u8,
+}
+
+impl Vote {
+    fn feed(&mut self, d0: u32, d1: u32) -> Verdict {
+        let found = match ch32rv_dmi::mailbox_shape(d0, d1) {
+            MailboxShape::Empty => return Verdict::Wait,
+            MailboxShape::Sdi => MonitorSource::Sdi,
+            MailboxShape::Dmseq if dmdata_shaped(d0) => match self.ambiguous {
+                Some((a0, a1, _)) if (a0, a1) != (d0, d1) => MonitorSource::Dmseq,
+                Some((_, _, since)) if since.elapsed() >= AMBIGUOUS_STAYS => MonitorSource::Dmseq,
+                Some(_) => return Verdict::Wait,
+                None => {
+                    self.ambiguous = Some((d0, d1, Instant::now()));
+                    return Verdict::Wait;
+                }
+            },
+            MailboxShape::Dmseq => MonitorSource::Dmseq,
+            MailboxShape::Dmdata => MonitorSource::Dmdata,
+            MailboxShape::Other => {
+                self.other_run += 1;
+                if self.other_run >= LEFTOVER_READS {
+                    self.other_run = 0;
+                    return Verdict::Clear;
+                }
+                return Verdict::Wait;
+            }
+        };
+        *self = Vote::default();
+        Verdict::Found(found)
+    }
+}
 
 /// Where a byte came from / goes to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Path {
     Uart,
     Mail,
-    Rtt,
 }
 
 /// The paths behind one `auto` monitor.
@@ -103,15 +116,8 @@ struct Wch {
     session: Session,
     /// The mailbox console once its framing is known.
     mail: Option<DmiSource>,
-    /// Unknown words read in a row while no framing is known.
-    other_run: u8,
-    rtt: Option<RttChannels>,
-    rtt_polled: Instant,
-    /// When the RTT scan schedule started (the open, or the last restart).
-    rtt_from: Instant,
-    rtt_scans: usize,
-    /// The scan under way, one step per round (each stops the hart for a few ms only).
-    scan: Option<crate::source::RttScan>,
+    /// The framing being told apart while none is known.
+    vote: Vote,
     /// dmseq restarts seen.
     restarts: u64,
     /// When DMSTATUS was last looked at for a reset.
@@ -152,42 +158,70 @@ struct Oep {
     chip: Option<String>,
     speed: Option<u32>,
     fixture: Option<crate::oep::ConsoleSession>,
-    /// The mechanism on trial (an index into [`OEP_ORDER`]) and its stream.
-    mail: Option<crate::oep::ConsoleSession>,
-    trying: usize,
-    since: Instant,
-    locked: bool,
-    /// When the decided console last carried data.
+    /// The console, once the framing is known, and which one it is.
+    mail: Option<(crate::oep::ConsoleSession, MonitorSource)>,
+    /// When the console last carried data.
     heard: Instant,
-    rtt: Option<crate::oep::ConsoleSession>,
-    rtt_tried: bool,
-    rtt_polled: Instant,
-    opened: Instant,
-    /// en: A console or RTT stream being opened on its own thread: an open attaches and an RTT
-    /// one scans RAM (seconds when no block is there), and done in the round it held the fixture
-    /// UART back (3.2 s of a CH32V203's lines came out at once, 2026-11-30).
-    /// ja: 別 thread で開いている console / RTT。開くのは attach と RAM の走査で、1 周の中でやると
-    /// fixture UART の行を止めていた(V203 で 3.2 秒分がまとめて出た)。
-    mail_pending: Option<Receiver<Option<crate::oep::ConsoleSession>>>,
-    rtt_pending: Option<Receiver<Option<crate::oep::ConsoleSession>>>,
+    /// en: The framing being told apart on a thread of its own (reading the mailbox, then
+    /// opening the console): done in the round, an open held the fixture UART back (3.2 s of a
+    /// CH32V203's lines came out at once, 2026-11-30). ja: 別 thread で見分けて console を開く。
+    finding: Option<Finding>,
 }
 
-/// en: Open an OEP stream on a thread of its own; the answer (None: it did not open) comes on
-/// the channel. ja: OEP の stream を別 thread で開く(開けなければ None)。
-fn open_in_background(
-    addr: &crate::oep::OepAddr,
-    wanted: crate::oep::StreamWanted,
-    chip: Option<&str>,
-    speed: Option<u32>,
-) -> Receiver<Option<crate::oep::ConsoleSession>> {
+/// A framing being told apart: its answer, and the flag that stops it.
+struct Finding {
+    rx: Receiver<Result<(crate::oep::ConsoleSession, MonitorSource), String>>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Drop for Finding {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// en: Read the target's mailbox through the probe until the framing is known (see [`Vote`]),
+/// then open the probe's console with it, on a thread of its own.
+/// ja: 郵便受けを読んで framing を決め(別 thread)、その方式で console を開く。
+fn find_console(addr: &crate::oep::OepAddr, chip: Option<&str>, speed: Option<u32>) -> Finding {
+    use std::sync::atomic::{AtomicBool, Ordering};
     let (tx, rx) = std::sync::mpsc::channel();
+    let stop = std::sync::Arc::new(AtomicBool::new(false));
+    let flag = stop.clone();
     let addr = addr.clone();
     let chip = chip.map(str::to_owned);
     std::thread::spawn(move || {
-        let s = crate::oep::ConsoleSession::open(&addr, wanted, chip.as_deref(), speed).ok();
-        let _ = tx.send(s);
+        let found = (|| {
+            let mut peek = crate::oep::MailboxPeek::open(&addr, chip.as_deref(), speed)?;
+            let mut vote = Vote::default();
+            let source = loop {
+                if flag.load(Ordering::Relaxed) {
+                    return Err("stopped".to_owned());
+                }
+                let (d0, d1) = peek.words()?;
+                match vote.feed(d0, d1) {
+                    Verdict::Found(src) => break src,
+                    Verdict::Clear => peek.clear(),
+                    Verdict::Wait => std::thread::sleep(Duration::from_millis(5)),
+                }
+            };
+            drop(peek);
+            let mech = match source {
+                MonitorSource::Sdi => ch32rv_oep::stream::Mechanism::Sdi,
+                MonitorSource::Dmdata => ch32rv_oep::stream::Mechanism::Dmdata,
+                _ => ch32rv_oep::stream::Mechanism::Dmseq,
+            };
+            let s = crate::oep::ConsoleSession::open(
+                &addr,
+                crate::oep::StreamWanted::Console(mech),
+                chip.as_deref(),
+                speed,
+            )?;
+            Ok((s, source))
+        })();
+        let _ = tx.send(found);
     });
-    rx
+    Finding { rx, stop }
 }
 
 pub(crate) struct Auto {
@@ -197,7 +231,6 @@ pub(crate) struct Auto {
     last: Option<Path>,
     q_uart: Vec<u8>,
     q_mail: Vec<u8>,
-    q_rtt: Vec<u8>,
     /// The status line last said.
     said: String,
     /// Lines for the user, given out with the next poll.
@@ -205,8 +238,8 @@ pub(crate) struct Auto {
     /// The path that gave out the last bytes, and whether they ended a line.
     out_path: Option<usize>,
     at_line_start: bool,
-    /// Each path's output, merged a line at a time (uart, mailbox, rtt).
-    lines: [Lines; 3],
+    /// Each path's output, merged a line at a time (uart, mailbox).
+    lines: [Lines; 2],
     pub(crate) warnings: Vec<Warning>,
 }
 
@@ -305,6 +338,25 @@ impl Auto {
         lock_timeout: Duration,
         chip: Option<&str>,
     ) -> Result<Self, String> {
+        // en: What the LinkE kept while nobody read its CDC is not the sketch's output now: lines
+        // of a sketch written over earlier, and bytes of the flash's boot came out at the open
+        // ("gap 9 loops 1261078 alive 1" of the sketch before, "H\u{fffd}A\u{fffd}", CH32V307,
+        // 2026-12-01; the reset on every open used to hide it). A change of line rate makes the
+        // LinkE drop what it holds (see `monitor sdi off`); the OS's buffer is emptied after it.
+        // ja: 誰も CDC を読んでいない間に LinkE が溜めた分は、今の sketch の出力ではない(前の
+        // sketch の行や書き込み時のバイトが開いた直後に出た)。line rate を一度変えると LinkE は
+        // 溜めた分を捨てる。そのあと OS の buffer も空にする。
+        let mut port = port;
+        if let Some(p) = port.as_mut()
+            && let Ok(baud) = p.baud_rate()
+        {
+            let other = if baud == 9600 { 115_200 } else { 9600 };
+            if p.set_baud_rate(other).is_ok() {
+                std::thread::sleep(Duration::from_millis(50));
+                let _ = p.set_baud_rate(baud);
+            }
+            let _ = p.clear(serialport::ClearBuffer::Input);
+        }
         let mut warnings = Vec::new();
         let mut session = Session::attach(
             entry,
@@ -316,12 +368,25 @@ impl Auto {
             &mut warnings,
         )
         .map_err(|e| format!("attach: {}", e.with_fix()))?;
-        // A word attach left in DATA0 would keep an SDI_Printf target waiting and make a dmdata
-        // target read input nobody typed; 0 is silence to all three framings.
-        session
+        // en: A word attach left in DATA0 would keep an SDI_Printf target waiting and make a dmdata
+        // target read input nobody typed; 0 is silence to all three framings. A frame the running
+        // sketch has posted is left for the reader: cleared, a dmseq frame came out again with a
+        // piece of the line before it ("gap gap 1 ...", CH32V307, 2026-12-01).
+        // ja: attach が DATA0 に残した語は消す(0 はどの framing にも無音)。走っているスケッチが置いた
+        // フレームは読み手に残す(消すと dmseq で前の行のかけらが付いた)。
+        let (d0, d1) = session
             .dm()
-            .dmdata_clear()
+            .mailbox_words()
             .map_err(|e| format!("mailbox: {e}"))?;
+        if matches!(
+            ch32rv_dmi::mailbox_shape(d0, d1),
+            ch32rv_dmi::MailboxShape::Other
+        ) {
+            session
+                .dm()
+                .dmdata_clear()
+                .map_err(|e| format!("mailbox: {e}"))?;
+        }
         // en: Reset only when the attach overwrote a register the running sketch cannot survive
         // (CH32V103 s1, CH32V205 / M030 s0, CH32H417 a0): opening a monitor should not restart the
         // sketch (it did, on every open, measured on a CH32V307: its millis() started from 0).
@@ -340,7 +405,6 @@ impl Auto {
                 "attach-corrupts-register" | "attach-may-corrupt-register"
             )
         });
-        let mut port = port;
         if must_reset {
             if let Some(p) = port.as_mut() {
                 let _ = p.clear(serialport::ClearBuffer::Input);
@@ -363,12 +427,7 @@ impl Auto {
             Kind::Wch(Box::new(Wch {
                 session,
                 mail: None,
-                other_run: 0,
-                rtt: None,
-                rtt_polled: now,
-                rtt_from: now,
-                rtt_scans: 0,
-                scan: None,
+                vote: Vote::default(),
                 restarts: 0,
                 reset_checked: now,
                 armed,
@@ -380,9 +439,11 @@ impl Auto {
         Ok(a)
     }
 
-    /// en: An OEP probe: its fixture UART when the port's labels give one, and the console
-    /// mechanisms in turn. The target is not reset (an OEP attach changes nothing on it).
-    /// ja: OEP の probe。口のラベルに rx/tx があれば fixture の UART、console の方式は順に試す。
+    /// en: An OEP probe: its fixture UART when the port's labels give one, and the console whose
+    /// framing the mailbox shows (read without answering, then opened). The target is not reset
+    /// (an OEP attach changes nothing on it).
+    /// ja: OEP の probe。口のラベルに rx/tx があれば fixture の UART、console は郵便受けの形で方式を
+    /// 決めて開く(読むだけで答えない)。reset しない。
     pub(crate) fn open_oep(
         addr: &crate::oep::OepAddr,
         chip: Option<&str>,
@@ -396,28 +457,15 @@ impl Auto {
             speed,
         )
         .ok();
-        let mut oep = Oep {
+        let oep = Oep {
             addr: addr.clone(),
             chip: chip.map(str::to_owned),
             speed,
             fixture,
             mail: None,
-            trying: 0,
-            since: Instant::now(),
-            locked: false,
             heard: Instant::now(),
-            rtt: None,
-            rtt_tried: false,
-            rtt_polled: Instant::now(),
-            opened: Instant::now(),
-            mail_pending: None,
-            rtt_pending: None,
+            finding: Some(find_console(addr, chip, speed)),
         };
-        oep.mail = oep.open_mail(0).ok();
-        if oep.fixture.is_none() && oep.mail.is_none() {
-            // Neither path opens: say why the console does not.
-            oep.open_mail(0)?;
-        }
         let mut a = Auto::new(Kind::Oep(Box::new(oep)), None);
         a.say();
         Ok(a)
@@ -430,7 +478,6 @@ impl Auto {
             last: None,
             q_uart: Vec::new(),
             q_mail: Vec::new(),
-            q_rtt: Vec::new(),
             said: String::new(),
             notes: Vec::new(),
             lines: Default::default(),
@@ -455,25 +502,14 @@ impl Auto {
                     Some(m) => parts.push(m.name().to_owned()),
                     None => looking.push("dmseq / sdi / dmdata"),
                 }
-                if w.rtt.is_some() {
-                    parts.push("rtt".to_owned());
-                } else if w.rtt_scans < RTT_SCANS_MS.len() {
-                    looking.push("rtt");
-                }
             }
             Kind::Oep(o) => {
                 if o.fixture.is_some() {
                     parts.push("fixture-uart".to_owned());
                 }
-                if o.locked {
-                    parts.push(OEP_ORDER[o.trying].as_str().to_owned());
-                } else {
-                    looking.push("dmseq / sdi / dmdata");
-                }
-                if o.rtt.is_some() {
-                    parts.push("rtt".to_owned());
-                } else if !o.rtt_tried {
-                    looking.push("rtt");
+                match &o.mail {
+                    Some((_, src)) => parts.push(src.as_str().to_owned()),
+                    None => looking.push("dmseq / sdi / dmdata"),
                 }
             }
         }
@@ -512,7 +548,6 @@ impl Auto {
         }
         let q = match self.last {
             Some(Path::Mail) => &mut self.q_mail,
-            Some(Path::Rtt) => &mut self.q_rtt,
             Some(Path::Uart) | None => &mut self.q_uart,
         };
         q.extend_from_slice(data);
@@ -522,7 +557,6 @@ impl Auto {
     fn restarted(&mut self) {
         self.q_uart.clear();
         self.q_mail.clear();
-        self.q_rtt.clear();
         self.last = None;
     }
 
@@ -573,14 +607,13 @@ impl Auto {
         let round = Instant::now();
         let got = match &mut self.kind {
             Kind::Uart => Got::default(),
-            Kind::Wch(w) => w.poll(&mut self.q_mail, &mut self.q_rtt)?,
-            Kind::Oep(o) => o.poll(&mut self.q_uart, &mut self.q_mail, &mut self.q_rtt)?,
+            Kind::Wch(w) => w.poll(&mut self.q_mail)?,
+            Kind::Oep(o) => o.poll(&mut self.q_uart, &mut self.q_mail)?,
         };
-        // en: A long round (an RTT scan halts the hart for hundreds of ms) is time in which no
-        // path could grow its line: it does not count toward a held line's wait (measured: a
-        // DMDATA and an SDI line were cut by a UART one right after a scan on a CH32V307).
-        // ja: 長い 1 周(RTT の走査は hart を数百 ms 止める)の間は、どの経路も行を伸ばせない。その分は
-        // 持っている行の待ちに数えない(V307 で走査の直後に DMDATA と SDI の行が UART の行に割られた)。
+        // en: A long round (a slow transfer) is time in which no path could grow its line: it
+        // does not count toward a held line's wait (measured: a DMDATA and an SDI line were cut by
+        // a UART one right after a long round on a CH32V307).
+        // ja: 長い 1 周の間は、どの経路も行を伸ばせない。その分は持っている行の待ちに数えない。
         let took = round.elapsed();
         if took >= Duration::from_millis(20) {
             for l in &mut self.lines {
@@ -590,11 +623,7 @@ impl Auto {
         if got.restarted {
             self.restarted();
         }
-        for (path, bytes) in [
-            (Path::Uart, got.uart),
-            (Path::Mail, got.mail),
-            (Path::Rtt, got.rtt),
-        ] {
+        for (path, bytes) in [(Path::Uart, got.uart), (Path::Mail, got.mail)] {
             let merged = if path == Path::Uart {
                 // The WCH-Link's CDC and an OEP fixture UART are one path.
                 from_uart.extend_from_slice(&bytes);
@@ -617,12 +646,8 @@ impl Auto {
         // en: With no UART to send to (an OEP port without rx / tx labels, a Link without a CDC),
         // what was typed before any output waits for the first path that can take it.
         // ja: UART が無いとき、出力の前に打った分は、受け取れる最初の経路を待つ。
-        if !self.has_uart() && !self.q_uart.is_empty() {
-            match self.last {
-                Some(Path::Mail) => self.q_mail.append(&mut self.q_uart),
-                Some(Path::Rtt) => self.q_rtt.append(&mut self.q_uart),
-                _ => {}
-            }
+        if !self.has_uart() && !self.q_uart.is_empty() && self.last == Some(Path::Mail) {
+            self.q_mail.append(&mut self.q_uart);
         }
         for (code, msg) in got.notices {
             self.notes.extend(note(&format!("{code}: {msg}")));
@@ -672,7 +697,6 @@ struct Got {
     uart: Vec<u8>,
     mail: Vec<u8>,
     mail_is_sdi: bool,
-    rtt: Vec<u8>,
     restarted: bool,
     notices: Vec<(&'static str, String)>,
 }
@@ -693,26 +717,12 @@ fn follow_running_hart(session: &mut Session) {
 }
 
 impl Wch {
-    /// en: After our own halt and resume (RTT), which may leave `allresumeack` clear (measured: a
-    /// scan made it fall, read as a restart): set it again so that only a real reset clears it.
-    /// ja: こちらの halt と resume(RTT)の後。`allresumeack` が落ちていたら立て直す(走査で落ちて、
-    /// 再起動と取り違えた実測)。
-    fn rearm(&mut self) {
-        let set = self
-            .session
-            .dm()
-            .dmstatus()
-            .is_ok_and(|s| s & ALLRESUMEACK != 0);
-        self.armed = set || arm_restart_watch(&mut self.session);
-    }
-
-    fn poll(&mut self, q_mail: &mut Vec<u8>, q_rtt: &mut Vec<u8>) -> Result<Got, String> {
+    fn poll(&mut self, q_mail: &mut Vec<u8>) -> Result<Got, String> {
         let mut got = Got::default();
         // en: A reset of any kind (the sketch restarting itself, the board's button) latches
-        // `anyhavereset`: the sketch may now use another console, so it is decided again, RTT is
-        // looked for again, and what was typed and not sent is dropped.
-        // ja: どんな reset でも `anyhavereset` が立つ。console を決め直し、RTT を探し直し、送って
-        // いない入力を捨てる。
+        // `anyhavereset`: the sketch may now use another console, so it is decided again, and what
+        // was typed and not sent is dropped.
+        // ja: どんな reset でも `anyhavereset` が立つ。console を決め直し、送っていない入力を捨てる。
         if self.reset_checked.elapsed() >= RESET_CHECK {
             self.reset_checked = Instant::now();
             let status = self
@@ -733,11 +743,7 @@ impl Wch {
                 follow_running_hart(&mut self.session);
                 self.armed = arm_restart_watch(&mut self.session);
                 self.mail = None;
-                self.other_run = 0;
-                self.rtt = None;
-                self.rtt_scans = 0;
-                self.scan = None;
-                self.rtt_from = Instant::now();
+                self.vote = Vote::default();
                 got.restarted = true;
             }
         }
@@ -748,23 +754,16 @@ impl Wch {
                     .dm()
                     .mailbox_words()
                     .map_err(|e| format!("mailbox: {e}"))?;
-                let source = match ch32rv_dmi::mailbox_shape(d0, d1) {
-                    MailboxShape::Empty => None,
-                    MailboxShape::Sdi => Some(MonitorSource::Sdi),
-                    MailboxShape::Dmseq => Some(MonitorSource::Dmseq),
-                    MailboxShape::Dmdata => Some(MonitorSource::Dmdata),
-                    MailboxShape::Other => {
-                        self.other_run += 1;
-                        if self.other_run >= LEFTOVER_READS {
-                            self.other_run = 0;
-                            // Clears only a word that is no framing's.
-                            let _ = self.session.dm().sdi_prepare();
-                        }
+                let source = match self.vote.feed(d0, d1) {
+                    Verdict::Found(src) => Some(src),
+                    Verdict::Clear => {
+                        // Clears only a word that is no framing's.
+                        let _ = self.session.dm().sdi_prepare();
                         None
                     }
+                    Verdict::Wait => None,
                 };
                 if let Some(source) = source {
-                    self.other_run = 0;
                     // dmdata: no clearing here (the frame just seen is the sketch's output).
                     self.mail = Some(if source == MonitorSource::Dmdata {
                         DmiSource::Dmdata
@@ -791,65 +790,6 @@ impl Wch {
                 } else if m.restarts() > self.restarts {
                     self.restarts = m.restarts();
                     got.restarted = true;
-                    self.rtt = None;
-                    self.rtt_scans = 0;
-                    self.scan = None;
-                    self.rtt_from = Instant::now();
-                }
-            }
-        }
-        // RTT: scan on schedule; poll at RTT's pace once found.
-        match &mut self.rtt {
-            None => {
-                if self.scan.is_none()
-                    && self.rtt_scans < RTT_SCANS_MS.len()
-                    && self.rtt_from.elapsed()
-                        >= Duration::from_millis(RTT_SCANS_MS[self.rtt_scans])
-                {
-                    self.rtt_scans += 1;
-                    let window = crate::source::rtt_window_in(
-                        self.session.db(),
-                        Some(self.session.attach.chip_id),
-                    );
-                    self.scan = Some(crate::source::RttScan::new(window));
-                }
-                // en: One step a round: the UART and the mailbox keep flowing between steps, and
-                // the hart stops for a few ms at a time, not for the whole window.
-                // ja: 1 周に 1 歩。歩みの間も UART と mailbox は流れ、hart は数 ms ずつしか止まらない。
-                if let Some(scan) = self.scan.as_mut() {
-                    let mut keep = KeepMailbox {
-                        session: &mut self.session,
-                        saved: None,
-                    };
-                    match scan.step(&mut keep, &mut Vec::new()) {
-                        Ok(crate::source::ScanStep::Found(ch)) => {
-                            self.rtt = Some(ch);
-                            self.rtt_polled = Instant::now();
-                            self.scan = None;
-                            // Found: the core runs on (with its mailbox put back).
-                            let _ = keep.resume();
-                        }
-                        Ok(crate::source::ScanStep::More) => {}
-                        // Not there: the step has let the core run already.
-                        Ok(crate::source::ScanStep::Done) => self.scan = None,
-                        Err(_) => {
-                            self.scan = None;
-                            let _ = keep.resume();
-                        }
-                    }
-                    self.rearm();
-                }
-            }
-            Some(ch) => {
-                if self.rtt_polled.elapsed() >= RTT_EVERY {
-                    self.rtt_polled = Instant::now();
-                    let mut keep = KeepMailbox {
-                        session: &mut self.session,
-                        saved: None,
-                    };
-                    got.rtt = crate::source::rtt_poll(&mut keep, *ch, q_rtt)
-                        .map_err(|e| format!("rtt failed: {e}"))?;
-                    self.rearm();
                 }
             }
         }
@@ -858,31 +798,7 @@ impl Wch {
 }
 
 impl Oep {
-    /// The mechanism [`OEP_ORDER`]'s `i`th source is.
-    fn mechanism(i: usize) -> ch32rv_oep::stream::Mechanism {
-        use ch32rv_oep::stream::Mechanism;
-        match OEP_ORDER[i] {
-            MonitorSource::Dmseq => Mechanism::Dmseq,
-            MonitorSource::Sdi => Mechanism::Sdi,
-            _ => Mechanism::Dmdata,
-        }
-    }
-
-    fn open_mail(&self, i: usize) -> Result<crate::oep::ConsoleSession, String> {
-        crate::oep::ConsoleSession::open(
-            &self.addr,
-            crate::oep::StreamWanted::Console(Self::mechanism(i)),
-            self.chip.as_deref(),
-            self.speed,
-        )
-    }
-
-    fn poll(
-        &mut self,
-        q_uart: &mut Vec<u8>,
-        q_mail: &mut Vec<u8>,
-        q_rtt: &mut Vec<u8>,
-    ) -> Result<Got, String> {
+    fn poll(&mut self, q_uart: &mut Vec<u8>, q_mail: &mut Vec<u8>) -> Result<Got, String> {
         let mut got = Got::default();
         if let Some(f) = self.fixture.as_mut() {
             if !q_uart.is_empty() {
@@ -891,80 +807,99 @@ impl Oep {
             }
             got.uart = f.poll()?;
         }
-        let is_sdi = OEP_ORDER[self.trying] == MonitorSource::Sdi;
-        if let Some(m) = self.mail.as_mut() {
-            if self.locked && !is_sdi && !q_mail.is_empty() {
+        if let Some(f) = &self.finding {
+            match f.rx.try_recv() {
+                Ok(Ok(found)) => {
+                    self.mail = Some(found);
+                    self.heard = Instant::now();
+                    self.finding = None;
+                }
+                Ok(Err(e)) => {
+                    got.notices.push(("console-not-found", e));
+                    self.finding = None;
+                }
+                Err(TryRecvError::Disconnected) => self.finding = None,
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        if let Some((m, src)) = self.mail.as_mut() {
+            let is_sdi = *src == MonitorSource::Sdi;
+            if !is_sdi && !q_mail.is_empty() {
                 let n = m.write(q_mail)?;
                 q_mail.drain(..n.min(q_mail.len()));
             }
             got.mail = m.poll()?;
             got.mail_is_sdi = is_sdi;
             if !got.mail.is_empty() {
-                self.locked = true;
                 self.heard = Instant::now();
             }
         }
-        if self.locked && self.heard.elapsed() >= OEP_QUIET {
+        if self.mail.is_some() && self.heard.elapsed() >= OEP_QUIET {
             // Silent too long: the sketch may have restarted with another console.
-            self.locked = false;
-            self.since = Instant::now()
-                .checked_sub(OEP_TRY)
-                .unwrap_or_else(Instant::now);
-        }
-        // A stream opened on its own thread: taken when it is ready (its trial starts then).
-        if let Some(rx) = &self.mail_pending {
-            match rx.try_recv() {
-                Ok(m) => {
-                    self.mail = m;
-                    self.mail_pending = None;
-                    self.since = Instant::now();
-                }
-                Err(TryRecvError::Disconnected) => self.mail_pending = None,
-                Err(TryRecvError::Empty) => {}
-            }
-        }
-        if let Some(rx) = &self.rtt_pending {
-            match rx.try_recv() {
-                Ok(r) => {
-                    self.rtt = r;
-                    self.rtt_pending = None;
-                }
-                Err(TryRecvError::Disconnected) => self.rtt_pending = None,
-                Err(TryRecvError::Empty) => {}
-            }
-        }
-        if !self.locked && self.mail_pending.is_none() && self.since.elapsed() >= OEP_TRY {
-            // Not this one: the next mechanism (a wrong one only stays quiet).
             self.mail = None;
-            self.trying = (self.trying + 1) % OEP_ORDER.len();
-            self.since = Instant::now();
-            self.mail_pending = Some(open_in_background(
-                &self.addr,
-                crate::oep::StreamWanted::Console(Self::mechanism(self.trying)),
-                self.chip.as_deref(),
-                self.speed,
-            ));
-        }
-        if !self.rtt_tried && self.opened.elapsed() >= Duration::from_millis(RTT_SCANS_MS[0]) {
-            self.rtt_tried = true;
-            self.rtt_pending = Some(open_in_background(
-                &self.addr,
-                crate::oep::StreamWanted::Rtt,
-                self.chip.as_deref(),
-                self.speed,
-            ));
-        }
-        if let Some(r) = self.rtt.as_mut()
-            && self.rtt_polled.elapsed() >= RTT_EVERY
-        {
-            // Each RTT poll halts the hart briefly: RTT's pace.
-            self.rtt_polled = Instant::now();
-            if !q_rtt.is_empty() {
-                let n = r.write(q_rtt)?;
-                q_rtt.drain(..n.min(q_rtt.len()));
-            }
-            got.rtt = r.poll()?;
+            self.finding = Some(find_console(&self.addr, self.chip.as_deref(), self.speed));
         }
         Ok(got)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A dmseq target word (S / A / SYN as given), with its CRC.
+    fn dmseq_word(status: u8, payload: &[u8]) -> (u32, u32) {
+        let mut b = [0u8; 8];
+        b[0] = 0x80 | status | payload.len() as u8;
+        b[1..1 + payload.len()].copy_from_slice(payload);
+        b[1 + payload.len()] = ch32rv_dmi::dmseq::crc8(&b[..1 + payload.len()]);
+        (
+            u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+            u32::from_le_bytes([b[4], b[5], b[6], b[7]]),
+        )
+    }
+
+    #[test]
+    fn each_framing_is_told_from_one_word() {
+        assert_eq!(
+            Vote::default().feed(0x0063_6202, 0),
+            Verdict::Found(MonitorSource::Sdi)
+        );
+        // An empty SYN frame (S = 0, A = 1): bit 3 and bit 4 set, so not dmdata-shaped.
+        let (d0, d1) = dmseq_word(0x18, &[]);
+        assert_eq!(
+            Vote::default().feed(d0, d1),
+            Verdict::Found(MonitorSource::Dmseq)
+        );
+        // dmdata's empty invitation.
+        assert_eq!(
+            Vote::default().feed(0x84, 0),
+            Verdict::Found(MonitorSource::Dmdata)
+        );
+        assert_eq!(Vote::default().feed(0, 0), Verdict::Wait);
+    }
+
+    #[test]
+    fn a_word_fitting_dmseq_and_dmdata_waits_for_the_next() {
+        // S = A = SYN = 0 and N = 4: a valid dmseq frame whose low 6 bits read as a dmdata count.
+        let (d0, d1) = dmseq_word(0, b"tick");
+        assert!(dmdata_shaped(d0));
+        let mut v = Vote::default();
+        assert_eq!(v.feed(d0, d1), Verdict::Wait);
+        assert_eq!(
+            v.feed(d0, d1),
+            Verdict::Wait,
+            "the same word decides nothing"
+        );
+        let (e0, e1) = dmseq_word(0x20, b" 1");
+        assert_eq!(v.feed(e0, e1), Verdict::Found(MonitorSource::Dmseq));
+    }
+
+    #[test]
+    fn a_leftover_word_is_cleared_after_three_reads() {
+        let mut v = Vote::default();
+        assert_eq!(v.feed(0xe339_e339, 0x1fff_f7f0), Verdict::Wait);
+        assert_eq!(v.feed(0xe339_e339, 0x1fff_f7f0), Verdict::Wait);
+        assert_eq!(v.feed(0xe339_e339, 0x1fff_f7f0), Verdict::Clear);
     }
 }

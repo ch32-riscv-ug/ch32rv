@@ -81,10 +81,12 @@ pub struct DmSeqPoll {
     pub sent: usize,
     /// A valid frame was read (new or duplicate). False for "nothing there" and for a bad word.
     pub frame: bool,
-    /// en: The target had stopped waiting for an answer, so output written in the meantime was
-    /// dropped. Reported once per episode (see [`DmSeq::react`]). ja: target が答えを待つのを
-    /// やめていた = その間の出力は捨てられている。1 episode に 1 回だけ立つ。
-    pub timed_out: bool,
+    /// en: The accepted frame has bit 6 (D) set: the target dropped bytes before it (no host was
+    /// answering, or the attach overwrote its frame), so its payload does not continue what came
+    /// before. Prototype of the dmseq revision (2026-12-01); bit 6 was TO.
+    /// ja: 受理したフレームの bit 6(D)が 1: その前に target が byte を捨てた(答える host が居な
+    /// かった、attach がフレームを上書きした)ので、前の続きではない。dmseq の改訂の試作。
+    pub discontinuity: bool,
 }
 
 /// en: One host-side dmseq session. A session starts unsynced; **a host that resets the target
@@ -106,8 +108,6 @@ pub struct DmSeq {
     pending: Vec<u8>,
     /// Consecutive invalid reads (the rule-1 deadlock breaker fires at three).
     bad_run: u8,
-    /// A TO frame has been reported; cleared by the first frame without TO.
-    to_reported: bool,
     /// Consecutive reads, unsynced, of a probe's leftover all-ones word (see `dmseq_poll`).
     leftover_run: u8,
     /// Frames discarded as duplicates (diagnostics).
@@ -166,7 +166,7 @@ impl DmSeq {
         let s = b[0] & BIT_S != 0;
         let a = b[0] & BIT_A != 0;
         let syn = b[0] & BIT_SYN != 0;
-        let timed_out = b[0] & BIT_TO != 0;
+        let dropped_before = b[0] & BIT_TO != 0;
 
         // Rule 2: a reposted SYN frame is a duplicate like any other - resyncing on every SYN
         // frame is what delivered its payload twice before this rule existed.
@@ -183,8 +183,10 @@ impl DmSeq {
         }
         // Rule 4.
         let mut received = Vec::new();
+        let mut discontinuity = false;
         if s != self.last_s {
             received.extend_from_slice(&b[1..1 + n]);
+            discontinuity = dropped_before;
             self.last_s = s;
             self.last_syn = syn;
         } else {
@@ -200,10 +202,6 @@ impl DmSeq {
             sent = host_input.len().min(MAX_HOST_PAYLOAD);
             self.pending.extend_from_slice(&host_input[..sent]);
         }
-        // Report a timeout once per episode: a latched target keeps its TO frame posted, so the
-        // same one can be read repeatedly, and the user needs the warning once, not per poll.
-        let report_to = timed_out && !self.to_reported;
-        self.to_reported = timed_out;
         let word = self.answer(s, &self.pending.clone());
         (
             Some(word),
@@ -211,7 +209,7 @@ impl DmSeq {
                 received,
                 sent,
                 frame: true,
-                timed_out: report_to,
+                discontinuity,
             },
         )
     }
@@ -494,27 +492,23 @@ mod tests {
         }
     }
 
-    /// A TO frame is an ordinary frame; the warning is raised once per episode, not per poll.
+    /// A D frame is an ordinary frame; the break is reported for the accepted frame only, not
+    /// for its reposts.
     #[test]
-    fn timeout_is_reported_once_per_episode() {
+    fn a_discontinuity_is_reported_with_its_frame() {
         let mut st = DmSeq::new();
-        let f = frame(false, true, false, true, b"lost");
+        let f = frame(false, true, false, true, b"new");
         let (_, poll) = st.react(&f, b"");
-        assert_eq!(
-            poll.received, b"lost",
-            "a TO frame still carries its payload"
-        );
-        assert!(poll.timed_out);
+        assert_eq!(poll.received, b"new", "a D frame still carries its payload");
+        assert!(poll.discontinuity);
         assert!(
-            !st.react(&f, b"").1.timed_out,
-            "the repost does not warn again"
+            !st.react(&f, b"").1.discontinuity,
+            "the repost is a duplicate"
         );
-        // A frame without TO ends the episode, so the next one warns again.
-        st.react(&frame(true, true, false, false, b"ok"), b"");
         assert!(
-            st.react(&frame(false, true, false, true, b"x"), b"")
+            !st.react(&frame(true, true, false, false, b"ok"), b"")
                 .1
-                .timed_out
+                .discontinuity
         );
     }
 

@@ -187,6 +187,8 @@ pub(crate) struct DmseqStream {
     opened: Instant,
     no_console_reported: bool,
     notices: Vec<(&'static str, String)>,
+    /// The last byte handed out did not end a line.
+    mid_line: bool,
 }
 
 pub(crate) enum OpenError {
@@ -305,12 +307,12 @@ pub(crate) fn rtt_find_tries(
     Err(OpenError::NoControlBlock { window })
 }
 
-/// en: How much RAM one scan step reads with the hart stopped: a few milliseconds over a
-/// WCH-Link, where a whole 64 KiB window in one stop held a running sketch for hundreds of ms
-/// (millis() jumped 685 ms on a CH32V307, 2026-11-30).
-/// ja: 走査の 1 歩で hart を止めて読む量。64 KiB を一度に読むと、走っているスケッチを数百 ms 止めた
-/// (V307 で millis() が 685 ms 飛んだ)。
-const RTT_SCAN_STEP: u32 = 2048;
+/// en: How much RAM one scan step reads with the hart stopped. Measured with a sketch timing its
+/// own loop (2026-12-01): a whole 64 KiB window in one stop held it 1.18 s (CH32V307, WCH-LinkE);
+/// a 256-byte step about 7-17 ms (halting alone costs some 7 ms), a 2 KiB one 28-49 ms.
+/// ja: 走査の 1 歩で hart を止めて読む量。64 KiB を一度に読むと 1.18 秒止めた(V307)。256 B で約
+/// 7〜17 ms(止めるだけで約 7 ms)、2 KiB で 28〜49 ms。
+const RTT_SCAN_STEP: u32 = 256;
 
 /// en: A scan for the RTT control block in steps: each halts the hart, reads one step of the
 /// window (plus a header and a descriptor past it, so a block across the boundary is seen
@@ -320,6 +322,7 @@ const RTT_SCAN_STEP: u32 = 2048;
 pub(crate) struct RttScan {
     window: RttWindow,
     at: u32,
+    step: u32,
 }
 
 /// What one step of an [`RttScan`] found.
@@ -334,7 +337,11 @@ pub(crate) enum ScanStep {
 
 impl RttScan {
     pub(crate) fn new(window: RttWindow) -> Self {
-        RttScan { window, at: 0 }
+        RttScan {
+            window,
+            at: 0,
+            step: RTT_SCAN_STEP,
+        }
     }
 
     pub(crate) fn step(
@@ -346,7 +353,7 @@ impl RttScan {
         if self.at >= w.len {
             return Ok(ScanStep::Done);
         }
-        let len = (RTT_SCAN_STEP + RTT_HEADER_LEN + RTT_DESC_LEN).min(w.len - self.at);
+        let len = (self.step + RTT_HEADER_LEN + RTT_DESC_LEN).min(w.len - self.at);
         t.halt()?;
         let snap = match t.read(w.base + self.at, len) {
             Ok(b) => b,
@@ -365,7 +372,7 @@ impl RttScan {
             return Ok(ScanStep::Found(channels_of(h, w.base + self.at, warnings)));
         }
         t.resume()?;
-        self.at += RTT_SCAN_STEP;
+        self.at += self.step;
         Ok(if self.at >= w.len {
             ScanStep::Done
         } else {
@@ -483,6 +490,7 @@ impl DmiSource {
                     session: DmSeq::new(),
                     opened: Instant::now(),
                     no_console_reported: false,
+                    mid_line: false,
                     notices: Vec::new(),
                 })))
             }
@@ -585,13 +593,15 @@ impl DmiSource {
                 let take = input.len().min(dmseq::MAX_HOST_PAYLOAD);
                 let r = session.dm().dmseq_poll(&mut st.session, &input[..take])?;
                 input.drain(..r.sent);
-                if r.timed_out {
-                    st.notices.push((
-                        "dmseq-target-timeout",
-                        "the target stopped waiting for an answer; output written while nobody \
-                         answered was dropped"
-                            .to_owned(),
-                    ));
+                // en: The target dropped bytes before this frame: what it carries does not continue
+                // a line left open, so that line ends here (the piece before is kept, cut).
+                // ja: このフレームの前に target が捨てた: 開いた行の続きではないので、そこで改行する。
+                let mut out = r.received;
+                if r.discontinuity && st.mid_line {
+                    out.insert(0, b'\n');
+                }
+                if let Some(&last) = out.last() {
+                    st.mid_line = last != b'\n';
                 }
                 if !st.session.synced()
                     && !st.no_console_reported
@@ -609,7 +619,7 @@ impl DmiSource {
                         ),
                     ));
                 }
-                Ok(r.received)
+                Ok(out)
             }
             DmiSource::Sdi(st) => {
                 // SDI carries nothing from host to target.
