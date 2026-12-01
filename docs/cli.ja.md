@@ -654,8 +654,11 @@ SerialSoftUSB。HID の usage page `0xFF32` / usage `0x52`)を持つアプリが
 (SET のステータス段の ACK が失われたアプリは、それで再起動する)。送れたら RESET の案内は出さず、少なくとも 3 秒
 (`--wait` がそれより長ければその長さ)待つ。RAM の印(`0x20000780` = `0xB007B007`)を知る bootloader なら 0.3〜0.6 秒で
 `1209:b803` が出る。出荷時の bootloader は印を見ないので留まらず、期限切れで今までの hint(RESET)を出す。hidraw を
-開けない機器(Linux で udev の規則が無い `1209:0001` など)は、同じ USB 機器の USB ノードを開き、HID の interface を
-カーネルから外して、GET_REPORT / SET_REPORT を class の制御要求で送る。UIAPduino(8-1、SoftUsbEcho、自作の
+開けない機器(Linux で udev の規則を入れていないなど)は、同じ USB 機器の USB ノードを開き、HID の interface を
+カーネルから外して、GET_REPORT / SET_REPORT を class の制御要求で送る(USB ノードにも権限が要る)。SerialSoftUSB の
+VID:PID はスケッチが `begin(vid, pid)` で決める(既定は試しの `1209:0001`)ので、ch32rv は VID:PID ではなく usage で
+探す(`monitor --softusb` も同じ。`=VID:PID` で決め打ちもできる)。udev の規則(`doctor --emit-udev`)も VID:PID ではなく、
+hidraw の報告記述子に usage page `0xFF32`(`06 32 ff`)・usage `0x52`(`09 52`)があれば `uaccess` を付ける。UIAPduino(8-1、SoftUsbEcho、自作の
 bootloader)で、RESET を押さずに 10 回とも書けた(1 回 2.3〜3.2 秒、2026-12-02)。
 
 **任意 VID/PID 指定**: bootloader 系は vendor/build ごとに USB VID:PID が異なる(rv003usb/b003fun 系は既定 `0x1209:0xb003` だが、**UIAPduino は `0x1209:0xb803`** = ボードごとに変わる)。minichlink は PID をソースに **ハードコード**しており、UIAPduino に書くには PID を書き換えて **リビルドが必要**だった(参照: <https://qiita.com/tomorrow56/items/6cae8ddc7470cb64ad7d>)。ch32rv は同じ轍を踏まない:

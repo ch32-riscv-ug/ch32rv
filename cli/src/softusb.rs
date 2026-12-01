@@ -333,8 +333,8 @@ pub(crate) fn request_bootloader() -> Result<bool, String> {
                 dev.send_feature_report(&b).map_err(|e| e.to_string())
             },
         ),
-        // en: Linux with no udev rule for its hidraw node (a test VID:PID such as 1209:0001): its
-        // USB node may still open. ja: hidraw は開けないが USB ノードは開けることがある(Linux)。
+        // en: Linux without ch32rv's udev rules (they match the hidraw node by this usage): its USB
+        // node may still open. ja: hidraw は開けないが USB ノードは開けることがある(Linux)。
         Err(hid_err) => {
             // en: The USB device that owns this hidraw node (one VID:PID may be on several): the
             // deepest one listing it, as the hubs above it list it too.
