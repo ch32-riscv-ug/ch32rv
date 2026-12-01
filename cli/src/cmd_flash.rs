@@ -459,6 +459,14 @@ pub fn flash(cli: &Cli, args: &FlashArgs) -> ExitCode {
             );
         }
     }
+    // en: An image for the BOOT area (system memory): a bootloader of one's own, written through
+    // the FLASH controller on either probe kind (`crate::boot_area`).
+    // ja: BOOT 領域向けの image(自作の bootloader)。どちらの probe でも FLASH controller で書く。
+    match crate::boot_area::image_for_boot_area(cli, args) {
+        Ok(Some(image)) => return crate::boot_area::flash(cli, args, image),
+        Ok(None) => {}
+        Err(c) => return c,
+    }
     // en: An OEP probe's path is known from the address alone: refuse what it cannot do before
     // connecting (`--repeat` too, whose wait for the next target only looks through a WCH-Link).
     // ja: OEP の経路はアドレスだけで分かるので、つなぐ前に断る(`--repeat` も。次の target を待つ

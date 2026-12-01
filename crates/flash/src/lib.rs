@@ -141,6 +141,44 @@ pub struct FlashCtrlProfile {
 /// CH643 は DB に行が無く、V003 / X035 と同じ controller を共有する。未掲載の byte は「DB に無い」
 /// のではなく「実機未検証だから載せていない」(この経路は flash を消して書くため)。`0x4E` は V00x
 /// 系すべて(V002/V004/V005/V006/V007/M007)で、DB はこれを 1 family として扱う。
+/// en: A family's BOOT area (system memory): where its factory bootloader lives and a bootloader of
+/// one's own can be put instead, erased and programmed through the FLASH controller once
+/// `FLASH_BOOT_MODEKEYR` is unlocked too.
+/// ja: family の BOOT 領域(工場の bootloader の場所。BOOT_MODEKEYR も外せば自作のものに置き換えられる)。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BootArea {
+    pub base: u32,
+    pub size: u32,
+}
+
+impl BootArea {
+    pub fn end(&self) -> u32 {
+        self.base + self.size
+    }
+}
+
+/// en: The BOOT area of a DB family, for the families whose BOOT area is meant to be rewritten (the
+/// EVT's `BootAsUser`): wch-protocols protocols/custom-bootloader.ja.md §2a, from each RM's flash
+/// memory organization. CH32V003 (and CH641) 1,920 B at 0x1FFFF000; CH32V00x, CH32X035 and CH32L103
+/// 3,328 B at 0x1FFF0000. The larger BOOT areas (V20x / V30x / V407 / X315 / H417, 28 KiB and up)
+/// and CH32V103's split one are not listed: nobody has rewritten them, and a mistake there loses
+/// the factory ISP for good.
+/// ja: BOOT 領域(EVT の BootAsUser の対象)。V003 は 0x1FFFF000 の 1,920 B、V00x・X035・L103 は
+/// 0x1FFF0000 の 3,328 B。大きい BOOT 領域と V103 の 2 分割のものは載せない。
+pub fn boot_area(family: &str) -> Option<BootArea> {
+    match family {
+        "CH32V003" => Some(BootArea {
+            base: 0x1FFF_F000,
+            size: 1920,
+        }),
+        "CH32V006" | "CH32X035" | "CH32L103" => Some(BootArea {
+            base: 0x1FFF_0000,
+            size: 3328,
+        }),
+        _ => None,
+    }
+}
+
 fn db_family(family_byte: u8) -> Option<&'static str> {
     Some(match family_byte {
         0x01 => "CH32V103",

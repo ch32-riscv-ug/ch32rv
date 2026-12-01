@@ -9,6 +9,7 @@
 
 mod args;
 mod auto_console;
+mod boot_area;
 mod broker;
 mod broker_lock;
 mod broker_wch;

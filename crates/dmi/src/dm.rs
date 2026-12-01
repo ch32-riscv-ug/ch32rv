@@ -151,6 +151,9 @@ pub struct DebugModule<'a, T: DtmAccess> {
     /// again once another hart was selected. ja: ほかの hart を見る前に選んでいた hart(後で戻す)。
     /// DMCONTROL の書き込みで選択を覚える transport(WCH-Link)には、後から聞き直せない。
     home: u32,
+    /// en: Unlock the BOOT area too (FLASH_BOOT_MODEKEYR) on every FLASH-controller unlock, so
+    /// the page erase / program reach it. ja: FLASH の鍵を外すたびに BOOT 領域の鍵も外す。
+    boot_area: bool,
 }
 
 impl<'a, T: DtmAccess> DebugModule<'a, T> {
@@ -160,7 +163,17 @@ impl<'a, T: DtmAccess> DebugModule<'a, T> {
             harts: None,
             parked: Vec::new(),
             home: 0,
+            boot_area: false,
         }
+    }
+
+    /// en: Make the FLASH-controller operations reach the BOOT area (system memory): every unlock
+    /// then also writes the keys to FLASH_BOOT_MODEKEYR, in the order KEYR, BOOT_MODEKEYR,
+    /// MODEKEYR (the V003 updater ch32_user_bootloader_flasher; wch-protocols
+    /// custom-bootloader.ja.md §2a). Each operation locks again at its end, so each unlocks anew.
+    /// ja: FLASH の操作を BOOT 領域に届かせる。鍵を外すたびに BOOT_MODEKEYR にも書く。
+    pub fn set_boot_area(&mut self, on: bool) {
+        self.boot_area = on;
     }
 
     /// en: DMCONTROL with hart `k` selected (hartsello / hartselhi) and dmactive.
@@ -1093,6 +1106,15 @@ impl<'a, T: DtmAccess> DebugModule<'a, T> {
     /// en: Unlock the FLASH controller (LOCK + FLOCK) with the standard key sequence. Idempotent.
     /// ja: FLASH controller を鍵手順で unlock(LOCK + FLOCK)。冪等。
     fn flash_unlock(&mut self) -> Result<(), DmiError> {
+        if self.boot_area {
+            self.write_mem32(FLASH_KEYR, FLASH_KEY1)?;
+            self.write_mem32(FLASH_KEYR, FLASH_KEY2)?;
+            self.write_mem32(FLASH_BOOT_MODEKEYR, FLASH_KEY1)?;
+            self.write_mem32(FLASH_BOOT_MODEKEYR, FLASH_KEY2)?;
+            self.write_mem32(FLASH_MODEKEYR, FLASH_KEY1)?;
+            self.write_mem32(FLASH_MODEKEYR, FLASH_KEY2)?;
+            return Ok(());
+        }
         let ctlr = self.read_mem32(FLASH_CTLR)?;
         if ctlr & (FLASH_LOCK | FLASH_FLOCK) == 0 {
             return Ok(()); // already unlocked
@@ -1640,6 +1662,7 @@ const FLASH_STATR: u32 = 0x4002_200C;
 const FLASH_CTLR: u32 = 0x4002_2010;
 const FLASH_ADDR: u32 = 0x4002_2014;
 const FLASH_MODEKEYR: u32 = 0x4002_2024;
+const FLASH_BOOT_MODEKEYR: u32 = 0x4002_2028;
 // Undocumented CH32V103 "commit" register (EVT ch32v10x_flash.c writes it after each op).
 const FLASH_MAGIC_V103: u32 = 0x4002_2034;
 /// CH32H417's block erase step: BER erases 32 KiB (64 KiB under FLASH_CFGR0.DBMODE).
