@@ -116,7 +116,6 @@ binary と GitHub Release は揃っても、crates.io への公開が途中で�
 
 確かめること:
 
-- [ ] 依存の版: cargo の依存を最新と比べ、上げるかを 1 つずつ決める。
 - [ ] 実機で未確認の経路:
   - [ ] rv003usb(`1209:b003`)への `boot hid flash`(UIAPduino の `1209:b803` では確認済み)。
   - [ ] アプリ経由の `isp` で、5 秒待っても bootloader が来ずアプリが同じ位置に残っているときの頼み直し(0.37.0)。
@@ -124,5 +123,6 @@ binary と GitHub Release は揃っても、crates.io への公開が途中で�
 
 済:
 
+- [x] 依存の版(2026-12-01): 直接の依存はすべて最新のメジャー版(`cargo update` で clap 4.6.10、toml 1.2.3、sha2 0.11.3 などのパッチ版へ)。使っていない依存を外し(rustc の `unused_crate_dependencies` と cargo-machete で 0 件)、中身の無い `ch32rv-monitor` を消した。`cargo deny check` は 4 項目とも ok(使われていない ISC の許可を外した)。1.0 の候補を切るときに、もう一度最新と比べる。
 - [x] 廃止を伝えるためだけに残していた受け口を消した(2026-11-27): 旧アドレス形式(`port:`、`tcp:`、`usb:`、`hid://`、`oep-net://`、OEP の `any`)と `isp --app-device`。今は一般の「アドレスでない」誤りになる。
 - [x] `isp flash --unprotect` の BOOT 2 回の流れ(保護を外す → reset → BOOT で入れ直して書く): 0.39.0、PPVision の CH32X035G8U6(bootloader 2.60)、Windows の Arduino IDE で書けた(ArduinoCore-CH32RV から報告)。
