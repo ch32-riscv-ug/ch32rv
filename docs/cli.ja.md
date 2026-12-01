@@ -303,6 +303,7 @@ ch32rv flash <FILE>
   - (b) の途中(全消去から STORE の書き戻しまで)で失敗したときに備え、全消去の前に退避した中身を `$XDG_RUNTIME_DIR/ch32rv/store-<chip の UID、無ければ probe の serial>.bin` に置き、エラーの hint に置き場所と書き戻し方(`ch32rv flash --erase sector --at <番地> <ファイル>`)を出す。STORE を書き戻して照合できたら消す。
 - stub の経路の sector は、stub が自分で消す family では DMI で先に消さない(先に消すのは時間の無駄)。ほかの family では DMI で消し、Link に attach し直してから stub で書く(V103 では、Link が attach で program buffer に入れた命令を Link の消去と stub が使うので、DMI で使った後は attach し直す)。`--restore-unwritten` は、書く範囲の page を DMI で読み、image を重ねて page 全体を stub で書く。
 - **`--restore-unwritten`**: 書く範囲の page を先に読み、image を上書きして page 全体を書くので、image が触れない byte の元の値が残る。page 単位の消去が要るので `--erase chip|none` とは使えない(usage error)。消去済みのセルが `0xff` を返す family(profile の `erased_reads_ff`)だけ。V20x / V30x は消去済みが `0xe339e339` で、空きと実データを区別できないので、消す前に断る(capability-unsupported)。
+- **reset 原因を消す(RMVF)**: `--reset run` で動かす直前に、RCC_RSTSCKR に RMVF(bit24)を足して書き、reset 原因を消す(読んで足して書く。bit0 は LSION)。番地は CH32H417 が `0x40021028`(INTR の前に PLLCFGR)、ほかの CH32 は `0x40021024`(EVT のヘッダ)。CH32 でない family(CH57x など)では何もしない。WCH-Link・OEP の probe・BOOT 領域のどの書き込みでも行う(`--replay` の再生中は省く。録音はこの手順の前のもの)。PINRSTF で留まる bootloader(UIAPduino の出荷時のものと自作のもの)は、RESET ボタンで入った後、原因が software reset では消えないので、probe の reset の後も bootloader に戻っていた。UIAPduino(8-1)で、NRST で PINRSTF を立て(RSTSCKR = `0x14000000`)、CMD 'B' で bootloader に入れたあと、普通の probe の reset では bootloader のまま、`flash --reset run` ではアプリに戻ることを 3 回とも確かめた(2026-12-02)。
 - **`--reset none` の注意**: WCH-LinkE は書込の前後で RCC の周辺クロック enable と SysTick を 0 にし、**戻さない**(線上で確認。protocol §7a)。`--reset none` で終えた chip はその状態のままなので、アプリを reset せずに再開すると周辺が動かない。`--reset run`(既定)と `halt` は reset を通るので影響しない。
 - **`--preverify`**: 破壊操作の前に image 領域を read して現在値と比較し、**全一致なら erase/program をまるごと省略**(flash cycle と摩耗を節約)。一致時は `preverify: target already matches - skipped`(JSON `skipped:true`・`scope:"none"`・`verified:true`)を出し、**reset 方針だけは適用**(reset run 済みの target をちゃんと走らせる)。不一致なら link 状態を戻して通常の flash に流れる。reset+finish の末尾は `reset_and_finish` に切り出して通常経路と skip 経路で共有。実機検証(L103): 同一 image を再 flash → skip、別 image → 通常書込に流れて反映を確認。
 - **`--sdi` / `--monitor` / `--repeat`**: **`--sdi on|off`**: 書込+reset 後に probe の SDI print forwarding を設定(`set_sdi_print_enabled`)。programming は成功済みなので失敗しても flash は失敗させず warning 止まり。**`--monitor <source>`**(値は §4.5 の `--source` と同じ): 書込+reset 後にそのまま monitor session へ移行(Ctrl-C まで、`--duration` でバウンド可)。実装は reset+結果出力の末尾を `finish_flash`(session を値で受けて drop→USB 解放してから monitor が probe を開き直す)に集約し、通常経路・preverify skip 経路の両方から `--sdi`/`--monitor` が効く。**`--repeat`**: `flash` を dispatcher にして `flash_once` をループ。1 台焼く→operator が外す(AttachChip 失敗を poll)→次を挿す(AttachChip 成功を poll)→焼く、を Ctrl-C まで。失敗 board は報告して次へ。実機検証(L103): `--sdi on` が program+設定を完了、`--preverify --monitor dmdata --timeout 4` が skip→dmdata monitor 移行→bound 終了、`--repeat` が #1 を焼いて removal 待ちに入る(remove→insert→再焼きの完全周回は物理 target 交換が要るため未検証)。
@@ -646,6 +647,16 @@ bootloaderが見つからないときは、`--wait`の秒数(既定30、`0`で�
 hostが列挙をあきらめる)をstderrへ1回出す。IDEの出力欄にはこれしか出ないので、`--progress none`でも出す。
 待っている間に現れた直後のopen失敗(OSがノードの権限を付ける前)も再試行する。期限切れはexit 10で、
 同じ入り方をhintに出す。`--replay`中は待たない。
+
+**アプリに頼んで bootloader へ入れる**: 最初に見つからなかったとき、soft USB シリアル(ArduinoCore-CH32RV の
+SerialSoftUSB。HID の usage page `0xFF32` / usage `0x52`)を持つアプリがちょうど 1 台居れば、CMD 'B' のフレーム
+(byte0 の CMD ビットと、中身 'B'。番号は最初の GET からの再同期)を 1 回 SET し、もう 1 回 GET する
+(SET のステータス段の ACK が失われたアプリは、それで再起動する)。送れたら RESET の案内は出さず、少なくとも 3 秒
+(`--wait` がそれより長ければその長さ)待つ。RAM の印(`0x20000780` = `0xB007B007`)を知る bootloader なら 0.3〜0.6 秒で
+`1209:b803` が出る。出荷時の bootloader は印を見ないので留まらず、期限切れで今までの hint(RESET)を出す。hidraw を
+開けない機器(Linux で udev の規則が無い `1209:0001` など)は、同じ USB 機器の USB ノードを開き、HID の interface を
+カーネルから外して、GET_REPORT / SET_REPORT を class の制御要求で送る。UIAPduino(8-1、SoftUsbEcho、自作の
+bootloader)で、RESET を押さずに 10 回とも書けた(1 回 2.3〜3.2 秒、2026-12-02)。
 
 **任意 VID/PID 指定**: bootloader 系は vendor/build ごとに USB VID:PID が異なる(rv003usb/b003fun 系は既定 `0x1209:0xb003` だが、**UIAPduino は `0x1209:0xb803`** = ボードごとに変わる)。minichlink は PID をソースに **ハードコード**しており、UIAPduino に書くには PID を書き換えて **リビルドが必要**だった(参照: <https://qiita.com/tomorrow56/items/6cae8ddc7470cb64ad7d>)。ch32rv は同じ轍を踏まない:
 

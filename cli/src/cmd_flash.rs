@@ -1441,6 +1441,13 @@ fn finish_flash(
     let part =
         crate::cmd_target::flashed_part(session.db(), session.attach.chip_id, cli.chip.as_deref());
     let part = part.as_ref();
+    if reset == ResetPolicy::Run {
+        let family = session.family();
+        crate::cmd_target::clear_reset_flags(
+            &mut ch32rv_dmi::DmTarget::new(session.link()),
+            &family,
+        );
+    }
     if reset == ResetPolicy::Run && crate::broker::lend_active() {
         let family = session.family();
         drop(session);
@@ -1736,7 +1743,13 @@ fn flash_via_loader(
     };
     let secs = started.elapsed().as_secs_f64();
     let reset = match args.reset {
-        ResetPolicy::Run => soft_reset_and_run(&mut session),
+        ResetPolicy::Run => {
+            crate::cmd_target::clear_reset_flags(
+                &mut ch32rv_dmi::DmTarget::new(session.link()),
+                &family,
+            );
+            soft_reset_and_run(&mut session)
+        }
         // Out of reset, at the reset vector: the loader's own ebreak is not where a resume
         // should start the program.
         ResetPolicy::Halt => session

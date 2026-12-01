@@ -368,6 +368,16 @@ impl OnTarget<'_, '_> {
         }
     }
 
+    /// en: [`clear_reset_flags`] on this connection (before a reset that runs what was written).
+    /// ja: この接続で [`clear_reset_flags`](書いたものを動かす reset の前)。
+    pub(crate) fn clear_reset_flags(&mut self, family: &str) {
+        match self {
+            OnTarget::Wch(s) => clear_reset_flags(&mut ch32rv_dmi::DmTarget::new(s.link()), family),
+            OnTarget::Oep(x) => clear_reset_flags(&mut x.t, family),
+            OnTarget::OepHart(..) => {}
+        }
+    }
+
     /// A system reset that applies new option bytes (the target runs after it).
     pub(crate) fn system_reset(&mut self) {
         match self {
@@ -549,6 +559,47 @@ pub(crate) fn db_family_of(session: &mut Session) -> String {
         ch32rv_target::Resolution::Sku(s) => s.family.clone(),
         ch32rv_target::Resolution::Family(fam, _) => fam,
         ch32rv_target::Resolution::Unknown => session.family(),
+    }
+}
+
+/// en: RCC_RSTSCKR (reset flags, RMVF at bit 24) of a CH32 family: 0x4002_1028 on CH32H417 (its
+/// RCC has PLLCFGR before INTR), 0x4002_1024 on every other CH32 (EVT headers). Not a CH32 (CH57x,
+/// CH64x, ...): none.
+/// ja: CH32 の RCC_RSTSCKR(reset 原因、bit24 が RMVF)。H417 だけ 0x4002_1028(INTR の前に PLLCFGR)。
+pub(crate) fn reset_flags_register(family: &str) -> Option<u32> {
+    let f = family.to_ascii_uppercase();
+    if f.starts_with("CH32H41") {
+        Some(0x4002_1028)
+    } else if f.starts_with("CH32") {
+        Some(0x4002_1024)
+    } else {
+        None
+    }
+}
+
+const RCC_RMVF: u32 = 1 << 24;
+
+/// en: Clear the reset flags (RMVF) before a reset that runs what was just written. A bootloader
+/// that stays on a pin reset (UIAPduino's, factory and custom: PINRSTF) otherwise keeps the board
+/// in itself after the probe's reset when the board was put there with its RESET button, as the
+/// flags survive a software reset. Read-modify-write (bit 0 is LSION); best effort - the reset
+/// that follows is what matters, so a failure here is not reported.
+/// ja: 書いたものを動かす reset の前に reset 原因を消す(RMVF)。PINRSTF で留まる bootloader
+/// (UIAPduino の出荷時・自作)は、RESET ボタンで入れた後だと probe の reset の後も留まる(原因は
+/// ソフトリセットでは消えない)。bit0 が LSION なので読んで足して書く。失敗しても続ける。
+pub(crate) fn clear_reset_flags<T: ch32rv_dmi::TargetAccess + ?Sized>(t: &mut T, family: &str) {
+    // en: A replay holds the traffic recorded before this step existed. ja: 再生はこの手順の前の録音。
+    if ch32rv_usb::replay::active() {
+        return;
+    }
+    let Some(reg) = reset_flags_register(family) else {
+        return;
+    };
+    let _ = t.halt();
+    if let Ok(w) = t.read_words(reg, 1)
+        && let Some(&v) = w.first()
+    {
+        let _ = t.write_words(reg, &[v | RCC_RMVF]);
     }
 }
 
@@ -1343,8 +1394,19 @@ mod tests {
     #![allow(clippy::unwrap_used)]
     use super::{
         BLANKET_FACTORY, option_base, option_bytes_plausible, option_method_warning, parse_hex16,
-        reset_user_byte, unprotect_image,
+        reset_flags_register, reset_user_byte, unprotect_image,
     };
+
+    #[test]
+    fn reset_flags_register_per_family() {
+        // EVT headers: RCC at 0x4002_1000 everywhere; H417 has PLLCFGR before INTR.
+        assert_eq!(reset_flags_register("CH32V003"), Some(0x4002_1024));
+        assert_eq!(reset_flags_register("CH32V30x"), Some(0x4002_1024));
+        assert_eq!(reset_flags_register("CH32X315"), Some(0x4002_1024));
+        assert_eq!(reset_flags_register("CH32H417"), Some(0x4002_1028));
+        assert_eq!(reset_flags_register("ch32h41x"), Some(0x4002_1028));
+        assert_eq!(reset_flags_register("CH57x"), None);
+    }
 
     #[test]
     fn an_application_gets_the_chip_whose_uid_it_carries() {

@@ -1655,6 +1655,7 @@ fn flash_attached(
         && args.confirm_run.is_some())
     .then_some(true);
     if args.reset == ch32rv_contract::policy::ResetPolicy::Run {
+        crate::cmd_target::clear_reset_flags(&mut t, &family);
         // `--confirm-run` asks the probe to check that the hart runs (exit 50 when it does not).
         let mode = if args.confirm_run.is_some() {
             ResetMode::RunVerified

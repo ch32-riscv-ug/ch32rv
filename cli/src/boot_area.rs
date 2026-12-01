@@ -316,6 +316,7 @@ fn write(
     }
     let running = match args.reset {
         ResetPolicy::Run => {
+            t.clear_reset_flags(db_family);
             t.system_reset();
             true
         }

@@ -182,12 +182,16 @@ fn hid_position(d: &str) -> Result<&str, (String, String)> {
 /// ja: bootloader を最大 `wait` 待って開く。入るのは手動なので、最初に見つからなかったときに
 /// 入り方を stderr へ 1 回出す(IDE はそれしか見せないので `--progress none` でも出す)。現れた
 /// 直後は OS がノードの権限をまだ付けていないことがあるので、待っていた場合は open の失敗も再試行する。
+/// en: How long a bootloader asked for over the soft USB serial is waited for at least (it shows
+/// up in 0.3-0.6 s; a factory bootloader never does). ja: soft USB で頼んだ bootloader を待つ最短時間。
+const SOFTUSB_BOOT_WAIT: Duration = Duration::from_secs(3);
+
 fn open_waiting(
     usb_id: Option<(u16, u16)>,
     topology: Option<&str>,
     wait: Duration,
 ) -> Result<HidBoot, HidBootError> {
-    let deadline = Instant::now() + wait;
+    let mut deadline = Instant::now() + wait;
     let mut waiting = false;
     let mut countdown = crate::cmd_isp::Countdown::new(deadline);
     loop {
@@ -205,22 +209,48 @@ fn open_waiting(
             HidBootError::Init(_) | HidBootError::Transfer(_) => waiting,
             _ => false,
         };
-        if !retry || ch32rv_usb::replay::active() || Instant::now() >= deadline {
+        if !retry || ch32rv_usb::replay::active() {
+            return Err(err);
+        }
+        // en: Not there yet: an application with the soft USB serial (ArduinoCore-CH32RV's
+        // SerialSoftUSB) is asked once to enter its bootloader, which then shows up in under a
+        // second - also with no --wait. ja: まだ居ない: soft USB シリアルのアプリに 1 回だけ
+        // bootloader へ入れと頼む(--wait が無くても、1 秒足らずで出る)。
+        let asked = !waiting
+            && matches!(err, HidBootError::NotFound(..) | HidBootError::NotAt(_))
+            && match crate::softusb::request_bootloader() {
+                Ok(sent) => sent,
+                Err(e) => {
+                    eprintln!("could not ask the application for its bootloader: {e}");
+                    false
+                }
+            };
+        if asked {
+            deadline = deadline.max(Instant::now() + SOFTUSB_BOOT_WAIT);
+            countdown = crate::cmd_isp::Countdown::new(deadline);
+        }
+        if Instant::now() >= deadline {
             return Err(err);
         }
         if !waiting {
             waiting = true;
-            eprintln!(
-                "waiting up to {} s for the HID bootloader ({}) ...",
-                wait.as_secs(),
-                usb_id.map_or("1209:b803 or 1209:b003".to_owned(), |(v, p)| format!(
-                    "{v:04x}:{p:04x}"
-                ))
-            );
-            eprintln!(
-                "  hold RESET, plug in USB, and release RESET right away \
-                 (holding it longer makes the host give up enumerating)"
-            );
+            let id = usb_id.map_or("1209:b803 or 1209:b003".to_owned(), |(v, p)| {
+                format!("{v:04x}:{p:04x}")
+            });
+            if asked {
+                eprintln!(
+                    "asked the application (soft USB serial) to enter its bootloader; waiting for {id} ..."
+                );
+            } else {
+                eprintln!(
+                    "waiting up to {} s for the HID bootloader ({id}) ...",
+                    wait.as_secs()
+                );
+                eprintln!(
+                    "  hold RESET, plug in USB, and release RESET right away \
+                     (holding it longer makes the host give up enumerating)"
+                );
+            }
         }
         countdown.tick();
         std::thread::sleep(Duration::from_millis(200));
