@@ -125,8 +125,8 @@ impl<'a, T: DtmAccess> DmTarget<'a, T> {
 }
 
 impl<T: DtmAccess> DtmAccess for DmTarget<'_, T> {
-    fn other_harts_possible(&self) -> bool {
-        self.dtm.other_harts_possible()
+    fn hart_count(&self) -> Option<u32> {
+        self.dtm.hart_count()
     }
     fn dmi_read(&mut self, addr: u8) -> Result<u32, DmiError> {
         self.dtm.dmi_read(addr)

@@ -146,6 +146,11 @@ pub struct DebugModule<'a, T: DtmAccess> {
     /// en: Other harts this module halted while it used DATA0 / DATA1, to run again.
     /// ja: DATA0 / DATA1 を使う間にこの module が止めたほかの hart(後で走らせ直す)。
     parked: Vec<u32>,
+    /// en: The hart selected when the others were looked at, selected again after: a transport
+    /// may follow DMCONTROL writes to know its selection (a WCH-Link does), so it cannot be asked
+    /// again once another hart was selected. ja: ほかの hart を見る前に選んでいた hart(後で戻す)。
+    /// DMCONTROL の書き込みで選択を覚える transport(WCH-Link)には、後から聞き直せない。
+    home: u32,
 }
 
 impl<'a, T: DtmAccess> DebugModule<'a, T> {
@@ -154,6 +159,7 @@ impl<'a, T: DtmAccess> DebugModule<'a, T> {
             dtm,
             harts: None,
             parked: Vec::new(),
+            home: 0,
         }
     }
 
@@ -192,7 +198,7 @@ impl<'a, T: DtmAccess> DebugModule<'a, T> {
                 n = 1;
             }
         }
-        self.write_control(0x0000_0001)?;
+        self.select(self.home, 0)?;
         self.harts = Some(n);
         Ok(n)
     }
@@ -209,16 +215,28 @@ impl<'a, T: DtmAccess> DebugModule<'a, T> {
         if self.harts.is_some() {
             return Ok(());
         }
-        if !self.dtm.other_harts_possible() {
-            self.harts = Some(1);
+        self.home = self.dtm.selected_hart();
+        let n = match self.dtm.hart_count() {
+            Some(n) => {
+                self.harts = Some(n);
+                n
+            }
+            None => self.hart_count()?,
+        };
+        if n <= 1 {
             return Ok(());
         }
-        let n = self.hart_count()?;
-        let me = self.dtm.selected_hart();
-        for k in (0..n).filter(|&k| k != me) {
+        let home = self.home;
+        for k in (0..n).filter(|&k| k != home) {
             self.select(k, 0)?;
             let s = self.read(DMSTATUS)?;
-            if s & DMSTATUS_ANYNONEXISTENT != 0 || s & DMSTATUS_ALLHALTED != 0 {
+            // en: Only a hart that runs: one halted (by someone else), nonexistent, or unavailable
+            // (a CH32H417's V5F asleep after a reset until core 0 wakes it: a halt request to it
+            // left the debug pins unanswered until a power cycle) is left alone.
+            // ja: 走っている hart だけ止める。止まっている、無い、unavailable(reset の後、core 0 が
+            // 起こすまで眠っている H417 の V5F。haltreq を送ると電源を切るまでデバッグの端子が応えなく
+            // なった)ものには触らない。
+            if s & DMSTATUS_ANYNONEXISTENT != 0 || s & DMSTATUS_ALLRUNNING == 0 {
                 continue;
             }
             let mut halted = false;
@@ -235,7 +253,7 @@ impl<'a, T: DtmAccess> DebugModule<'a, T> {
                 self.parked.push(k);
             }
         }
-        self.write_control(0x0000_0001)
+        self.select(home, 0)
     }
 
     /// en: Run again the harts [`Self::park_others`] halted (one resumereq each, then the ack).
@@ -260,7 +278,7 @@ impl<'a, T: DtmAccess> DebugModule<'a, T> {
             }
             self.select(k, 0)?;
         }
-        self.write_control(0x0000_0001)
+        self.select(self.home, 0)
     }
 
     /// An abstract-command sequence (it uses DATA0 / DATA1): the other harts are halted first.
@@ -1974,8 +1992,9 @@ mod tests {
         }
     }
     impl DtmAccess for HartsDtm {
+        /// Follows DMCONTROL writes, as a WCH-Link does.
         fn selected_hart(&self) -> u32 {
-            0
+            self.sel
         }
         fn dmi_read(&mut self, addr: u8) -> Result<u32, DmiError> {
             Ok(match addr {
@@ -2021,6 +2040,15 @@ mod tests {
         assert_eq!(t.halts, vec![1], "hart 1 halted once for both reads");
         assert_eq!(t.resumes, vec![1], "and run again when the module is done");
         assert_eq!(t.sel, 0, "hart 0 selected again");
+        // A transport that knows its selection from DMCONTROL writes (a WCH-Link) is put back
+        // on hart 0 too, also between the reads: they go to the hart that was selected.
+        let mut t = HartsDtm::new(2);
+        {
+            let mut dm = DebugModule::new(&mut t);
+            dm.read_reg(RegName::Gpr(3)).unwrap();
+            assert_eq!(dm.dtm.selected_hart(), 0);
+        }
+        assert_eq!(t.sel, 0);
     }
 
     #[test]

@@ -1073,14 +1073,15 @@ impl DtmAccess for WchLink {
         self.selected_hart
     }
 
-    /// en: The attached family says whether there may be another hart: the families known to have
-    /// one hart answer false; a CH32H4 (two) and an unknown or not yet attached family, true.
-    /// ja: attach した family が 1 つの hart と分かっていれば false。H4 と不明なものは true。
-    fn other_harts_possible(&self) -> bool {
-        !matches!(
-            self.attached_family,
-            Some(0x01 | 0x04 | 0x05 | 0x06 | 0x09 | 0x0D | 0x0E | 0x4E | 0x8E | 0xCE)
-        )
+    /// en: The attached family's harts: 2 on a CH32H4, 1 on the families known to have one,
+    /// unknown otherwise (the debug module counts them then).
+    /// ja: attach した family の hart の数。H4 は 2、1 つと分かっている family は 1、ほかは不明。
+    fn hart_count(&self) -> Option<u32> {
+        match self.attached_family? {
+            0xC6 => Some(2),
+            0x01 | 0x04 | 0x05 | 0x06 | 0x09 | 0x0D | 0x0E | 0x4E | 0x8E | 0xCE => Some(1),
+            _ => None,
+        }
     }
 
     fn dmi_read(&mut self, addr: u8) -> Result<u32, DmiError> {
