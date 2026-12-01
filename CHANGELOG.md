@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.44.0 - 2026-12-01
+
 - (EN) dmseq: bit 6 of a target frame is D, not TO. The target dropped bytes before this frame, so a line left open ends there: ch32rv starts a new line before the frame's bytes. This is the revision ArduinoCore-CH32RV's non-blocking SerialDMSeq uses: the target never waits for an answer, decides whether a host is there from its last answer (100 ms), and drops what it writes while none is. The warning `dmseq-target-timeout` is gone. Measured with it (CH32V203 over OEP, CH32V307 over a WCH-LinkE): the sketch held 2-5 µs at most while the monitor was open, nothing when it reopened, and no piece of a line at the open.
 - (JA) dmseq: target のフレームの bit 6 は TO ではなく D(target がこのフレームの前に byte を捨てた)。開いた行はそこで終わるので、ch32rv はフレームの byte の前で改行する。ArduinoCore-CH32RV の待たない SerialDMSeq が使う改訂で、target は答えを待たず、最後の答えから 100 ms で host の有無を決め、居ない間は書き込みを捨てる。warning `dmseq-target-timeout` は無くなった。これと組み合わせて確かめた(OEP の V203、WCH-LinkE の V307): monitor を開いている間の sketch の止まりは最大 2〜5 µs、開き直しても止まらず、開いた直後の行のかけらも無い。
 - (EN) Over an OEP probe, a console read breaks the line where the target discarded output, as over a WCH-Link: the probe reports dmseq's D as a lost mark with detail target_discard (0x40) before the first byte after the discard, and ch32rv now reads the console's marks (when the probe offers them) and starts a new line there if one was left open. Before, the line before the discard ran on into the next one.
