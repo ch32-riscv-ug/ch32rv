@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.45.0 - 2026-12-01
+
 - (EN) OpenOCD mode: `-c init` followed by `-c "reset halt"` (or `reset init`) resets the target and holds it at its reset vector before GDB connects, as OpenOCD does (`--reset-halt`). A VS Code extension starting ch32rv through cppdbg adds them to stop before `setup()`; before, they were ignored and GDB came into the running sketch. Arduino IDE 2 (cortex-debug) passes neither and is unchanged. Checked on a CH32V203RBT6 over a WCH-Link: pc 0x0 with them, the running sketch's pc without.
 - (JA) OpenOCD 互換モード: `-c init` の後の `-c "reset halt"`(または `reset init`)で、OpenOCD と同じく GDB が来る前に target を reset してリセットベクタで止める(`--reset-halt`)。cppdbg から ch32rv を起動する VS Code の拡張機能が、`setup()` の前で止めるために付ける。以前は無視され、GDB は走っている sketch に途中から入った。Arduino IDE 2(cortex-debug)はどちらも付けないので変わらない。WCH-Link の V203RB で確かめた(付けると pc 0x0、付けないと走っていた所)。
 - (EN) `monitor shutdown` ends the GDB server after answering `shutdown command invoked`, as OpenOCD's does. An IDE that cannot stop the server's process (a Windows ch32rv started from WSL) ends it so; before, the command was not known and the process stayed. The target is left as it is.
