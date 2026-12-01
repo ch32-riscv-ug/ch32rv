@@ -109,9 +109,7 @@ binary と GitHub Release は揃っても、crates.io への公開が途中で�
 
 決めること:
 
-- [ ] library crate の版: workspace は版が 1 つなので、CLI を 1.0 にすると library も 1.0 になる。library の API(`ch32rv-dmi`、`ch32rv-wchlink` など)も 1.0 の互換約束を負うか、library だけ 0.x に分けるか。
 - [ ] 一緒に凍結するもの: device-data の名前(chip / family / variant)、ArduinoCore-CH32RV が渡す flag とアドレス(`ch32rv-bootloader://WAIT_FOR_BOOT`、`ch32rv-app://`、`--unprotect` など)、OEP host の版。どれかが動くなら ch32rv の 1.0 を待つ。
-- [ ] JSON の契約版 `CONTRACT_VERSION = "5"`: 1.0 でもこのまま "5" を続けるか、"1" などに振り直すか(振り直すと既存の利用者の版判定が変わる)。
 - [ ] 文書の状態: `docs/cli.ja.md` と contract の README の「凍結候補(v1 の凍結で確定)」を「確定」にする(`docs/freeze-decisions.ja.md` §の記述も合わせる)。
 
 確かめること:
@@ -123,6 +121,8 @@ binary と GitHub Release は揃っても、crates.io への公開が途中で�
 
 済:
 
+- [x] library crate の版(2026-12-01、ユーザーの判断): 1.0 で library も同じ版にし、API と semver は今までどおり約束しない(ch32rv は完全一致で固定)。[freeze-decisions.ja.md](freeze-decisions.ja.md) §13。
+- [x] JSON の契約版(2026-12-01、ユーザーの判断): 1.0 でも `CONTRACT_VERSION = "5"` のまま。形を変えたときだけ上げる。
 - [x] 依存の版(2026-12-01): 直接の依存はすべて最新のメジャー版(`cargo update` で clap 4.6.10、toml 1.2.3、sha2 0.11.3 などのパッチ版へ)。使っていない依存を外し(rustc の `unused_crate_dependencies` と cargo-machete で 0 件)、中身の無い `ch32rv-monitor` を消した。`cargo deny check` は 4 項目とも ok(使われていない ISC の許可を外した)。1.0 の候補を切るときに、もう一度最新と比べる。
 - [x] 廃止を伝えるためだけに残していた受け口を消した(2026-11-27): 旧アドレス形式(`port:`、`tcp:`、`usb:`、`hid://`、`oep-net://`、OEP の `any`)と `isp --app-device`。今は一般の「アドレスでない」誤りになる。
 - [x] `isp flash --unprotect` の BOOT 2 回の流れ(保護を外す → reset → BOOT で入れ直して書く): 0.39.0、PPVision の CH32X035G8U6(bootloader 2.60)、Windows の Arduino IDE で書けた(ArduinoCore-CH32RV から報告)。

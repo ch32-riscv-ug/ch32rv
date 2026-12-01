@@ -105,3 +105,5 @@ process の exit は tool のコードだけ。target の exit code を process 
 
 - contract の README と cli.ja.md は「凍結候補(v1 の凍結で確定)」。
 - 「2 minor の deprecation」と「release ごとの schema 固定」は凍結後の規則で、凍結までは適用しない(破壊的変更をまとめて入れる)。
+- 凍結した後も、今ある形を変えない追加は minor で足せる: port の scheme と discovery / monitor の protocol(例: V003 のソフトウェア USB のスケッチの住所と、そこから `--entry auto` でブートローダーへ移す動き。ArduinoCore-CH32RV が試作中)、コマンドと flag、JSON の field と `kind`、終了コードの予約の中の割り当て。利用者は、知らない field・protocol・scheme を飛ばす。今ある scheme・protocol・flag・field の意味と形は変えない。
+- 版の付け方(2026-12-01 のユーザーの判断): 1.0 では library crate も CLI と同じ版にする(workspace は版が 1 つ)。library は今までどおり API も semver も約束せず、ch32rv は完全一致(`=X.Y.Z`)で固定する。契約の版 `CONTRACT_VERSION` は 1.0 でも "5" のまま続け、JSON の形を変えたときだけ上げる(§7)。
