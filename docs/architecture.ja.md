@@ -54,17 +54,16 @@ workspace は機能単位の library crate 群 + 薄い CLI。crate の一覧は
 | crate | 責務 | 主な公開 API | 内部依存 |
 |---|---|---|---|
 | `ch32rv-contract` | exit code・JSON の result envelope・NDJSON event・操作の policy 語彙。**CLI/CI の共通語彙** | `ExitCode`, `ErrorKind`, `ResultEnvelope`, `Event`, `ProgressSink`, `CancelToken`, `policy` | - |
-| `ch32rv-usb` | USB 境界層: 列挙(nusb)、selector 解決、advisory lock、transaction の capture/replay、DFU。転送 backend は nusb と、Windows のみ CH375 フォールバック | `enumerate()`, `UsbInterface`, `Selector`, `resolve`, `DeviceLock`, `capture`, `replay`, `dfu` | contract, (Windows) usb-wch-win |
+| `ch32rv-usb` | USB 境界層: 列挙(nusb)、selector 解決、advisory lock、transaction の capture/replay、DFU。転送 backend は nusb と、Windows のみ CH375 フォールバック | `enumerate()`, `UsbInterface`, `Selector`, `resolve`, `DeviceLock`, `capture`, `replay`, `dfu` | (Windows) usb-wch-win |
 | `ch32rv-usb-wch-win` | **Windows 専用・workspace で唯一 `unsafe` を許す FFI の crate**: WCH 純正ドライバ(CH375 系 IOCTL)経由の bulk 転送。protocol 非依存([windows-wch-driver.ja.md](windows-wch-driver.ja.md) §4.1) | `list_interfaces()`, `DeviceInterface`, `Ch375Device`(`write_pipe` / `read_pipe`), `GUID_CH375` | - |
-| `ch32rv-wchlink` | WCH-Link bulk protocol(`0x81 cmd len ...`)+ IAP。送る frame はすべて `Request` が作り、wch-protocols の CSV と test で照合する(§2.3)。`DtmAccess` を実装する | `WchLink`, `Request`, `ProbeInfo`, `IapDevice`, `known_bad_firmware` | contract, usb, dmi, target |
+| `ch32rv-wchlink` | WCH-Link bulk protocol(`0x81 cmd len ...`)+ IAP。送る frame はすべて `Request` が作り、wch-protocols の CSV と test で照合する(§2.3)。`DtmAccess` を実装する | `WchLink`, `Request`, `ProbeInfo`, `IapDevice`, `known_bad_firmware` | usb, dmi, target |
 | `ch32rv-oep` | OEP v1 の host 側(wire codec、transport、session)。`DtmAccess` / `TargetAccess` を実装する([oep-host.ja.md](oep-host.ja.md)) | `session`, `link`, `target::OepDtm`, `address` | dmi |
-| `ch32rv-dmi` | RISC-V Debug Module 準拠層。**WCH 固有の差分は quirk として分ける** | `DtmAccess` trait, `TargetAccess`, `DebugModule`, `DmSeq` | contract |
-| `ch32rv-target` | 生成 device DB、chip 解決、option byte layout、verified / provisional flag | `Db`, `flash_geometry()`, `flash_program_method()`, `option_bytes_layout()`, `provenance()` | contract |
+| `ch32rv-dmi` | RISC-V Debug Module 準拠層。**WCH 固有の差分は quirk として分ける** | `DtmAccess` trait, `TargetAccess`, `DebugModule`, `DmSeq` | - |
+| `ch32rv-target` | 生成 device DB、chip 解決、option byte layout、verified / provisional flag | `Db`, `flash_geometry()`, `flash_program_method()`, `option_bytes_layout()`, `provenance()` | - |
 | `ch32rv-flash` | erase/program/verify の編成、image(elf/hex/bin/uf2)、WCH の flash stub、ch32rv の RAM loader | `Image`, `FlashOptions`, `flash_controller_profile`, `loader`, `stub` | contract, dmi, target, wchlink |
-| `ch32rv-debug` | 実行制御、breakpoint(RAM patch / HW trigger / flash SW breakpoint)、gdbstub の target | `Ch32Target`, `Rv32` | contract, dmi, target, flash |
-| `ch32rv-monitor` | 骨組みだけ(`publish = false`)。monitor の実体は CLI 側(`cli/src/cmd_monitor.rs`、`cli/src/source.rs`) | - | contract, usb, dmi |
-| `ch32rv-isp` | factory ISP protocol(USB / UART)の自前実装 | `IspDevice` | contract, usb |
-| `ch32rv-boot` | custom bootloader の client(rv003usb / UIAPduino の HID bootloader) | `HidBoot` | contract, usb |
+| `ch32rv-debug` | 実行制御、breakpoint(RAM patch / HW trigger / flash SW breakpoint)、gdbstub の target | `Ch32Target`, `Rv32` | dmi |
+| `ch32rv-isp` | factory ISP protocol(USB / UART)の自前実装 | `IspDevice` | usb |
+| `ch32rv-boot` | custom bootloader の client(rv003usb / UIAPduino の HID bootloader) | `HidBoot` | usb |
 | `ch32rv`(bin) | CLI。上を組み合わせる。arduino discovery/monitor protocol、OEP の broker もここ | - | contract, usb, wchlink, oep, dmi, target, flash, debug, isp, boot |
 
 probe の backend は、`ch32rv-dmi` の `DtmAccess`(と `TargetAccess`)を実装する crate として足す。いまの backend は `ch32rv-wchlink`(WCH-Link)と `ch32rv-oep`(OEP の probe)。

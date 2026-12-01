@@ -16,7 +16,6 @@
 
 use std::io::Write;
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use ch32rv_contract::ErrorKind;
@@ -284,7 +283,7 @@ fn stream_port(
     let input = source::spawn_reader(std::io::stdin());
     let mut pending = Vec::new();
     loop {
-        if deadline.is_some_and(|dl| Instant::now() >= dl) || INTERRUPTED.load(Ordering::SeqCst) {
+        if deadline.is_some_and(|dl| Instant::now() >= dl) {
             sink.finish();
             return finish_ok(cli, cmd, label, warnings);
         }
@@ -335,10 +334,6 @@ fn run_uart(cli: &Cli, args: &MonitorArgs) -> ExitCode {
     };
     stream_port(cli, CMD, &port, args.baud, "uart", Vec::new())
 }
-
-/// en: Set by the Ctrl-C / SIGTERM handler: the stream ends as at `--duration`.
-/// ja: Ctrl-C / SIGTERM の handler が立てる。stream は `--duration` と同じく終わる。
-static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 
 /// en: Empty a WCH-LinkE's CDC buffer: a change of the line rate makes the LinkE drop what it
 /// holds for the host (setting the same rate again does not), so switch to another rate and

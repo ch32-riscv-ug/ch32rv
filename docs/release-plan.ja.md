@@ -22,8 +22,6 @@ version は workspace 一括、リリースごとに`release.sh`がbump、licens
 
 各 library に keywords / categories / README を付ける。
 
-**publish しない**(空スタブ、`publish = false`): `ch32rv-monitor`。monitor の実体は cli 側にある。
-
 ### publish のやり方(3段階)
 
 Rust/crates.io は、あなたの他プロジェクトの分類にこう対応する:

@@ -12,9 +12,7 @@ repository.workspace = true
 authors.workspace = true
 
 [dependencies]
-ch32rv-contract = { workspace = true }
 serde = { workspace = true }
-thiserror = { workspace = true }
 
 [lints]
 workspace = true

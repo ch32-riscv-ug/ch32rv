@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- (EN) Unused dependencies removed (found with rustc's `unused_crate_dependencies`): `ctrlc` (its handler went with the sdi-forward source) and `object` are no longer built, and the library crates no longer depend on crates they do not use (`ch32rv-contract` in seven of them; `ch32rv-flash`, `ch32rv-target` and `thiserror` in `ch32rv-debug`; `thiserror` in `ch32rv-target`). The empty `ch32rv-monitor` stub crate (never published; the monitor lives in the CLI) is gone.
+- (JA) 使っていない依存を外した(rustc の `unused_crate_dependencies` で洗い出した)。`ctrlc`(handler は sdi-forward の経路と一緒に無くなっていた)と `object` はビルドしなくなり、library crate は使わない crate に依存しなくなった(7 つの `ch32rv-contract`、`ch32rv-debug` の `ch32rv-flash`・`ch32rv-target`・`thiserror`、`ch32rv-target` の `thiserror`)。中身の無い `ch32rv-monitor`(publish しない骨組み。monitor の実体は CLI)を消した。
+
 ## 0.46.0 - 2026-12-01
 
 - (EN) Fix (0.45.0): `flash` to a CH32H417 through a WCH-LinkE failed with `verify-mismatch` at 0x08000000 although the flash held the image, and could leave the chip not answering on its debug pins until its power was cut. When 0.45.0 looked at the other core's state it selected that core, and a WCH-Link takes its selection from DMCONTROL writes, so the "put the selection back" step selected the other core again: the reads that followed went through the wrong hart. The selection is now kept before the other cores are looked at and put back exactly. A transport that knows the hart count from the attached chip (a WCH-Link: 2 on a CH32H4, 1 on the one-core families) gives it, so the debug module no longer probes hartsel there; and only a hart that DMSTATUS says runs is halted (a CH32H417's V5F asleep after a reset is neither halted nor running). Checked on a nanoH417 through a WCH-LinkE: Plain and WithSeq written in turn 4 times and WithSeq 3 times, all verified; gdb reads of 0x1ffff7e8 with the V5F's dmseq console running the same in 20 of 20 over the WCH-LinkE and over an OEP probe.

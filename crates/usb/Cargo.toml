@@ -12,7 +12,6 @@ repository.workspace = true
 authors.workspace = true
 
 [dependencies]
-ch32rv-contract = { workspace = true }
 nusb = { workspace = true }
 thiserror = { workspace = true }
 fs4 = { workspace = true }
