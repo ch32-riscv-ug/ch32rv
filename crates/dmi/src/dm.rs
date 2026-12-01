@@ -1536,6 +1536,53 @@ impl<'a, T: DtmAccess> DebugModule<'a, T> {
         Ok(())
     }
 
+    /// en: CH32V103's fast page programming (FTPG, 128-byte page): reset the page buffer, load it
+    /// 16 bytes at a time (four words, then BUFLOAD, then the V103 commit), set ADDR, STRT, commit.
+    /// Its standard halfword programming (FlashProgMode::V103) leaves the BOOT area untouched
+    /// (0xFF read back after a "successful" write, 2026-12-01); this is what the EVT's
+    /// FLASH_ProgramPage_Fast does. The page must be erased. The hart must be halted.
+    /// ja: V103 の fast page 書き込み(128 B。16 B ずつ buffer に積む)。標準の halfword 書き込みは BOOT
+    /// 領域に効かなかった。
+    pub fn flash_program_page_v103_fast(&mut self, addr: u32, data: &[u8]) -> Result<(), DmiError> {
+        if data.len() != 128 || !addr.is_multiple_of(128) {
+            return Err(DmiError::OperationFailed(
+                "CH32V103 fast programming writes one aligned 128-byte page".to_owned(),
+            ));
+        }
+        self.flash_unlock()?;
+        if self.read_mem32(FLASH_STATR)? & FLASH_BUSY != 0 {
+            return Err(DmiError::OperationFailed("flash busy".to_owned()));
+        }
+        self.write_mem32(FLASH_CTLR, FLASH_FTPG)?;
+        self.write_mem32(FLASH_CTLR, FLASH_FTPG | FLASH_BUFRST)?;
+        self.flash_wait(FLASH_BUSY)?;
+        for (i, chunk) in data.chunks(16).enumerate() {
+            let a = addr + i as u32 * 16;
+            for (j, w) in chunk.chunks(4).enumerate() {
+                self.write_mem32(
+                    a + j as u32 * 4,
+                    u32::from_le_bytes([w[0], w[1], w[2], w[3]]),
+                )?;
+            }
+            self.write_mem32(FLASH_CTLR, FLASH_FTPG | FLASH_BUFLOAD)?;
+            self.flash_wait(FLASH_BUSY)?;
+            self.flash_v103_commit(a)?;
+        }
+        self.write_mem32(FLASH_ADDR, addr)?;
+        self.write_mem32(FLASH_CTLR, FLASH_FTPG | FLASH_STRT)?;
+        let statr = self.flash_wait(FLASH_BUSY)?;
+        self.write_mem32(FLASH_CTLR, 0)?;
+        self.flash_v103_commit(addr)?;
+        self.write_mem32(FLASH_STATR, statr)?;
+        self.flash_lock()?;
+        if statr & FLASH_WPRERR != 0 {
+            return Err(DmiError::OperationFailed(
+                "flash write-protected".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
     /// en: Program the 16 option bytes at `base` (8 halfwords of value+complement). The hart must
     /// be halted. `bytes` is the full 16-byte image exactly as `read_mem(base, 16)` returns it; each
     /// halfword is written verbatim, so the CALLER owns the complement bytes. `base` is per family

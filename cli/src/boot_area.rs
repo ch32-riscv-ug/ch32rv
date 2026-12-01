@@ -2,7 +2,7 @@
 //! place of the factory one (rv003usb, the UIAPduino's, WCH's USART_IAP generation A). It goes
 //! through the Debug Module's FLASH-controller page erase / program with FLASH_BOOT_MODEKEYR
 //! unlocked as well, on a WCH-Link and an OEP probe alike; the bytes of a covered page outside the
-//! image are kept. Where the BOOT area is: [`ch32rv_flash::boot_area`].
+//! image are kept. Where the BOOT area is: [`ch32rv_flash::boot_areas`].
 //! ja: BOOT 領域(system memory)に入る image の `flash`。工場の bootloader の代わりに自作のものを置く。
 //! DM の FLASH controller の page 消去と書き込みを、BOOT_MODEKEYR も外して行う(WCH-Link と OEP の
 //! どちらでも)。覆う page の image の外の byte は残す。
@@ -101,36 +101,47 @@ pub(crate) fn flash(cli: &Cli, args: &FlashArgs, image: Image) -> ExitCode {
         return c;
     }
     crate::cmd_target::on_target(cli, CMD, |t, family, db_family| {
-        let Some(area) = ch32rv_flash::boot_area(db_family) else {
+        let areas = ch32rv_flash::boot_areas(db_family);
+        if areas.is_empty() {
             return fail(
                 cli,
                 CMD,
                 ErrorKind::CapabilityUnsupported,
                 format!("ch32rv does not write the BOOT area of {family}"),
                 Some(
-                    "CH32V003, CH32V00x, CH32X035 and CH32L103 are the families whose BOOT area it writes",
+                    "it writes those of CH32V003, CH32V00x, CH32X035, CH32L103 and CH32V103; on CH32V20x / V30x / V407 / X315 / H417 the FLASH controller leaves the BOOT area as it is",
                 ),
             );
+        }
+        let inside = |s: &Segment| {
+            areas
+                .iter()
+                .any(|a| s.addr >= a.base && s.addr + s.data.len() as u32 <= a.end())
         };
-        if let Some(s) = image
-            .segments
-            .iter()
-            .find(|s| s.addr < area.base || s.addr + s.data.len() as u32 > area.end())
-        {
+        if let Some(s) = image.segments.iter().find(|s| !inside(s)) {
+            let list: Vec<String> = areas
+                .iter()
+                .map(|a| format!("0x{:08x}+{}", a.base, a.size))
+                .collect();
             return fail(
                 cli,
                 CMD,
                 ErrorKind::Usage,
                 format!(
-                    "0x{:08x}+{} lies outside the BOOT area of {family} (0x{:08x}, {} bytes)",
+                    "0x{:08x}+{} lies outside the BOOT area of {family} ({})",
                     s.addr,
                     s.data.len(),
-                    area.base,
-                    area.size
+                    list.join(", ")
                 ),
                 None,
             );
         }
+        let first = image.base_addr().unwrap_or(0);
+        let area = areas
+            .iter()
+            .copied()
+            .find(|a| (a.base..a.end()).contains(&first))
+            .unwrap_or(areas[0]);
         let Some(profile) = ch32rv_flash::flash_controller_profile_for(db_family) else {
             return fail(
                 cli,
@@ -188,9 +199,19 @@ fn write(
         let r = t.with_flash_dm(|dm| {
             dm.set_boot_area(true);
             dm.flash_page_erase(pg, profile.mode)?;
-            dm.flash_program_page(pg, &buf, profile.mode)
+            if profile.mode == ch32rv_dmi::FlashProgMode::V103 {
+                dm.flash_program_page_v103_fast(pg, &buf)
+            } else {
+                dm.flash_program_page(pg, &buf, profile.mode)
+            }
         });
         if let Err(e) = r {
+            // en: Do not leave the hart halted with a program / erase mode bit set: a system reset
+            // puts the FLASH controller back (locked, no mode), when the user asked for a run.
+            // ja: 止めたまま FLASH の mode を残さない(run のときは system reset で戻す)。
+            if args.reset == ResetPolicy::Run {
+                t.system_reset();
+            }
             return fail(
                 cli,
                 CMD,
@@ -292,13 +313,20 @@ mod tests {
 
     #[test]
     fn every_boot_area_lies_in_the_system_span() {
-        for f in ["CH32V003", "CH32V006", "CH32X035", "CH32L103"] {
-            let a = ch32rv_flash::boot_area(f).expect("listed");
-            assert!(
-                SYSTEM_SPAN.contains(&a.base) && a.end() <= SYSTEM_SPAN.end,
-                "{f}"
-            );
+        for f in ["CH32V003", "CH32V006", "CH32X035", "CH32L103", "CH32V103"] {
+            let areas = ch32rv_flash::boot_areas(f);
+            assert!(!areas.is_empty(), "{f}");
+            for a in areas {
+                assert!(
+                    SYSTEM_SPAN.contains(&a.base) && a.end() <= SYSTEM_SPAN.end,
+                    "{f}"
+                );
+            }
         }
-        assert_eq!(ch32rv_flash::boot_area("CH32V20x"), None);
+        for f in [
+            "CH32V20x", "CH32V205", "CH32V307", "CH32V407", "CH32X315", "CH32H417", "CH32M030",
+        ] {
+            assert!(ch32rv_flash::boot_areas(f).is_empty(), "{f}");
+        }
     }
 }

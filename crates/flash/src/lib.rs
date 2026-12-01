@@ -157,25 +157,28 @@ impl BootArea {
     }
 }
 
-/// en: The BOOT area of a DB family, for the families whose BOOT area is meant to be rewritten (the
-/// EVT's `BootAsUser`): wch-protocols protocols/custom-bootloader.ja.md §2a, from each RM's flash
-/// memory organization. CH32V003 (and CH641) 1,920 B at 0x1FFFF000; CH32V00x, CH32X035 and CH32L103
-/// 3,328 B at 0x1FFF0000. The larger BOOT areas (V20x / V30x / V407 / X315 / H417, 28 KiB and up)
-/// and CH32V103's split one are not listed: nobody has rewritten them, and a mistake there loses
-/// the factory ISP for good.
-/// ja: BOOT 領域(EVT の BootAsUser の対象)。V003 は 0x1FFFF000 の 1,920 B、V00x・X035・L103 は
-/// 0x1FFF0000 の 3,328 B。大きい BOOT 領域と V103 の 2 分割のものは載せない。
-pub fn boot_area(family: &str) -> Option<BootArea> {
+/// en: The BOOT area of a DB family that ch32rv writes through the Debug Module (wch-protocols
+/// protocols/custom-bootloader.ja.md §2a, from each RM's flash memory organization): CH32V003 (and
+/// CH641) 1,920 B at 0x1FFFF000; CH32V00x, CH32X035 and CH32L103 3,328 B at 0x1FFF0000; CH32V103 in
+/// two parts around its option bytes (2 KiB at 0x1FFFF000, 1,792 B at 0x1FFFF900). Each was written
+/// and read back on the bench (2026-12-01). Empty for the rest: on CH32V20x, V307, V407, X315 and
+/// H417 the page erase with FLASH_BOOT_MODEKEYR unlocked leaves the 28 KiB BOOT area as it was and
+/// the fast program then never finishes (WRBSY); a CH32V205 does not even read at 0x1FFF8000; a
+/// CH32M030 has none.
+/// ja: DM で書ける family の BOOT 領域(1 つか、V103 は 2 つ)。V20x・V307・V407・X315・H417 は消去が
+/// 効かず書き込みが終わらない。V205 は 0x1FFF8000 を読めない。M030 には無い。それらは空。
+pub fn boot_areas(family: &str) -> &'static [BootArea] {
+    const fn a(base: u32, size: u32) -> BootArea {
+        BootArea { base, size }
+    }
+    const V003: [BootArea; 1] = [a(0x1FFF_F000, 1920)];
+    const SMALL: [BootArea; 1] = [a(0x1FFF_0000, 3328)];
+    const V103: [BootArea; 2] = [a(0x1FFF_F000, 2048), a(0x1FFF_F900, 1792)];
     match family {
-        "CH32V003" => Some(BootArea {
-            base: 0x1FFF_F000,
-            size: 1920,
-        }),
-        "CH32V006" | "CH32X035" | "CH32L103" => Some(BootArea {
-            base: 0x1FFF_0000,
-            size: 3328,
-        }),
-        _ => None,
+        "CH32V003" => &V003,
+        "CH32V006" | "CH32X035" | "CH32L103" => &SMALL,
+        "CH32V103" => &V103,
+        _ => &[],
     }
 }
 
