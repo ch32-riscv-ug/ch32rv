@@ -313,7 +313,7 @@ pub fn family_name(byte: u8) -> Option<&'static str> {
         0x49 => "CH641",
         0x4E => "CH32V00X",
         0x86 => "CH32V317",
-        // WCH-LinkE 2.22 + CH32M030, measured 2026-10-10 (docs/data-requests/measured).
+        // WCH-LinkE 2.22 + CH32M030, measured 2026-10-10.
         0x8E => "CH32M030",
         0x8B => "CH570/572",
         // WCH-LinkE 2.22 + CH32V407, measured 2026-10-10 (target-info-v407 capture).

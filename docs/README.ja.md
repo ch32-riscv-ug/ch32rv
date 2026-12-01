@@ -17,7 +17,6 @@ ch32rv の CLI、契約、設計を書いた文書の索引。どれも今の ch
 | [windows-wch-driver.ja.md](windows-wch-driver.ja.md) | Windows で WCH 純正ドライバのまま WCH-Link を使う経路(CH375 IOCTL、WinUSB 置換なし) |
 | [testing.ja.md](testing.ja.md) | 全 OS の実機テスト手順。転送用 fixture(pattern + family 別 runtest)は `tests/fixtures/` |
 | [release-plan.ja.md](release-plan.ja.md) | リリースの線引き・crates.io への publish・バイナリ・手順 |
-| [data-requests/](data-requests/README.ja.md) | ch32-device-data への CSV 作成依頼書と、その根拠の実測の記録(1 依頼 1 ファイル) |
 
 ## 言語ポリシー
 

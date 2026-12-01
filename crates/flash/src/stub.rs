@@ -8,7 +8,7 @@
 //! `src/flash_op.rs`(MIT/Apache-2.0、元は WCH EVT)から逐語転記したもので、digest を
 //! `version --json` に出す。ch32rv 自前の RAM loader は in-repo の source から作る
 //! (`crates/flash/loader/`)。手編集禁止。他 host tool の loader との突き合わせは
-//! docs/data-requests/0005-flash-stub-inventory.ja.md。
+//! wch-protocols の stub の目録。
 #![allow(clippy::all)]
 
 /// en: A stable FNV-1a 64-bit digest of every stub, for `version --json` reproducibility

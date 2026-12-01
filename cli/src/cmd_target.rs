@@ -96,7 +96,7 @@ pub fn info(cli: &Cli) -> ExitCode {
                             path.display()
                         ),
                         None => format!(
-                            "{} comes from the in-tree provisional overlay, not the generated DB - the part number is pending a data request (docs/data-requests/)",
+                            "{} comes from the in-tree provisional overlay, not the generated DB - the part number is pending in ch32-device-data",
                             s.sku
                         ),
                     },
@@ -593,7 +593,7 @@ pub(crate) const BLANKET_FACTORY: [u8; 16] = [
 
 /// en: True when the 16 bytes read back look like real option bytes: RDPR and USER each agree with
 /// their complement. Data/WRPR are deliberately not checked - CH32V103 ships those complements as
-/// `0xff` rather than the inverse (measured, docs/data-requests/measured/option-bytes-2026-09-06.md),
+/// `0xff` rather than the inverse (measured 2026-09-06),
 /// so requiring all eight pairs would reject a healthy part.
 /// ja: 読み戻した 16 byte が本物の option bytes に見えるか(RDPR と USER が補数と整合)。V103 は
 /// Data/WRPR の補数を持たない実測があるので、そこは検査しない。
@@ -1416,7 +1416,7 @@ mod tests {
     }
 
     /// en: Clearing read protection must not disturb the family-specific USER bits. These are the
-    /// bytes actually read off the bench (docs/data-requests/measured/option-bytes-2026-09-06.md):
+    /// bytes actually read off the bench (2026-09-06):
     /// CH32V20x ships `USER=0x3f` and CH32V003 `0xf7`, so a blanket 0xff would repartition SRAM
     /// (`RAM_CODE_MOD`) and change the NRST pin function (`RST_MODE`).
     /// ja: 保護解除で family 固有の USER bit を壊さないこと(実測値で固定)。

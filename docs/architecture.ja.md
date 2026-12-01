@@ -123,7 +123,7 @@ protocol の事実(byte 列・応答・status・実測)は **wch-protocols** の
 
 ## 3. target DB 生成
 
-**データ調達の原則**: tool が必要とする device データは ch32rv 内部で作らず、**`ch32-device-data` への CSV 追加依頼を第一**とする(依頼文書は `docs/data-requests/`)。依頼は即納されない前提で、納品までの間は `crates/target/provisional/` に暫定 overlay(依頼番号付き)を置いてよい。納品時に暫定側と突き合わせて受け入れ、受け入れたら暫定側の行を消す——2 系統を恒久的に併存させない。差分が出た場合は data repo 側を正として調査する。
+**データ調達の原則**: tool が必要とする device データは ch32rv 内部で作らず、**`ch32-device-data` への CSV 追加依頼を第一**とする(依頼は持ち主へ直接出し、依頼書を ch32rv に残さない)。依頼は即納されない前提で、納品までの間は `crates/target/provisional/` に暫定 overlay(出所付き)を置いてよい。納品時に暫定側と突き合わせて受け入れ、受け入れたら暫定側の行を消す——2 系統を恒久的に併存させない。差分が出た場合は data repo 側を正として調査する。
 
 | 項目 | 方針 |
 |---|---|
@@ -132,7 +132,7 @@ protocol の事実(byte 列・応答・status・実測)は **wch-protocols** の
 | 生成 | `cargo xtask db-gen [DATA_DIR]`(既定 `$CH32_DEVICE_DATA`、無ければ `../ch32-device-data`)が `crates/target/generated/*.csv` を作り、**commit する**。`ch32rv-target` は `include_str!` で埋め込むので、build はネットワークにも隣の repo にも依存しない |
 | 検査 | `cargo xtask db-check` が生成物をメモリ上で作り直し、commit 済みのものとデータを比べる。差があれば exit 1。`# source:` の行(data repo の rev)は無視するので、上流の commit が進んでもデータが同じなら通る。release workflow が版 bump の前に回す |
 | 再現性 | 生成物に入力の rev と sha256 を埋め、`version --json` の `target_db`(`source_rev`、`digest`)に出す |
-| verified | SKU ごとの「実機で device_id を確認した」flag。対象は xtask の `MEASURED`、根拠は `docs/data-requests/measured/` |
+| verified | SKU ごとの「実機で device_id を確認した」flag。対象は xtask の `MEASURED`(一覧そのものが記録) |
 | 手書き禁止 | 例外が要る場合も暫定 overlay として入れ、`ch32-device-data` への依頼と紐付ける |
 
 生成時の fail-closed: device_id の don't-care bits が [7:4] でない行、mask した device_id(`0xFFFFFF0F`)が実際に衝突する行は生成を止める。
