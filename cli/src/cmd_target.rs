@@ -724,19 +724,38 @@ fn parse_hex16(s: &str) -> Result<[u8; 16], String> {
 
 /// en: Read the 16 option bytes plus the DB family string (for USER-field names) - attach, halt,
 /// read, detach. ja: 16 byte の option bytes と DB family(USER field 名用)を読む。
+/// en: The option bytes a write starts from, read with the target stopped at its reset vector:
+/// what is read here is written back, and a read taken while the program ran can be wrong - on a
+/// UIAPduino whose sketch holds D- low, SWIO read data0 0xff as 0xf7 / 0xd7 (2026-12-02), and
+/// `option set` would have written that. Out of reset the pins and clocks are at their defaults.
+/// CH32H417 (and a reset that cannot stop) is only halted, as before.
+/// ja: 書き込みの元にする option bytes。リセットベクタで止めて読む(ここで読んだ値を書き戻すので。
+/// D- を Low にするスケッチの UIAPduino では、走った後の SWIO の読みで data0 0xff が 0xf7 / 0xd7 に
+/// なり、option set はそれを書くところだった)。H417 と止められないときは今までどおり halt だけ。
 fn read_option_bytes(cli: &Cli, cmd: &str) -> Result<(String, [u8; 16]), ExitCode> {
-    read_option_bytes_full(cli, cmd).map(|(_, db_family, ob)| (db_family, ob))
+    read_option_bytes_at(cli, cmd, true).map(|(_, db_family, ob)| (db_family, ob))
 }
 
 /// The option bytes with the target's family (for display) and DB family (for decoding).
 fn read_option_bytes_full(cli: &Cli, cmd: &str) -> Result<(String, String, [u8; 16]), ExitCode> {
+    read_option_bytes_at(cli, cmd, false)
+}
+
+/// [`read_option_bytes_full`], stopping the target at its reset vector first when `from_reset`.
+fn read_option_bytes_at(
+    cli: &Cli,
+    cmd: &str,
+    from_reset: bool,
+) -> Result<(String, String, [u8; 16]), ExitCode> {
     let mut got = None;
     let code = on_target(cli, cmd, |t, family, db_family| {
         let base = match option_base(db_family) {
             Ok(b) => b,
             Err(msg) => return fail(cli, cmd, ErrorKind::CapabilityUnsupported, msg, None),
         };
-        if let Err(e) = t.halt() {
+        let stopped =
+            from_reset && !db_family.eq_ignore_ascii_case("CH32H417") && t.reset_halt().is_ok();
+        if !stopped && let Err(e) = t.halt() {
             return fail(
                 cli,
                 cmd,
@@ -784,7 +803,11 @@ fn program_option(cli: &Cli, cmd: &str, new: &[u8; 16]) -> ExitCode {
         if let Some(w) = option_method_warning(db_family) {
             crate::warn("option-write-method", w);
         }
-        if let Err(e) = t.halt() {
+        // en: From a target stopped at its reset vector, as the bytes were read
+        // ([`read_option_bytes`]): the program that ran in between does not run under the write.
+        // ja: 読んだときと同じく、リセットベクタで止めてから書く(間に走ったプログラムを止める)。
+        let stopped = !db_family.eq_ignore_ascii_case("CH32H417") && t.reset_halt().is_ok();
+        if !stopped && let Err(e) = t.halt() {
             return fail(
                 cli,
                 cmd,
@@ -829,13 +852,13 @@ fn program_option(cli: &Cli, cmd: &str, new: &[u8; 16]) -> ExitCode {
         // ja: 検証は reset 後に行う。V103 は reset するまで書込前の像を読み続け、書けているのに
         // verify-mismatch を返していた(実測)。option bytes はどのみち reset で反映されるので、
         // reset してから読むのが意味的にも正しい。落ち着くまで数回読み直す。
-        // en: The reset stops at the reset vector: a program that writes the option bytes itself
-        // must not run before they are read back (a UIAPduino's sketch put its USER value into
-        // data0 within the 50 ms the target used to run, and `option set` reported its own write
-        // as a mismatch, 2026-12-02). Not on CH32H417 (as in `flash`: it stops only after code
-        // copied to RAM ran), nor where the reset cannot stop: there, reset, run 50 ms and halt.
-        // ja: reset はリセットベクタで止める(option を自分で書くプログラムが読み戻しの前に走らない
-        // ように。UIAPduino のスケッチが 50 ms の間に data0 を書き、自分の書き込みを不一致と報告した)。
+        // en: The reset stops at the reset vector, so the program does not run before the
+        // read-back: on a UIAPduino whose sketch holds D- low, SWIO reads after the sketch ran
+        // came back wrong (data0 0xff as 0xf7 / 0xd7) and `option set` reported its own correct
+        // write as a mismatch, 2026-12-02. Not on CH32H417 (as in `flash`: it stops only after
+        // code copied to RAM ran), nor where the reset cannot stop: there, reset, run 50 ms, halt.
+        // ja: reset はリセットベクタで止め、読み戻しの前にプログラムを走らせない(D- を Low にする
+        // スケッチの UIAPduino では、走った後の SWIO の読みが化け、正しい書き込みを不一致と報告した)。
         // H417 と止められないときは、今までどおり reset、50 ms、halt。
         // en: A reset that stops is not a system reset everywhere: over a WCH-Link the DM's
         // ndmreset left a CH32V103 reading its old option bytes. A mismatch after it is read
