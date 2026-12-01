@@ -1758,10 +1758,10 @@ pub fn power(cli: &Cli, cmd: &crate::args::PowerCmd) -> ExitCode {
         }
     };
     // en: The probe accepts every SetPower, but on a WCH-LinkE fw 2.22 the 3V3 output measured
-    // 3.24 V after `3v3 off` and after `5v off` alike (wch-protocols E167), and probe-powered targets
-    // kept running (E166). Say so on every "off": the acknowledgement is not evidence.
+    // 3.24 V after `3v3 off` and after `5v off` alike (wch-protocols pc-to-link §7), and probe-powered targets
+    // kept running (pc-to-link §7). Say so on every "off": the acknowledgement is not evidence.
     // ja: probe はどの SetPower も受理するが、LinkE fw 2.22 は `3v3 off` の後も 3V3 が 3.24 V のまま
-    // だった(E167)。受理は証拠にならないので、off のたびに伝える。
+    // だった(pc-to-link §7)。受理は証拠にならないので、off のたびに伝える。
     let turns_off = match cmd {
         PowerCmd::V3v3 { state } | PowerCmd::V5 { state } => matches!(state, SwitchState::Off),
         PowerCmd::Cycle { .. } => true,

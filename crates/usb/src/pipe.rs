@@ -1,12 +1,12 @@
 //! en: A byte stream over a vendor-class bulk pair (the OEP vendor bulk transport, oep-transports §1 /
 //! §3.3). IN is drained by a thread of its own, always, whatever the reader is doing: a probe's
 //! send FIFO that nobody empties stops it taking OUT too (a P4 over usbip with a 4 KiB vendor FIFO
-//! and a pipelined host deadlocked that way, E160), and a read never cancels a transfer (which
+//! and a pipelined host deadlocked that way, measured on an ESP32-P4 OEP probe), and a read never cancels a transfer (which
 //! would drop what arrived with it). Writes whose length is a multiple of wMaxPacketSize are
 //! followed by a zero-length transfer.
 //! ja: vendor class の bulk の組の上のバイト列(OEP の vendor bulk の経路)。IN は専用の thread が、読み手が
 //! 何をしていても常に汲む(誰も空けない probe の送信 FIFO は OUT も止める。usbip 越しの P4 と pipeline の
-//! host がそれで詰まった、E160)。read は転送を cancel しない。長さが wMaxPacketSize の倍数の書き込みには
+//! host がそれで詰まった、measured on an ESP32-P4 OEP probe)。read は転送を cancel しない。長さが wMaxPacketSize の倍数の書き込みには
 //! 長さ 0 の転送を続ける。
 
 use std::collections::VecDeque;

@@ -3029,12 +3029,12 @@ pub(crate) fn recover_special_erase(cli: &Cli, method: RecoverMethod) -> ExitCod
     // en: The special erase is the WCH-Link's own command, keyed by the family byte. It answers
     // `0x0f` when the erase took and `0x00` when it did not, so every family whose byte is known
     // may try it. It used to be gated on wlink's stub table, which was never a measurement (the
-    // only one is X035's `0x0f`, wch-protocols E162 / E164; E167 found the "power-off" does not
+    // only one is X035's `0x0f`, wch-protocols pc-to-link §11; pc-to-link §7 found the "power-off" does not
     // cut 3V3 at all) and left CH32H417 and the newer parts out. A family not seen confirming is
     // reported as unconfirmed below.
     // ja: 特殊消去は WCH-Link 自身の命令(family byte で指定)。効けば `0x0f`、効かなければ `0x00`
     // を返すので、family byte の分かるすべての family で試せる。以前は wlink の stub 表で絞っていた
-    // が、実測の裏付けは無かった(X035 の `0x0f` だけ。E167 では「電源断」で 3V3 は切れていない)。
+    // が、実測の裏付けは無かった(X035 の `0x0f` だけ。pc-to-link §7 では「電源断」で 3V3 は切れていない)。
     // en: Measured to do harm on a CH32H417 (2026-10-20, WCH-LinkE 2.22): the Link's own erase
     // routine for it left half-erased words in the code flash and rewrote the option bytes (USER
     // 0xff -> 0x3f, dropping USB / USART download; DATA and WRP left at the erased 0xe339). An
@@ -3093,13 +3093,13 @@ pub(crate) fn recover_special_erase(cli: &Cli, method: RecoverMethod) -> ExitCod
 
     // en: The probe answers `0x0f` when the erase took and `0x00` when it did not: on a CH32X035
     // the first attempt after the target stopped answering has come back `0x00` (~2.1 s) with the
-    // flash untouched, and the second `0x0f` (~0.2 s) with it erased (wch-protocols E162 / E164;
-    // E165 got `0x0f` first time). A `0x00` is an attempt that did not get the halt; in the stopped
-    // state a reset without a power loss follows and the next attempt erases (E168) - so repeat
+    // flash untouched, and the second `0x0f` (~0.2 s) with it erased (wch-protocols pc-to-link §11;
+    // pc-to-link §11 got `0x0f` first time). A `0x00` is an attempt that did not get the halt; in the stopped
+    // state a reset without a power loss follows and the next attempt erases (pc-to-link §7) - so repeat
     // on `0x00`. Other families' answers are not recorded, so a run that never sees `0x0f` is
     // reported as unconfirmed rather than failed.
     // ja: probe は消えたら `0x0f`、消えていなければ `0x00` を返す(X035 で 1 回目が `00`、2 回目
-    // `0f`。E162 / E164)。`00` なら繰り返す。他 family の応答は未記録なので、`0f` が一度も来なくても
+    // `0f`。pc-to-link §11)。`00` なら繰り返す。他 family の応答は未記録なので、`0f` が一度も来なくても
     // 失敗ではなく「未確認」として報告する。
     const ATTEMPTS: usize = 3;
     let mut answers: Vec<u8> = Vec::new();

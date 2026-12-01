@@ -286,9 +286,9 @@ fn diagnose(cli: &Cli) -> Result<Diagnosis, ExitCode> {
         // en: A known way to get here without any brick: a CH32X035 whose firmware runs with HPRE
         // bit 3 set (CFGR0 bit 7: HCLK /2, /4, ...) stops when a WCH-LinkE attaches - the attach
         // itself succeeds, its ESIG reads come back 0, and every later attach finds no target.
-        // The option bytes are untouched (wch-protocols E164). It cannot be seen before attaching.
+        // The option bytes are untouched (wch-protocols pc-to-link §11). It cannot be seen before attaching.
         // ja: brick でなくここに来る既知の経路: HPRE の bit 3(CFGR0 bit 7)を立てて走る X035 は
-        // LinkE の attach で止まる(E164)。option bytes は変わらない。attach 前には判定できない。
+        // LinkE の attach で止まる(pc-to-link §11)。option bytes は変わらない。attach 前には判定できない。
         let x035 = cli
             .chip
             .as_deref()
@@ -302,9 +302,9 @@ fn diagnose(cli: &Cli) -> Result<Diagnosis, ExitCode> {
         // en: No "retry with --connect-under-reset": the flag is not implemented. And there is no
         // erase-free route through a WCH-LinkE (fw 2.22): only the special erase keeps knocking on a
         // target that no longer answers until it gets a halt, `probe power 3v3 off` does not cut the
-        // target's power (E167), and DmiOp does not reach a target without a successful AttachChip
-        // (wch-protocols E166).
-        // ja: --connect-under-reset は未実装なので勧めない。LinkE では消さずに直す経路も無い(E166)。
+        // target's power (pc-to-link §7), and DmiOp does not reach a target without a successful AttachChip
+        // (wch-protocols pc-to-link §7).
+        // ja: --connect-under-reset は未実装なので勧めない。LinkE では消さずに直す経路も無い(pc-to-link §7)。
         notes.push(
             "if the probe's RST line is wired to the target's NRST, --method nrst erases through it; through a WCH-LinkE there is no way back that keeps the flash"
                 .to_owned(),
@@ -429,11 +429,11 @@ fn command_for(cli: &Cli, d: &Diagnosis, action: Action) -> Option<String> {
 
 /// The hedged caveats of a power-off recovery, shown whenever it is recommended or run.
 // en: Hedged on purpose. Despite its name, a WCH-LinkE (fw 2.22) keeps 3V3 up through this erase
-// and pulses RST (wch-protocols E167). With RST unwired the power never drops (E168): a healthy
+// and pulses RST (wch-protocols pc-to-link §7). With RST unwired the power never drops (pc-to-link §7): a healthy
 // target is halted and erased at once, and one stopped by an attach answers `0x00` first and
 // erases on a later attempt, after a reset whose source is not settled.
-// ja: 意図的に「可能性」で書く。LinkE fw 2.22 はこの消去の間も 3V3 を切らず RST を pulse する(E167)。
-// RST 未配線でも電源は落ちない(E168)。正常な target は 1 回で消え、attach で止まった target は
+// ja: 意図的に「可能性」で書く。LinkE fw 2.22 はこの消去の間も 3V3 を切らず RST を pulse する(pc-to-link §7)。
+// RST 未配線でも電源は落ちない(pc-to-link §7)。正常な target は 1 回で消え、attach で止まった target は
 // 1 回目が `0x00` で、出どころ未確定の reset の後の回で消える。
 const POWER_OFF_CAVEATS: [&str; 3] = [
     "despite its name, a WCH-LinkE (fw 2.22) was measured keeping its 3V3 output on during this erase and pulsing its RST line; wiring RST to the target's NRST may make it more reliable",

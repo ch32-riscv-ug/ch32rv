@@ -907,7 +907,7 @@ impl WchLink {
 
     /// en: Control the WCH-LinkE target-power output (SetPower, cmd 0x0d): 3.3V on=`09`/off=`0a`,
     /// 5V on=`0b`/off=`0c`. The probe acknowledges all four, but a WCH-LinkE fw 2.22 was measured
-    /// keeping 3V3 at 3.24 V after `0a` and after `0c` (wch-protocols E167). WCH-LinkE only - the caller must check the variant (the CH549 Link has
+    /// keeping 3V3 at 3.24 V after `0a` and after `0c` (wch-protocols pc-to-link §7). WCH-LinkE only - the caller must check the variant (the CH549 Link has
     /// no power output: fw 2.12 acknowledges `0a` / `0c`, and the CH32V103 on the same board ran on
     /// through 2 s of each, 2026-10-30). ja: WCH-LinkE の target 給電出力を制御(SetPower)。LinkE 限定。
     pub fn set_power(&mut self, rail_5v: bool, on: bool) -> Result<(), WchLinkError> {
@@ -965,20 +965,20 @@ impl WchLink {
     /// en: "Clear All Code Flash - By Power off" (EraseCodeFlash `0x0f`): the recovery for a target
     /// a normal attach cannot reach. Requires SetSpeed(family) first. LinkE/LinkW. Despite the
     /// name, a WCH-LinkE fw 2.22 keeps 3V3 up and pulses RST (67 low pulses of ~4 ms over ~2 s,
-    /// wch-protocols E167). With RST unwired the power never drops (E168): a healthy target is
+    /// wch-protocols pc-to-link §7). With RST unwired the power never drops (pc-to-link §7): a healthy target is
     /// halted in ~20 ms and mass-erased; one stopped by an attach answers `0x00` first and erases
     /// on a later attempt, after a reset whose source is not settled.
     /// ja: 「Clear All Code Flash - By Power off」。通常の attach が届かない target の復旧。SetSpeed
-    /// (family) が先に要る。名前に反し、LinkE fw 2.22 は 3V3 を切らず RST を pulse する(E167)。
-    /// RST 未配線でも電源は落ちない(E168)。正常な target は約 20 ms で halt して全消去、attach で
+    /// (family) が先に要る。名前に反し、LinkE fw 2.22 は 3V3 を切らず RST を pulse する(pc-to-link §7)。
+    /// RST 未配線でも電源は落ちない(pc-to-link §7)。正常な target は約 20 ms で halt して全消去、attach で
     /// 止まった target は 1 回目が `0x00` で、出どころ未確定の reset の後の回で消える。
     ///
     /// Returns the probe's status byte. On a CH32X035 (WCH-LinkE fw 2.22) `0x0f` means the erase
     /// took, and `0x00` (after ~2.1 s) that it did not - the first attempt after the target stopped
-    /// answering has come back `0x00` and the second `0x0f` (wch-protocols E162 / E164; E165 saw
+    /// answering has come back `0x00` and the second `0x0f` (wch-protocols pc-to-link §11; pc-to-link §11 saw
     /// `0x0f` first time).
     /// Other families' answers are not recorded yet.
-    /// ja: probe の status byte を返す。X035 では `0x0f` = 消えた、`0x00` = 消えていない(E162 / E164)。
+    /// ja: probe の status byte を返す。X035 では `0x0f` = 消えた、`0x00` = 消えていない(pc-to-link §11)。
     pub fn erase_code_flash_by_power_off(&mut self, family_byte: u8) -> Result<u8, WchLinkError> {
         self.set_speed(family_byte, Speed::default())?;
         let resp = self.command(&Request::erase_code_flash_by_power_off(family_byte))?;
