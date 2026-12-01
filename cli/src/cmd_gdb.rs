@@ -12,6 +12,8 @@ use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::process::ExitCode;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::Duration;
 
@@ -190,7 +192,11 @@ pub(crate) fn run_session<T: ch32rv_dmi::DtmAccess>(
         Peer::Pipe => GdbConn::pipe(),
     };
     let piped = matches!(conn, GdbConn::Pipe { .. });
-    let gdb = GdbStub::new(conn);
+    let shutdown = target.shutdown_flag();
+    let gdb = GdbStub::new(Conn {
+        inner: conn,
+        shutdown: shutdown.clone(),
+    });
     let outcome = gdb.run_blocking::<Ch32EventLoop<T>>(target);
     for page in target.restore_flash_breakpoints() {
         eprintln!(
@@ -209,6 +215,11 @@ pub(crate) fn run_session<T: ch32rv_dmi::DtmAccess>(
                 }
                 DisconnectReason::Kill => eprintln!("gdb: session killed"),
             }
+            ExitCode::SUCCESS
+        }
+        // `monitor shutdown` ends the session once its answer is out.
+        Err(e) if shutdown.load(Ordering::SeqCst) && e.is_connection_error() => {
+            eprintln!("gdb: shutdown (monitor shutdown)");
             ExitCode::SUCCESS
         }
         // GDB that started us on a pipe leaves by closing it.
@@ -259,6 +270,51 @@ impl GdbConn {
             buf: VecDeque::new(),
             closed: false,
         }
+    }
+}
+
+/// en: The connection the stub uses: GDB's, ended by `monitor shutdown` (the read after the
+/// answer reports the connection closed). ja: stub が使う接続。`monitor shutdown` の答えの後の
+/// 読みで「閉じた」と返して session を終える。
+struct Conn {
+    inner: GdbConn,
+    shutdown: Arc<AtomicBool>,
+}
+
+impl Conn {
+    fn ended(&self) -> Result<(), std::io::Error> {
+        if self.shutdown.load(Ordering::SeqCst) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::ConnectionAborted,
+                "monitor shutdown",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl Connection for Conn {
+    type Error = std::io::Error;
+
+    fn write(&mut self, byte: u8) -> Result<(), Self::Error> {
+        self.inner.write(byte)
+    }
+    fn write_all(&mut self, buf: &[u8]) -> Result<(), Self::Error> {
+        self.inner.write_all(buf)
+    }
+    fn flush(&mut self) -> Result<(), Self::Error> {
+        self.inner.flush()
+    }
+}
+
+impl ConnectionExt for Conn {
+    fn read(&mut self) -> Result<u8, Self::Error> {
+        self.ended()?;
+        self.inner.read()
+    }
+    fn peek(&mut self) -> Result<Option<u8>, Self::Error> {
+        self.ended()?;
+        self.inner.peek()
     }
 }
 
@@ -356,7 +412,7 @@ enum Ch32EventLoop<T: ch32rv_dmi::DtmAccess> {
 
 impl<T: ch32rv_dmi::DtmAccess> BlockingEventLoop for Ch32EventLoop<T> {
     type Target = Ch32Target<T>;
-    type Connection = GdbConn;
+    type Connection = Conn;
     type StopReason = SingleThreadStopReason<u32>;
 
     fn wait_for_stop_reason(

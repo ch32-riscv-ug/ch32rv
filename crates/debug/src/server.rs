@@ -123,9 +123,17 @@ pub struct Ch32Target<T: DtmAccess> {
     pending_flash: Vec<(u32, Vec<u8>)>,
     /// `monitor gdb_sync`: the next step reports a stop without stepping (as OpenOCD does).
     sync: bool,
+    /// `monitor shutdown`: the server ends after answering (as OpenOCD does).
+    shutdown: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl<T: DtmAccess> Ch32Target<T> {
+    /// en: Set by `monitor shutdown`: the connection reads it and ends the session once the
+    /// answer is out. ja: `monitor shutdown` で立つ。接続は答えを出した後にこれを見て終わる。
+    pub fn shutdown_flag(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+        self.shutdown.clone()
+    }
+
     /// en: Find a free hardware trigger slot (none used twice). Returns None when the core has
     /// no trigger module or all slots are taken.
     /// ja: 空いている HW trigger slot を探す。trigger 無し/全 slot 使用中なら None。
@@ -153,6 +161,7 @@ impl<T: DtmAccess> Ch32Target<T> {
             host: None,
             pending_flash: Vec::new(),
             sync: false,
+            shutdown: Default::default(),
         };
         t.dm().halt()?;
         t.save_mailbox();
@@ -627,10 +636,18 @@ impl<T: DtmAccess> MonitorCmd for Ch32Target<T> {
                 said(r, &mut out, "target running");
             }
             ["gdb_sync"] => self.sync = true,
+            ["shutdown"] => {
+                // en: OpenOCD's words; the server ends after this answer (an IDE that cannot stop
+                // the server's process, such as a Windows one started from WSL, ends it so).
+                // ja: OpenOCD と同じ文。この答えの後にサーバーは終わる。
+                self.shutdown
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                outputln!(out, "shutdown command invoked");
+            }
             [] => {}
             _ => outputln!(
                 out,
-                "ch32rv: monitor commands: reset halt | reset init | reset [run] | halt | resume | gdb_sync"
+                "ch32rv: monitor commands: reset halt | reset init | reset [run] | halt | resume | gdb_sync | shutdown"
             ),
         }
         Ok(())

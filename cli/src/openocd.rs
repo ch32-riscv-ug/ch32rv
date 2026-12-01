@@ -5,8 +5,10 @@
 //!
 //! - `-c "gdb_port pipe"`: RSP on stdin/stdout (`--pipe`); `-c "gdb_port N"`: TCP port N, with
 //!   OpenOCD's `Info : Listening on port N for gdb connections` line; `-c "bindto HOST"`: the
-//!   address to listen on (default 127.0.0.1). Other commands (`telnet_port`, `tcl_port`, `init`,
-//!   cortex-debug's own) are ignored.
+//!   address to listen on (default 127.0.0.1). `-c init` followed by `-c "reset halt"` (or
+//!   `reset init`) resets the target and holds it at its reset vector before GDB connects
+//!   (`--reset-halt`), as OpenOCD does. Other commands (`telnet_port`, `tcl_port`, cortex-debug's
+//!   own) are ignored. `monitor shutdown` ends the server, as OpenOCD's does.
 //! - `-f` / `--file` values of the form `ch32rv:chip=<chip>`, `ch32rv:probe=<address>`,
 //!   `ch32rv:speed=<speed>` name the chip, the probe and the speed (an empty value, or one
 //!   arduino-cli left unexpanded like `{debug.port}`, is none: the only probe there is). Other files (OpenOCD scripts, cortex-debug's helpers) are not read.
@@ -60,11 +62,18 @@ pub(crate) fn translate(argv: &[OsString]) -> Option<Vec<OsString>> {
     }
     let mut port = String::from("3333");
     let mut host = String::from("127.0.0.1");
+    let mut init = false;
+    let mut reset_halt = false;
     for c in commands.iter().flat_map(|c| c.split([';', '\n'])) {
         let words: Vec<&str> = c.split_whitespace().collect();
         match words.as_slice() {
             ["gdb_port", p] => port = (*p).to_owned(),
             ["bindto", h] => host = (*h).to_owned(),
+            ["init"] => init = true,
+            // en: After `init`, OpenOCD resets the target and holds it at its reset vector before
+            // GDB connects (an IDE does so to stop before setup()); `--reset-halt` does the same.
+            // ja: `init` の後の `reset halt` は、GDB が来る前に reset して止める。`--reset-halt` と同じ。
+            ["reset", "halt" | "init"] if init => reset_halt = true,
             _ => {}
         }
     }
@@ -93,6 +102,9 @@ pub(crate) fn translate(argv: &[OsString]) -> Option<Vec<OsString>> {
         }
     }
     out.extend(["gdb".into(), "--openocd".into()]);
+    if reset_halt {
+        out.push("--reset-halt".into());
+    }
     if port == "pipe" {
         out.push("--pipe".into());
     } else {
@@ -216,5 +228,43 @@ mod tests {
         ])
         .unwrap_or_default();
         assert!(!v.iter().any(|a| a == "--probe"), "{v:?}");
+    }
+
+    #[test]
+    fn init_then_reset_halt_resets_before_gdb() {
+        // A VS Code extension (cppdbg): ... -c "gdb_port pipe" -c init -c "reset halt"
+        let v = t(&[
+            "/x/ch32rv",
+            "-f",
+            "ch32rv:chip=CH32V203C8T6",
+            "-c",
+            "gdb_port pipe",
+            "-c",
+            "init",
+            "-c",
+            "reset halt",
+        ])
+        .unwrap_or_default();
+        assert_eq!(
+            v,
+            [
+                "/x/ch32rv",
+                "--non-interactive",
+                "--chip",
+                "CH32V203C8T6",
+                "gdb",
+                "--openocd",
+                "--reset-halt",
+                "--pipe"
+            ]
+        );
+        // Without init (Arduino IDE 2 / cortex-debug), and a reset before init: no reset.
+        for args in [
+            &["/x/ch32rv", "-c", "gdb_port 50000"][..],
+            &["/x/ch32rv", "-c", "reset halt", "-c", "init"][..],
+        ] {
+            let v = t(args).unwrap_or_default();
+            assert!(!v.iter().any(|a| a == "--reset-halt"), "{v:?}");
+        }
     }
 }
