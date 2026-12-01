@@ -1572,6 +1572,27 @@ fn flash_attached(
         Ok(i) => i,
         Err(e) => return fail(cli, CMD, ErrorKind::Usage, e.to_string(), None),
     };
+    // en: Every segment inside code flash, as over a WCH-Link (0.46.0 and earlier took any
+    // address here: an image at 0x1FFFF000 went to the loader as if it were code flash).
+    // ja: 全 segment が code flash に入ること(0.46.0 までは確かめず、どの番地も loader に渡していた)。
+    let flash_bytes =
+        chip_id.and_then(
+            |id| match ch32rv_target::Db::builtin().resolve_by_chip_id(id) {
+                ch32rv_target::Resolution::Sku(s) => Some(s.flash_bytes),
+                _ => None,
+            },
+        );
+    if let Some(size) = flash_bytes.filter(|s| *s > 0)
+        && let Err(e) = image.check_within_flash(ch32rv_flash::CODE_FLASH_START, size)
+    {
+        return fail(
+            cli,
+            CMD,
+            ErrorKind::Usage,
+            e.to_string(),
+            Some("wrong --chip or --at?"),
+        );
+    }
     // Halt before the first instruction, so a running watchdog cannot reset the part mid-write.
     if let Err(e) = t.reset(ResetMode::HaltAtReset) {
         return fail(

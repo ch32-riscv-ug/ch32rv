@@ -151,19 +151,32 @@ pub(crate) fn flash(cli: &Cli, args: &FlashArgs, image: Image) -> ExitCode {
                 None,
             );
         };
-        write(cli, args, t, family, area, profile, &image)
+        let to = To {
+            family,
+            db_family,
+            area,
+            profile,
+        };
+        write(cli, args, t, &to, &image)
     })
+}
+
+/// Where a write goes: the family (shown and looked up), its BOOT area and FLASH controller.
+struct To<'a> {
+    family: &'a str,
+    db_family: &'a str,
+    area: BootArea,
+    profile: ch32rv_flash::FlashCtrlProfile,
 }
 
 fn write(
     cli: &Cli,
     args: &FlashArgs,
     t: &mut OnTarget<'_, '_>,
-    family: &str,
-    area: BootArea,
-    profile: ch32rv_flash::FlashCtrlProfile,
+    to: &To<'_>,
     image: &Image,
 ) -> ExitCode {
+    let (family, db_family, area, profile) = (to.family, to.db_family, to.area, to.profile);
     let started = std::time::Instant::now();
     if let Err(e) = t.halt() {
         return fail(
@@ -179,7 +192,50 @@ fn write(
         image.segments.iter().map(|s| (s.addr, s.data.len() as u32)),
         page,
     );
-    for &pg in &pages {
+    // en: On an OEP probe, the RAM loader with the BOOT area unlocked first: one run writes the
+    // pages back to back (about 1 s for a V003's 1,920 B, against 21 s page by page over a slow
+    // probe link). Not on a CH32V103, whose loader programs halfwords, which the BOOT area ignores.
+    // ja: OEP では、BOOT の鍵を外してから RAM loader で書く(page ごとの DMI より速い)。V103 は除く。
+    let loader = match t {
+        OnTarget::Oep(_) if profile.mode != ch32rv_dmi::FlashProgMode::V103 => {
+            ch32rv_flash::loader::plan_for_family(db_family)
+        }
+        _ => None,
+    };
+    if let (Some(plan), OnTarget::Oep(x)) = (loader, &mut *t) {
+        use ch32rv_dmi::TargetAccess;
+        let keys = [
+            (0x4002_2004, 0x4567_0123),
+            (0x4002_2004, 0xCDEF_89AB),
+            (0x4002_2028, 0x4567_0123),
+            (0x4002_2028, 0xCDEF_89AB),
+            (0x4002_2024, 0x4567_0123),
+            (0x4002_2024, 0xCDEF_89AB),
+        ];
+        let r = keys
+            .iter()
+            .try_for_each(|&(reg, key)| x.t.write_words(reg, &[key]).map_err(|e| e.to_string()))
+            .and_then(|()| {
+                ch32rv_flash::loader::program(&mut x.t, plan, &image.segments, &mut |_, _| {})
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+            });
+        if let Err(e) = r {
+            if args.reset == ResetPolicy::Run {
+                t.system_reset();
+            }
+            return fail(
+                cli,
+                CMD,
+                ErrorKind::TransferFailed,
+                format!("BOOT area: {e}"),
+                Some(
+                    "the BOOT area may now hold a part of the image: write it again (the debug probe reaches the chip whatever the BOOT area holds)",
+                ),
+            );
+        }
+    }
+    for &pg in pages.iter().filter(|_| loader.is_none()) {
         // en: The page as it is, with the image laid over it: the bytes outside the image stay.
         // ja: 今の page に image を重ねる(image の外の byte は残す)。
         let mut buf = match t.read_mem(pg, page) {
