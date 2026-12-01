@@ -86,6 +86,31 @@ pub struct Chunk {
     pub gap: u64,
     /// More is buffered than one read carried.
     pub more: bool,
+    /// en: Offsets in `data` before which the target discarded output (a console's lost mark with
+    /// detail target_discard, dmseq's D, oep-if-console §2): the output breaks there. Only a
+    /// console whose probe offers marks reports them.
+    /// ja: target が出力を捨てた位置(data 内の offset。その byte の前で途切れている)。
+    pub breaks: Vec<usize>,
+}
+
+/// en: One mark (oep-if-common §1.3): serial(u32) position(u64) kind(u8) time_ns(u64) detail(u8).
+/// ja: マーク 1 つ。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Mark {
+    pub serial: u32,
+    pub position: u64,
+    pub kind: u8,
+    pub time_ns: u64,
+    pub detail: u8,
+}
+
+/// en: Where a console reader is in the marks: the next serial to ask for (None: from the oldest
+/// kept) and the break positions read ahead of the bytes.
+/// ja: marks の読み位置(次に求める serial)と、まだ本文が届いていない切れ目の位置。
+#[derive(Debug, Clone, Default)]
+struct MarkCursor {
+    next: Option<u32>,
+    ahead: Vec<u64>,
 }
 
 /// A stream with the reader's position.
@@ -93,6 +118,10 @@ pub struct Chunk {
 pub struct PosStream {
     kind: Kind,
     pub pos: u64,
+    /// The console's marks cursor (None: not read yet / the probe offers no marks).
+    marks: Option<MarkCursor>,
+    /// Whether the probe offers marks on this console (asked once).
+    has_marks: Option<bool>,
 }
 
 impl PosStream {
@@ -147,6 +176,8 @@ impl PosStream {
                 stream: u32::from_le_bytes([a[0], a[1], a[2], a[3]]),
             },
             pos: 0,
+            marks: None,
+            has_marks: None,
         })
     }
 
@@ -199,6 +230,8 @@ impl PosStream {
     ) -> Result<(), OepError> {
         let fresh = Self::open_console(p, connection, mech)?;
         self.kind = fresh.kind;
+        self.marks = None;
+        self.has_marks = None;
         self.pos = self.read(p, From::Oldest, 0)?.0;
         Ok(())
     }
@@ -255,6 +288,8 @@ impl PosStream {
             let s = PosStream {
                 kind: Kind::Uart { func },
                 pos: 0,
+                marks: None,
+                has_marks: Some(false),
             };
             match s.configure_baud(p, baud) {
                 Ok(real) => return Ok((s, real)),
@@ -326,6 +361,7 @@ impl PosStream {
                 data: data.to_vec(),
                 gap: 0,
                 more: a[8] & crate::registry::common::enum_::read_flags::MORE != 0,
+                breaks: Vec::new(),
             },
         ))
     }
@@ -356,17 +392,91 @@ impl PosStream {
             Err(OepError::Rejected { reason, .. })
                 if reason == crate::registry::reject_reasons::RESULT_LOST =>
             {
-                return Ok(Chunk {
-                    data: Vec::new(),
-                    gap: 0,
-                    more: false,
-                });
+                return Ok(Chunk::default());
             }
             r => r?,
         };
         c.gap = start.saturating_sub(self.pos);
         self.pos = start + c.data.len() as u64;
+        if !c.data.is_empty() {
+            c.breaks = self.discard_breaks(p, start, self.pos)?;
+        }
         Ok(c)
+    }
+
+    /// en: The marks from `from_serial` (one answer; `more` says whether more follow). Lock-free.
+    /// ja: from_serial からの marks(1 回の答え)。
+    pub fn marks(&self, p: &mut Probe, from_serial: u32) -> Result<(bool, Vec<Mark>), OepError> {
+        let (func, mut pl) = self.head();
+        pl.extend_from_slice(&from_serial.to_le_bytes());
+        let a = check(p.call(func, console::op::MARKS, pl)?)?;
+        parse_marks(&a)
+    }
+
+    /// en: Where in `start..end` (the bytes just read) the target discarded output: a console's
+    /// lost marks with detail target_discard, whose position is that of the first byte after the
+    /// discard (oep-if-console §2). Marks are read only when bytes came (a discard is marked just
+    /// before the bytes that follow it); one ahead of the bytes is kept for the next read, one
+    /// behind them (evicted bytes, or before the reader started) is dropped.
+    /// ja: 読んだ範囲の中で target が出力を捨てた位置。本文が来たときだけ marks を読み、先の印は
+    /// 次まで取っておき、後ろの印は捨てる。
+    fn discard_breaks(
+        &mut self,
+        p: &mut Probe,
+        start: u64,
+        end: u64,
+    ) -> Result<Vec<usize>, OepError> {
+        use crate::registry::common::enum_::mark_kind;
+        use console::enums::mark_detail_lost::TARGET_DISCARD;
+        let Kind::Console { func, .. } = self.kind else {
+            return Ok(Vec::new());
+        };
+        let has = match self.has_marks {
+            Some(h) => h,
+            None => {
+                let h = p.offers(func, console::op::MARKS)?;
+                self.has_marks = Some(h);
+                h
+            }
+        };
+        if !has {
+            return Ok(Vec::new());
+        }
+        let mut cur = self.marks.take().unwrap_or_default();
+        for _ in 0..64 {
+            let (more, got) = match self.marks(p, cur.next.unwrap_or(0)) {
+                Ok(x) => x,
+                Err(e) => {
+                    self.marks = Some(cur);
+                    return Err(e);
+                }
+            };
+            for m in &got {
+                if m.kind == mark_kind::LOST && m.detail == TARGET_DISCARD {
+                    cur.ahead.push(m.position);
+                }
+            }
+            if let Some(last) = got.last() {
+                cur.next = Some(last.serial.wrapping_add(1));
+            } else if cur.next.is_none() {
+                // No mark kept yet: the first one the probe adds is asked for from the oldest.
+                break;
+            }
+            if !more {
+                break;
+            }
+        }
+        let mut breaks: Vec<usize> = cur
+            .ahead
+            .iter()
+            .filter(|&&x| x >= start && x < end)
+            .map(|&x| (x - start) as usize)
+            .collect();
+        breaks.sort_unstable();
+        breaks.dedup();
+        cur.ahead.retain(|&x| x >= end);
+        self.marks = Some(cur);
+        Ok(breaks)
     }
 
     /// en: Send `data` to the target; returns how many bytes were taken (the rest is sent again
@@ -410,5 +520,57 @@ impl PosStream {
         Ok(a.get(..2)
             .map(|b| usize::from(u16::from_le_bytes([b[0], b[1]])))
             .unwrap_or(0))
+    }
+}
+
+/// more(u8) count(u8) count x mark(22) [TLV] (oep-if-common §1.3).
+fn parse_marks(a: &[u8]) -> Result<(bool, Vec<Mark>), OepError> {
+    let (Some(&more), Some(&count)) = (a.first(), a.get(1)) else {
+        return Err(OepError::Malformed("marks answer too short".into()));
+    };
+    let mut out = Vec::with_capacity(usize::from(count));
+    for i in 0..usize::from(count) {
+        let Some(m) = a.get(2 + i * 22..2 + (i + 1) * 22) else {
+            return Err(OepError::Malformed(
+                "marks answer shorter than its count".into(),
+            ));
+        };
+        let u32_at = |o: usize| u32::from_le_bytes([m[o], m[o + 1], m[o + 2], m[o + 3]]);
+        let u64_at = |o: usize| u64::from(u32_at(o)) | (u64::from(u32_at(o + 4)) << 32);
+        out.push(Mark {
+            serial: u32_at(0),
+            position: u64_at(4),
+            kind: m[12],
+            time_ns: u64_at(13),
+            detail: m[21],
+        });
+    }
+    Ok((more != 0, out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn marks_are_read_from_their_answer() {
+        let mut a = vec![0u8, 2];
+        for (serial, pos, kind, detail) in [(7u32, 0x1_0000_0005u64, 1u8, 0x40u8), (8, 9, 0x40, 1)]
+        {
+            a.extend_from_slice(&serial.to_le_bytes());
+            a.extend_from_slice(&pos.to_le_bytes());
+            a.push(kind);
+            a.extend_from_slice(&123u64.to_le_bytes());
+            a.push(detail);
+        }
+        let (more, m) = parse_marks(&a).unwrap_or_default();
+        assert!(!more);
+        assert_eq!(m.len(), 2);
+        assert_eq!(
+            (m[0].serial, m[0].position, m[0].kind, m[0].detail),
+            (7, 0x1_0000_0005, 1, 0x40)
+        );
+        assert_eq!((m[1].time_ns, m[1].kind), (123, 0x40));
+        assert!(parse_marks(&a[..30]).is_err());
     }
 }

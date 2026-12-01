@@ -1863,6 +1863,28 @@ pub(crate) struct ConsoleSession {
     max_speed_hz: Option<u32>,
     /// What is read, as `--source` names it (the mechanism chosen when none was given).
     source_name: &'static str,
+    /// The last byte handed out was not a line end (a discard there breaks the line).
+    mid_line: bool,
+}
+
+/// en: A chunk's bytes with a line end put where the target discarded output mid-line (dmseq's D,
+/// reported as a lost mark with detail target_discard: oep-if-console §2), as the WCH-Link path
+/// does from the frame's D (source.rs).
+/// ja: target が行の途中で出力を捨てた所に改行を入れる(WCH-Link 経由と同じ)。
+fn with_breaks(c: ch32rv_oep::stream::Chunk, mid_line: &mut bool) -> Vec<u8> {
+    let mut out = Vec::with_capacity(c.data.len() + c.breaks.len());
+    let mut at = c.breaks.iter().peekable();
+    for (i, &b) in c.data.iter().enumerate() {
+        while at.next_if(|&&x| x <= i).is_some() {
+            if *mid_line {
+                out.push(b'\n');
+                *mid_line = false;
+            }
+        }
+        out.push(b);
+        *mid_line = b != b'\n';
+    }
+    out
 }
 
 /// How long a console reads nothing before the monitor checks that its stream is still open.
@@ -2106,6 +2128,7 @@ impl ConsoleSession {
             quiet_since: Instant::now(),
             max_speed_hz,
             source_name,
+            mid_line: false,
         })
     }
 
@@ -2123,7 +2146,9 @@ impl ConsoleSession {
                         self.relink()?;
                         return Ok(Vec::new());
                     }
-                    r => r.map(|c| c.data).map_err(|e| e.to_string())?,
+                    r => r
+                        .map(|c| with_breaks(c, &mut self.mid_line))
+                        .map_err(|e| e.to_string())?,
                 };
                 if !data.is_empty() {
                     self.quiet_since = Instant::now();
@@ -3550,5 +3575,27 @@ mod tests {
         assert!(super::unit_among("9489DD2AE0953650", &serials));
         assert!(!super::unit_among("0070070d9394", &serials));
         assert!(!super::unit_among("", &serials));
+    }
+
+    #[test]
+    fn a_discard_mid_line_breaks_the_line() {
+        let chunk = |data: &[u8], breaks: Vec<usize>| ch32rv_oep::stream::Chunk {
+            data: data.to_vec(),
+            breaks,
+            ..Default::default()
+        };
+        let mut mid = false;
+        assert_eq!(super::with_breaks(chunk(b"abc", vec![]), &mut mid), b"abc");
+        // A break at the first byte, after an unfinished line from the last chunk.
+        assert_eq!(
+            super::with_breaks(chunk(b"de\nf", vec![0]), &mut mid),
+            b"\nde\nf"
+        );
+        // At a line start nothing is added; mid-line it is.
+        assert_eq!(
+            super::with_breaks(chunk(b"\ngh", vec![1, 2]), &mut mid),
+            b"\ng\nh"
+        );
+        assert!(mid);
     }
 }
