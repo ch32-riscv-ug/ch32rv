@@ -356,6 +356,21 @@ impl OnTarget<'_, '_> {
         }
     }
 
+    /// en: Reset the target and stop it at the reset vector, before its program runs (the DM's
+    /// ndmreset with haltreq over a WCH-Link, the probe's halt-at-reset on OEP).
+    /// ja: reset してリセットベクタで止める(プログラムが走る前)。
+    pub(crate) fn reset_halt(&mut self) -> Result<(), String> {
+        match self {
+            OnTarget::Wch(s) => s.dm().reset_halt().map_err(|e| e.to_string()),
+            OnTarget::Oep(x) => {
+                ch32rv_dmi::TargetAccess::reset(&mut x.t, ch32rv_dmi::ResetMode::HaltAtReset)
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+            }
+            OnTarget::OepHart(..) => Err("a reset is not taken through core 1".to_owned()),
+        }
+    }
+
     /// Let the hart run (the probe's own resume on OEP, so it polls its console again).
     pub(crate) fn resume(&mut self) -> Result<(), ch32rv_dmi::DmiError> {
         match self {
@@ -814,19 +829,36 @@ fn program_option(cli: &Cli, cmd: &str, new: &[u8; 16]) -> ExitCode {
         // ja: 検証は reset 後に行う。V103 は reset するまで書込前の像を読み続け、書けているのに
         // verify-mismatch を返していた(実測)。option bytes はどのみち reset で反映されるので、
         // reset してから読むのが意味的にも正しい。落ち着くまで数回読み直す。
-        t.system_reset();
-        std::thread::sleep(Duration::from_millis(50));
-        if let Err(e) = t.halt() {
-            return fail(
-                cli,
-                cmd,
-                ErrorKind::AttachFailed,
-                format!("halt after the option reset failed: {e}"),
-                None,
-            );
-        }
+        // en: The reset stops at the reset vector: a program that writes the option bytes itself
+        // must not run before they are read back (a UIAPduino's sketch put its USER value into
+        // data0 within the 50 ms the target used to run, and `option set` reported its own write
+        // as a mismatch, 2026-12-02). Not on CH32H417 (as in `flash`: it stops only after code
+        // copied to RAM ran), nor where the reset cannot stop: there, reset, run 50 ms and halt.
+        // ja: reset はリセットベクタで止める(option を自分で書くプログラムが読み戻しの前に走らない
+        // ように。UIAPduino のスケッチが 50 ms の間に data0 を書き、自分の書き込みを不一致と報告した)。
+        // H417 と止められないときは、今までどおり reset、50 ms、halt。
+        // en: A reset that stops is not a system reset everywhere: over a WCH-Link the DM's
+        // ndmreset left a CH32V103 reading its old option bytes. A mismatch after it is read
+        // again after a system reset (the program then runs for 50 ms first, as before).
+        // ja: 止める reset は、どこでも system reset とは限らない(WCH-Link の ndmreset では V103
+        // が古い option を読み続けた)。そこで不一致なら、system reset の後にもう一度読む。
+        let matches = |after: &[u8]| (0..16).step_by(2).all(|i| after.get(i) == Some(&new[i]));
+        let stopped = !db_family.eq_ignore_ascii_case("CH32H417") && t.reset_halt().is_ok();
         let mut after = Vec::new();
-        {
+        for pass in 0..2 {
+            if pass == 1 || !stopped {
+                t.system_reset();
+                std::thread::sleep(Duration::from_millis(50));
+                if let Err(e) = t.halt() {
+                    return fail(
+                        cli,
+                        cmd,
+                        ErrorKind::AttachFailed,
+                        format!("halt after the option reset failed: {e}"),
+                        None,
+                    );
+                }
+            }
             for attempt in 0..3 {
                 if attempt > 0 {
                     std::thread::sleep(Duration::from_millis(50));
@@ -843,9 +875,12 @@ fn program_option(cli: &Cli, cmd: &str, new: &[u8; 16]) -> ExitCode {
                         );
                     }
                 };
-                if (0..16).step_by(2).all(|i| after.get(i) == Some(&new[i])) {
+                if matches(&after) {
                     break;
                 }
+            }
+            if matches(&after) || !stopped {
+                break;
             }
         }
         // The option bytes are in place: let the target run its (possibly erased) program.
