@@ -35,7 +35,7 @@ pub struct Cli {
     /// Target SKU or family (auto-detected when omitted; fail-closed on ambiguity)
     #[arg(long, global = true, env = "CH32RV_CHIP")]
     pub chip: Option<String>,
-    /// Core index: H417 core 1 supports direct WCH-Link dbg (without reset) and read
+    /// Core index: CH32H417 core 1 supports dbg (without reset) and read, over a WCH-Link or an OEP probe
     #[arg(long, global = true, default_value_t = 0)]
     pub core: u32,
     /// Debug speed: low|medium|high|<kHz>
@@ -256,7 +256,7 @@ pub enum ReadFormat {
     Bin,
     /// Human hex + ASCII dump (renamed from `hex` to avoid clashing with Intel HEX).
     HexDump,
-    /// Intel HEX (same format `flash --format ihex` reads).
+    /// Intel HEX (the format `flash --format hex` reads).
     Ihex,
 }
 
@@ -525,7 +525,7 @@ pub struct MonitorArgs {
     /// The serial port's path (default: the CDC of the probe --probe selects)
     #[arg(long)]
     pub port: Option<String>,
-    /// Baud rate of the physical UART bridge (uart only)
+    /// Baud rate of the UART (uart and fixture-uart only)
     #[arg(long, default_value_t = 115200)]
     pub baud: u32,
 }
@@ -794,7 +794,7 @@ pub enum Shell {
 
 #[derive(Subcommand)]
 pub enum BrokerCmd {
-    /// Where the probe's broker listens (`--json`: result {endpoint: "127.0.0.1:<port>" | null, pid, transport, version})
+    /// Where the probe's broker listens (`--json`: result {endpoint: "127.0.0.1:<port>" | null, pid, transport, version, implementation, file})
     Endpoint,
     /// Run the broker (started by the commands that use the probe; not for users)
     #[command(hide = true)]

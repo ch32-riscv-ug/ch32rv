@@ -71,7 +71,7 @@ process の exit は tool のコードだけ。target の exit code を process 
 
 ## 8. 終了コードの文書と予約
 
-- 終了コードの表は cli.ja.md §3.6 だけ。20 は 1 つ(`target-no-response` と `target-not-in-db` は kind で分ける)。21(target-protected)は HID の読み出し保護と loader の書き込み保護で出す。24 は、各コマンドがその操作に要るものが無いと分かった所で出す。
+- 終了コードの表は cli.ja.md §3.6 だけ。20 は 1 つ(`target-no-response` と `target-not-in-db` は kind で分ける)。21(target-protected)は、`--unprotect` 無しで読み出し保護に当たった debug probe の `flash` と `isp flash`、HID の読み出し保護、loader の書き込み保護で出す。24 は、各コマンドがその操作に要るものが無いと分かった所で出す。
 - 71 は欠番で、使い回さない。
 - 予約だけのコマンドは持たない。知らないコマンドは usage の誤り(exit 2)。
 - crates.io の `ch32rv-contract` の `ExitCode` は `#[non_exhaustive]`(番号を足しても利用者の match が壊れない)。
@@ -81,7 +81,7 @@ process の exit は tool のコードだけ。target の exit code を process 
 効かない経路で受けた global は、無視せずに断る。
 
 - `--dry-run`: 対応していないコマンドは exit 2 で断る。
-- `--core`: 直接 WCH-Link 接続の CH32H417 の `--core 1` の `dbg`(`halt --reset` を除く)と `read` だけ。その他の非 0 は capability-unsupported(exit 24)で断る。halt / resume / step の DMCONTROL は選択を保持する。根拠は [H417 コア選択実測](data-requests/0009-h417-core-selection.ja.md)。
+- `--core`: CH32H417 の `--core 1`(WCH-Link でも OEP の probe でも)の `dbg`(`halt --reset` を除く)と `read` だけ。その他の非 0 は capability-unsupported(exit 24)で断る。halt / resume / step の DMCONTROL は選択を保持する。根拠は [H417 コア選択実測](data-requests/0009-h417-core-selection.ja.md)。
 - `--connect-under-reset`: WCH-Link と OEP の probe で使える(cli.ja.md §3.1)。OEP の probe の `flash` でも使える(0.31.2 までは exit 24)。
 - `--pins` は OEP の probe へ行かないコマンドで、`--release-dm` は OEP の probe へ行くコマンドで exit 24(`arduino monitor` はアドレスを IDE から受けるので断らない)。
 - config の `[defaults] chip`: `--chip` も `CH32RV_CHIP` も無いときに使う。
@@ -89,7 +89,7 @@ process の exit は tool のコードだけ。target の exit code を process 
 ## 10. config の置き場と環境変数
 
 - config の置き場: `./ch32rv.toml`、次に OS ごとの場所(Linux `$XDG_CONFIG_HOME/ch32rv/config.toml`、無ければ `~/.config/ch32rv/config.toml`。macOS `~/Library/Application Support/ch32rv/config.toml`。Windows `%APPDATA%\ch32rv\config.toml`)。
-- 環境変数は cli.ja.md §3.2 の表。切り分け用の変数(`CH32RV_PORT_SPEED`、`CH32RV_USB_TRACE`、`CH32RV_OEP_TRACE`)は契約の外。
+- 環境変数は cli.ja.md §3.2 の表。切り分け用の変数(`CH32RV_PORT_SPEED`、`CH32RV_USB_TRACE`、`CH32RV_OEP_TRACE`、`CH32RV_MONITOR_LOG`)は契約の外。
 
 ## 11. udev の規則
 

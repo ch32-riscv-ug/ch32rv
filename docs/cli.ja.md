@@ -22,7 +22,7 @@ ch32rv
 ├─ write                       生メモリ/領域書き込み(上級)                        [minichlink -w, wlink write-mem]
 ├─ erase                       消去(chip/region/range)                            [各 tool]
 ├─ reset                       リセット(run/halt/dm) + --confirm-run              [wlink reset]
-├─ run <elf>                   書き込み+実行+出力監視+target の結果(exit 0 / 60)  [probe-rs run/attach]
+├─ run <elf>                   書き込み+実行+出力監視+target の結果(exit 0 / 60〜62)  [probe-rs run/attach]
 ├─ recover                     診断+復旧(auto/power-off/nrst/unprotect/unbrick) [wlink erase --method, minichlink -u, LinkUtility]
 │
 ├─ probe                       probe 本体の管理
@@ -96,7 +96,7 @@ ch32rv
 | `--non-interactive` | | off | 対話プロンプトを全て拒否に変える |
 | `--yes` | | off | 破壊操作の確認を省略 |
 | `--lock-timeout <s>` | | 10 | probe が使用中のときの待ち時間(§3.7)。WCH-Link は device lock、OEP の probe は他の host の session の lock(lease)を待つ。取れなければ exit 13 |
-| `--timeout <s>` | | 3秒 | transport timeout(probe との転送 1 回の上限)の上書き。WCH-Link、OEP の probe(コマンドとブローカーの間、そのコマンドが起動したブローカーと probe の間)、`isp`。`boot` には当てはまらない |
+| `--timeout <s>` | | 3秒(`isp` は 5 秒、OEP の TCP は 15 秒) | transport timeout(probe との転送 1 回の上限)の上書き。WCH-Link、OEP の probe(コマンドとブローカーの間、そのコマンドが起動したブローカーと probe の間)、`isp`。`boot` には当てはまらない |
 | `--duration <s>` | | Ctrl-C まで | streaming コマンド(`monitor` / `run`、`flash --monitor`)の実行時間。ほかのコマンドには当てはまらない |
 | `--capture <path>` | | - | USB transaction（bulkおよびHID feature report）をNDJSONで記録(replay fixture用) |
 | `--replay <path>` | | - | 記録した capture を HW 無しで再生(`enumerate`〜転送を fixture から供給)。`--capture` と排他。CI/バグ再現用 |
@@ -120,7 +120,10 @@ flag > 環境変数 > 設定ファイル > 既定値。
 |---|---|
 | `CH32RV_PORT_SPEED` | `off`、または速さの並び(`921600,500000`): ブローカーが UART bridge の probe との serial を上げるとき(oep-if-link §3 port_speed)に試す速さ。未設定は 500000 だけ(利用者が明示しなければ 500000 より上を試さない。候補は host が決める、oep-if-link §3)。500000 より上を並べたときは、各方向 1 秒の確かめを通ったときだけ使う。切り分け用で、契約の外 |
 | `CH32RV_USB_TRACE` | file の path: OEP の vendor bulk の書き込みと IN の完了を 1 行ずつ記録する |
+| `CH32RV_MONITOR_LOG` | file の path: `arduino monitor` の命令・返事・session の出来事を記録する(§4.11) |
 | `CH32RV_OEP_TRACE` | file の path: OEP の要求と答えを 1 行ずつ記録する(時刻、pid、向き、corr、fn / op / session_id / payload の長さ、payload の先頭)。ブローカーの上流の分は、ブローカーを起動したプロセスの環境に置く(切り分け用、契約の外) |
+
+help に出ない flag(`flash --programmer auto|loader`、`gdb --openocd`)も契約の外。`--programmer loader` は stub の代わりに ch32rv の RAM loader で書く切り分け用、`--openocd` は OpenOCD の引数から読み替えたとき(§4.6)に付く内部用。
 
 ### 3.3 設定ファイル
 
@@ -226,7 +229,7 @@ NDJSON event(stderr)の例。**再試行は必ず event として可視化する
 | 13 | device 使用中(lock 取得失敗) |
 | 14 | device が一意に解決されない(fail-closed) |
 | 20 | target を特定できない。detail で `target-no-response`(無応答)と `target-not-in-db`(DB に無い `--chip` / 未収載 SKU)を区別する |
-| 21 | target が protected(明示 unprotect が必要)。HID bootloader の読み出し保護、RAM loader の書き込み保護で出す |
+| 21 | target が protected(明示 unprotect が必要)。`--unprotect` 無しで読み出し保護に当たった debug probe の `flash` と `isp flash`、HID bootloader の読み出し保護、RAM loader の書き込み保護で出す |
 | 22 | attach 失敗(配線、電源、BOOT)。無応答は 20(`target-no-response`)で区別 |
 | 23 | target 曖昧(複数候補 / `--chip` と検出の矛盾) |
 | 24 | capability 不足(probe×FW×target×operation で不可)。各コマンドが、その操作に要るものが無いと分かった所で出す |
@@ -269,7 +272,8 @@ ch32rv flash <FILE>
   --reset run|halt|none              既定 run
   --confirm-run[=status|pc]          reset run 後の走行確認(既定 pc)。失敗で exit 50
   --sdi on|off                       書込後に SDI print を設定(capability 判定込み)
-  --monitor uart|sdi|dmdata|rtt      書込後そのまま monitor へ移行
+  --monitor auto|uart|sdi|dmdata|dmseq|rtt|fixture-uart  書込後そのまま monitor へ移行(値は §4.5 の --source と同じ)
+  --unprotect                        読み出し保護を外してから書く(§3.5)
   --restore-unwritten                image が覆う page の中の image の外の byte を残す(--erase sector|keep-store)
   --repeat                           target の再接続を検知して連続書込(量産)
 ```
@@ -300,7 +304,7 @@ ch32rv flash <FILE>
 - **`--restore-unwritten`**: 書く範囲の page を先に読み、image を上書きして page 全体を書くので、image が触れない byte の元の値が残る。page 単位の消去が要るので `--erase chip|none` とは使えない(usage error)。消去済みのセルが `0xff` を返す family(profile の `erased_reads_ff`)だけ。V20x / V30x は消去済みが `0xe339e339` で、空きと実データを区別できないので、消す前に断る(capability-unsupported)。
 - **`--reset none` の注意**: WCH-LinkE は書込の前後で RCC の周辺クロック enable と SysTick を 0 にし、**戻さない**(線上で確認。protocol §7a)。`--reset none` で終えた chip はその状態のままなので、アプリを reset せずに再開すると周辺が動かない。`--reset run`(既定)と `halt` は reset を通るので影響しない。
 - **`--preverify`**: 破壊操作の前に image 領域を read して現在値と比較し、**全一致なら erase/program をまるごと省略**(flash cycle と摩耗を節約)。一致時は `preverify: target already matches - skipped`(JSON `skipped:true`・`scope:"none"`・`verified:true`)を出し、**reset 方針だけは適用**(reset run 済みの target をちゃんと走らせる)。不一致なら link 状態を戻して通常の flash に流れる。reset+finish の末尾は `reset_and_finish` に切り出して通常経路と skip 経路で共有。実機検証(L103): 同一 image を再 flash → skip、別 image → 通常書込に流れて反映を確認。
-- **`--sdi` / `--monitor` / `--repeat`**: **`--sdi on|off`**: 書込+reset 後に probe の SDI print forwarding を設定(`set_sdi_print_enabled`)。programming は成功済みなので失敗しても flash は失敗させず warning 止まり。**`--monitor uart|sdi|dmdata|rtt`**: 書込+reset 後にそのまま monitor session へ移行(Ctrl-C まで、`--duration` でバウンド可)。実装は reset+結果出力の末尾を `finish_flash`(session を値で受けて drop→USB 解放してから monitor が probe を開き直す)に集約し、通常経路・preverify skip 経路の両方から `--sdi`/`--monitor` が効く。**`--repeat`**: `flash` を dispatcher にして `flash_once` をループ。1 台焼く→operator が外す(AttachChip 失敗を poll)→次を挿す(AttachChip 成功を poll)→焼く、を Ctrl-C まで。失敗 board は報告して次へ。実機検証(L103): `--sdi on` が program+設定を完了、`--preverify --monitor dmdata --timeout 4` が skip→dmdata monitor 移行→bound 終了、`--repeat` が #1 を焼いて removal 待ちに入る(remove→insert→再焼きの完全周回は物理 target 交換が要るため未検証)。
+- **`--sdi` / `--monitor` / `--repeat`**: **`--sdi on|off`**: 書込+reset 後に probe の SDI print forwarding を設定(`set_sdi_print_enabled`)。programming は成功済みなので失敗しても flash は失敗させず warning 止まり。**`--monitor <source>`**(値は §4.5 の `--source` と同じ): 書込+reset 後にそのまま monitor session へ移行(Ctrl-C まで、`--duration` でバウンド可)。実装は reset+結果出力の末尾を `finish_flash`(session を値で受けて drop→USB 解放してから monitor が probe を開き直す)に集約し、通常経路・preverify skip 経路の両方から `--sdi`/`--monitor` が効く。**`--repeat`**: `flash` を dispatcher にして `flash_once` をループ。1 台焼く→operator が外す(AttachChip 失敗を poll)→次を挿す(AttachChip 成功を poll)→焼く、を Ctrl-C まで。失敗 board は報告して次へ。実機検証(L103): `--sdi on` が program+設定を完了、`--preverify --monitor dmdata --timeout 4` が skip→dmdata monitor 移行→bound 終了、`--repeat` が #1 を焼いて removal 待ちに入る(remove→insert→再焼きの完全周回は物理 target 交換が要るため未検証)。
 
 #### verify / read / write / erase
 
@@ -327,9 +331,9 @@ ch32rv erase (--all | --region <r> | --range <a>..<b>)                範囲指�
 
 ```text
 ch32rv reset [--halt] [--dm] [--confirm-run]      既定: reset して実行、detach。**soft reset 後に `ackhavereset` → DMSTATUS → halt なら resume**(probe の reset 単体では attach 由来の halt 要求で hart がリセットベクタに止まる。CH32V00x の DM は `havereset` を ack するまで halt/running bit が固着するので ack が先。V006 実測)
-ch32rv run <ELF> [--no-flash] [--source dmdata|rtt]
+ch32rv run <ELF> [--no-flash] [--source dmdata|dmseq|sdi|rtt]
              [--exit-on semihosting|timeout] [--duration <s>]  target の結果を tool の exit で返す(HIL 用。target が 0 なら 0、それ以外は 60、target のコードは result.exit)。
-                                                              出力は DMI source のみ(uart/sdi は monitor)。stdin は target へ
+                                                              出力は debug の経路の source のみ(uart / fixture-uart は monitor)。stdin は target へ
 ch32rv recover                                    診断のみ(何も書かない): 状態と推奨を表示
 ch32rv recover --method auto                      診断して推奨を適用(各処理の確認プロンプトあり)
 ch32rv recover --method power-off|nrst|unprotect|unbrick
@@ -579,7 +583,7 @@ ch32rv isp [--transport usb|uart] [--device <住所>] [--port <serial port>] [--
 ch32rv isp list                                     ISP mode device の列挙。Identify に答えない device(LinkE IAP 等)は区別して表示
 ch32rv isp info                                     chip/BTVER/UID/保護状態/config 12 B
 ch32rv isp enter [--via probe]                      --probe の debug 線で boot mode を立てて reset(CH32X03x、CH32H417)
-ch32rv isp flash <FILE> [--erase chip|sector|keep-store|none] [--verify on|none] [--reset run|none]
+ch32rv isp flash <FILE> [--erase chip|sector|keep-store|none] [--verify on|none] [--reset run|none] [--unprotect]
 ch32rv isp verify <FILE>                            bootloader が照合(不一致 exit 30)
 ch32rv isp erase                                    code flash 全消去(確認あり、--yes で省略)
 ch32rv isp reset                                    bootloader を抜けて app を起動
@@ -618,9 +622,9 @@ ch32rv isp config set <key>=<v>...                  option bytes を変更して
 ### 4.8 boot(custom bootloader 経路)
 
 ```text
-ch32rv boot dfu flash <FILE> [--format auto|elf|hex|bin] [--at <addr>] [--device <住所>] [--erase sector|keep-store]   DFU 1.1 の download
+ch32rv boot dfu flash <FILE> [--format auto|elf|hex|bin|uf2] [--at <addr>] [--device <住所>] [--erase sector|keep-store] [--unprotect]   DFU 1.1 の download(--erase chip / none は exit 24)
 ch32rv boot dfu info [--device <住所>]
-ch32rv boot hid flash <FILE> [--usb-id <VID:PID>] [--wait <SECS>] [--device <住所>] [--erase sector|keep-store]  rv003usb / b003fun 系(UIAPduino 等)
+ch32rv boot hid flash <FILE> [--usb-id <VID:PID>] [--wait <SECS>] [--device <住所>] [--erase sector|keep-store] [--unprotect]  rv003usb / b003fun 系(UIAPduino 等。--erase chip / none は exit 24)
 ```
 
 書く device は `--device` で名指す。boot は debug probe を通らないので、`--probe` を付けると exit 2 で断り、hint に `--device <その値>` を出す(環境変数 `CH32RV_PROBE` は他のコマンドの probe なので、boot では見ない)。
