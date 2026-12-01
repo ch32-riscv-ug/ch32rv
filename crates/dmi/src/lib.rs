@@ -54,6 +54,15 @@ pub trait DtmAccess {
         0
     }
 
+    /// en: Whether the target may have harts besides the selected one, sharing the debug module's
+    /// DATA0 / DATA1 (a CH32H417). `false` when the transport knows the chip has one hart: the
+    /// debug module then does not count harts before an abstract command.
+    /// ja: 選んだ hart のほかに hart があるかもしれないか(DATA0 / DATA1 を共有する。H417)。
+    /// 1 つと分かっている transport は false を返し、hart を数えずに済ませる。
+    fn other_harts_possible(&self) -> bool {
+        true
+    }
+
     /// DMI register read.
     fn dmi_read(&mut self, addr: u8) -> Result<u32, DmiError>;
     /// DMI register write.
@@ -121,6 +130,10 @@ pub trait DtmAccess {
 impl<T: DtmAccess + ?Sized> DtmAccess for &mut T {
     fn selected_hart(&self) -> u32 {
         (**self).selected_hart()
+    }
+
+    fn other_harts_possible(&self) -> bool {
+        (**self).other_harts_possible()
     }
 
     fn dmi_read(&mut self, addr: u8) -> Result<u32, DmiError> {

@@ -302,6 +302,9 @@ impl ch32rv_dmi::DtmAccess for DynDtm<'_> {
     fn selected_hart(&self) -> u32 {
         self.0.selected_hart()
     }
+    fn other_harts_possible(&self) -> bool {
+        self.0.other_harts_possible()
+    }
 
     fn dmi_read(&mut self, addr: u8) -> Result<u32, ch32rv_dmi::DmiError> {
         self.0.dmi_read(addr)

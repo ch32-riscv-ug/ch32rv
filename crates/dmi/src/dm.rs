@@ -102,6 +102,10 @@ const DMSTATUS_ANYRUNNING: u32 = 1 << 10;
 const DMSTATUS_ALLHALTED: u32 = 1 << 9;
 const DMSTATUS_ALLRESUMEACK: u32 = 1 << 17;
 const DMSTATUS_ANYHALTED: u32 = 1 << 8;
+const DMSTATUS_ANYNONEXISTENT: u32 = 1 << 14;
+const DMSTATUS_ALLNONEXISTENT: u32 = 1 << 15;
+/// The most harts looked for past hart 0 (a CH32H417 has 2).
+const MAX_OTHER_HARTS: u32 = 4;
 
 // ABSTRACTCS fields.
 const ABSTRACTCS_BUSY: u32 = 1 << 12;
@@ -136,11 +140,133 @@ impl RegName {
 /// ja: Debug Module ドライバ。セッション中 [`DtmAccess`] transport を借用する。
 pub struct DebugModule<'a, T: DtmAccess> {
     dtm: &'a mut T,
+    /// en: The DM's harts, counted the first time an abstract command is issued (None: not yet).
+    /// ja: DM の hart の数(最初の抽象コマンドで数える)。
+    harts: Option<u32>,
+    /// en: Other harts this module halted while it used DATA0 / DATA1, to run again.
+    /// ja: DATA0 / DATA1 を使う間にこの module が止めたほかの hart(後で走らせ直す)。
+    parked: Vec<u32>,
 }
 
 impl<'a, T: DtmAccess> DebugModule<'a, T> {
     pub fn new(dtm: &'a mut T) -> Self {
-        Self { dtm }
+        Self {
+            dtm,
+            harts: None,
+            parked: Vec::new(),
+        }
+    }
+
+    /// en: DMCONTROL with hart `k` selected (hartsello / hartselhi) and dmactive.
+    /// ja: hart `k` を選んだ DMCONTROL。
+    fn select(&mut self, k: u32, bits: u32) -> Result<(), DmiError> {
+        let selection = ((k & 0x3ff) << 16) | (((k >> 10) & 0x3ff) << 6);
+        self.write(DMCONTROL, bits | 1 | selection)
+    }
+
+    /// en: How many harts the DM has. Hart k exists when hartsel = k is kept (read back) and
+    /// DMSTATUS does not say allnonexistent. The count is trusted only when the hart after the
+    /// last one is reported nonexistent (a CH32H417: k = 1 exists, k = 2 sets bits 14/15); a DM
+    /// that keeps any hartsel and never says nonexistent (CH32V103) and one that drops it back to
+    /// 0 (the other CH32) count as one hart.
+    /// ja: DM の hart の数。hartsel = k が残り allnonexistent が立たなければ有る。最後の次で
+    /// nonexistent と言う DM のときだけ数を信じ、それ以外(V103、ほかの CH32)は 1 とする。
+    fn hart_count(&mut self) -> Result<u32, DmiError> {
+        if let Some(n) = self.harts {
+            return Ok(n);
+        }
+        let mut n = 1;
+        for k in 1..=MAX_OTHER_HARTS + 1 {
+            self.select(k, 0)?;
+            let kept = (self.read(DMCONTROL)? >> 16) & 0x3ff == k & 0x3ff;
+            let s = self.read(DMSTATUS)?;
+            if !kept {
+                break;
+            }
+            if s & DMSTATUS_ALLNONEXISTENT != 0 {
+                n = k;
+                break;
+            }
+            if k == MAX_OTHER_HARTS + 1 {
+                // Never said nonexistent: not countable.
+                n = 1;
+            }
+        }
+        self.write_control(0x0000_0001)?;
+        self.harts = Some(n);
+        Ok(n)
+    }
+
+    /// en: Halt the other harts that run before DATA0 / DATA1 are used: a program on one of them
+    /// (a CH32H417's V5F with a dmseq console) puts its frame back into the shared DATA0 in the
+    /// middle of an abstract command on the selected hart, and the command's result comes back
+    /// as that frame. Each running one is halted and noted; one already halted is left alone
+    /// (someone else stopped it). hartsel is written again before each hart's state is read (a
+    /// CH32 link may drop it back to 0). Done once; [`Self::resume`] and drop run them again.
+    /// ja: DATA0 / DATA1 を使う前に、走っているほかの hart を止める。止めたものだけ覚え、
+    /// 止まっていたものには触らない。
+    fn park_others(&mut self) -> Result<(), DmiError> {
+        if self.harts.is_some() {
+            return Ok(());
+        }
+        if !self.dtm.other_harts_possible() {
+            self.harts = Some(1);
+            return Ok(());
+        }
+        let n = self.hart_count()?;
+        let me = self.dtm.selected_hart();
+        for k in (0..n).filter(|&k| k != me) {
+            self.select(k, 0)?;
+            let s = self.read(DMSTATUS)?;
+            if s & DMSTATUS_ANYNONEXISTENT != 0 || s & DMSTATUS_ALLHALTED != 0 {
+                continue;
+            }
+            let mut halted = false;
+            for _ in 0..64 {
+                self.select(k, 0x8000_0000)?;
+                self.select(k, 0x8000_0000)?;
+                if self.read(DMSTATUS)? & DMSTATUS_ALLHALTED != 0 {
+                    halted = true;
+                    break;
+                }
+            }
+            self.select(k, 0)?;
+            if halted {
+                self.parked.push(k);
+            }
+        }
+        self.write_control(0x0000_0001)
+    }
+
+    /// en: Run again the harts [`Self::park_others`] halted (one resumereq each, then the ack).
+    /// ja: 止めた hart を走らせ直す。
+    fn unpark_others(&mut self) -> Result<(), DmiError> {
+        let parked = std::mem::take(&mut self.parked);
+        self.harts = None;
+        if parked.is_empty() {
+            return Ok(());
+        }
+        for k in parked {
+            self.select(k, 0)?;
+            if self.read(DMSTATUS)? & DMSTATUS_ALLHALTED == 0 {
+                continue;
+            }
+            for _ in 0..16 {
+                self.select(k, 0x4000_0000)?;
+                self.select(k, 0x4000_0000)?;
+                if self.read(DMSTATUS)? & (DMSTATUS_ALLRESUMEACK | DMSTATUS_ALLRUNNING) != 0 {
+                    break;
+                }
+            }
+            self.select(k, 0)?;
+        }
+        self.write_control(0x0000_0001)
+    }
+
+    /// An abstract-command sequence (it uses DATA0 / DATA1): the other harts are halted first.
+    fn command_sequence(&mut self, ops: &[DmiOp]) -> Result<Vec<u32>, DmiError> {
+        self.park_others()?;
+        self.dtm.dmi_sequence(ops)
     }
 
     fn write_control(&mut self, value: u32) -> Result<(), DmiError> {
@@ -213,6 +339,7 @@ impl<'a, T: DtmAccess> DebugModule<'a, T> {
     /// して無出力。2 回目で resume する)。先に havereset を ack するのは、ack まで DMSTATUS が
     /// reset 前の状態を返し続けるため。running 後は要求 bit を落とす。
     pub fn resume(&mut self) -> Result<(), DmiError> {
+        self.unpark_others()?;
         self.ack_have_reset()?;
         for _ in 0..16 {
             self.write_control(0x4000_0001)?;
@@ -303,7 +430,7 @@ impl<'a, T: DtmAccess> DebugModule<'a, T> {
     pub fn read_reg(&mut self, reg: RegName) -> Result<u32, DmiError> {
         // One sequence: clear cmderr, access register / transfer / read (0x0022_0000 | regno),
         // wait for not-busy, read DATA0 (see `DtmAccess::dmi_sequence` for why it stays whole).
-        let v = self.dtm.dmi_sequence(&[
+        let v = self.command_sequence(&[
             DmiOp::Write(DMABSTRACTCS, ABSTRACTCS_CMDERR_MASK),
             DmiOp::Write(DMDATA0, 0),
             DmiOp::Write(DMCOMMAND, 0x0022_0000 | u32::from(reg.abstract_regno())),
@@ -334,7 +461,7 @@ impl<'a, T: DtmAccess> DebugModule<'a, T> {
     pub fn write_reg(&mut self, reg: RegName, value: u32) -> Result<(), DmiError> {
         // One sequence: clear cmderr, DATA0, access register / transfer / write
         // (0x0023_0000 | regno), wait for not-busy.
-        let v = self.dtm.dmi_sequence(&[
+        let v = self.command_sequence(&[
             DmiOp::Write(DMABSTRACTCS, ABSTRACTCS_CMDERR_MASK),
             DmiOp::Write(DMDATA0, value),
             DmiOp::Write(DMCOMMAND, 0x0023_0000 | u32::from(reg.abstract_regno())),
@@ -476,7 +603,7 @@ impl<'a, T: DtmAccess> DebugModule<'a, T> {
         // final ABSTRACTCS reads are checked.
         // ja: 1 つの並び(一括で受ける probe では 10 往復が 1 要求)。失敗した command は cmderr を
         // 残し次の command も走らないので、両方の最後の ABSTRACTCS を確かめる。
-        let v = self.dtm.dmi_sequence(&[
+        let v = self.command_sequence(&[
             DmiOp::Write(DMPROGBUF0, 0x0002_a303), // lw x6, 0(x5)
             DmiOp::Write(DMPROGBUF1, 0x0010_0073), // ebreak
             DmiOp::Write(DMDATA0, addr),           // data0 <- address
@@ -638,7 +765,7 @@ impl<'a, T: DtmAccess> DebugModule<'a, T> {
     /// hart は halt 済みであること。wlink `write_mem32` から転記。
     pub fn write_mem32(&mut self, addr: u32, data: u32) -> Result<(), DmiError> {
         // One sequence, as in `read_mem32`.
-        let v = self.dtm.dmi_sequence(&[
+        let v = self.command_sequence(&[
             DmiOp::Write(DMPROGBUF0, 0x0072_a023), // sw x7, 0(x5)
             DmiOp::Write(DMPROGBUF1, 0x0010_0073), // ebreak
             DmiOp::Write(DMDATA0, addr),           // data0 <- address
@@ -688,7 +815,7 @@ impl<'a, T: DtmAccess> DebugModule<'a, T> {
     }
 
     fn write_mem32_auto(&mut self, addr: u32, data: &[u32]) -> Result<(), DmiError> {
-        let v = self.dtm.dmi_sequence(&[
+        let v = self.command_sequence(&[
             DmiOp::Write(DMPROGBUF0, 0x0072_a023), // sw x7, 0(x5)
             DmiOp::Write(DMPROGBUF1, 0x0042_8293), // addi x5, x5, 4
             DmiOp::Write(DMPROGBUF2, 0x0010_0073), // ebreak
@@ -722,7 +849,7 @@ impl<'a, T: DtmAccess> DebugModule<'a, T> {
             mask: ABSTRACTCS_BUSY,
             max_reads: 64,
         });
-        let v = self.dtm.dmi_sequence(&ops)?;
+        let v = self.command_sequence(&ops)?;
         self.abstract_done(v.last().copied())
     }
 
@@ -733,7 +860,7 @@ impl<'a, T: DtmAccess> DebugModule<'a, T> {
     /// programming は 16bit store ごとに controller が latch するため必要(32bit `sw` では不可)。
     pub fn write_mem16(&mut self, addr: u32, data: u16) -> Result<(), DmiError> {
         // One sequence, as in `read_mem32`.
-        let v = self.dtm.dmi_sequence(&[
+        let v = self.command_sequence(&[
             DmiOp::Write(DMPROGBUF0, 0x0072_9023), // sh x7, 0(x5)
             DmiOp::Write(DMPROGBUF1, 0x0010_0073), // ebreak
             DmiOp::Write(DMDATA0, addr),           // data0 <- address
@@ -890,7 +1017,7 @@ impl<'a, T: DtmAccess> DebugModule<'a, T> {
             mask: ABSTRACTCS_BUSY,
             max_reads: 64,
         };
-        let v = self.dtm.dmi_sequence(&[
+        let v = self.command_sequence(&[
             DmiOp::Write(DMPROGBUF0, 0x0002_a303), // lw x6, 0(x5)
             DmiOp::Write(DMPROGBUF1, 0x0042_8293), // addi x5, x5, 4
             DmiOp::Write(DMPROGBUF2, 0x0010_0073), // ebreak
@@ -916,7 +1043,7 @@ impl<'a, T: DtmAccess> DebugModule<'a, T> {
             busy,
             DmiOp::Read(DMDATA0),
         ]);
-        let v = self.dtm.dmi_sequence(&ops)?;
+        let v = self.command_sequence(&ops)?;
         // v: count-2 words, ABSTRACTCS, w(count-2), ABSTRACTCS, w(count-1).
         self.abstract_done(v.get(count - 2).copied())?;
         self.abstract_done(v.get(count).copied())?;
@@ -1544,6 +1671,14 @@ fn autoexec_taken(v: Option<u32>) -> Result<(), DmiError> {
     }
 }
 
+impl<T: DtmAccess> Drop for DebugModule<'_, T> {
+    /// en: The harts halted for DATA0 / DATA1 run again when the module is done (best effort).
+    /// ja: 止めた hart は module を手放すときに走らせ直す。
+    fn drop(&mut self) {
+        let _ = self.unpark_others();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
@@ -1815,5 +1950,93 @@ mod tests {
         assert_eq!(encode_host_input(&[0xff; 3]) & 0x80, 0);
         // More than 3 bytes: only 3 carried, count saturates at 3 (+4 bias).
         assert_eq!(encode_host_input(&[1, 2, 3, 4, 5]) & 0xff, 7);
+    }
+
+    /// A DM with `harts` harts (hartsel past the last one reads back but says nonexistent, as on
+    /// a CH32H417) or, with `harts = 0`, one that keeps any hartsel and never says nonexistent
+    /// (a CH32V103). Hart k > 0 starts running; halt / resume requests take at once.
+    struct HartsDtm {
+        harts: u32,
+        sel: u32,
+        halted: Vec<bool>,
+        halts: Vec<u32>,
+        resumes: Vec<u32>,
+    }
+    impl HartsDtm {
+        fn new(harts: u32) -> Self {
+            HartsDtm {
+                harts,
+                sel: 0,
+                halted: vec![true, false, false, false, false, false],
+                halts: Vec::new(),
+                resumes: Vec::new(),
+            }
+        }
+    }
+    impl DtmAccess for HartsDtm {
+        fn selected_hart(&self) -> u32 {
+            0
+        }
+        fn dmi_read(&mut self, addr: u8) -> Result<u32, DmiError> {
+            Ok(match addr {
+                DMCONTROL => (self.sel << 16) | 1,
+                DMSTATUS if self.harts != 0 && self.sel >= self.harts => {
+                    DMSTATUS_ALLNONEXISTENT | DMSTATUS_ANYNONEXISTENT
+                }
+                DMSTATUS if self.halted[self.sel as usize] => {
+                    DMSTATUS_ALLHALTED | DMSTATUS_ANYHALTED
+                }
+                DMSTATUS => DMSTATUS_ALLRUNNING | DMSTATUS_ANYRUNNING | DMSTATUS_ALLRESUMEACK,
+                _ => 0,
+            })
+        }
+        fn dmi_write(&mut self, addr: u8, value: u32) -> Result<(), DmiError> {
+            if addr == DMCONTROL {
+                self.sel = (value >> 16) & 0x3ff;
+                let k = self.sel as usize;
+                if value & (1 << 31) != 0 && k < self.halted.len() && !self.halted[k] {
+                    self.halted[k] = true;
+                    self.halts.push(self.sel);
+                }
+                if value & (1 << 30) != 0 && k < self.halted.len() && self.halted[k] {
+                    self.halted[k] = false;
+                    self.resumes.push(self.sel);
+                }
+            }
+            Ok(())
+        }
+        fn dmi_nop(&mut self) -> Result<(), DmiError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn another_running_hart_is_halted_while_data0_is_used_and_runs_again() {
+        let mut t = HartsDtm::new(2);
+        {
+            let mut dm = DebugModule::new(&mut t);
+            dm.read_reg(RegName::Gpr(3)).unwrap();
+            dm.read_reg(RegName::Gpr(4)).unwrap();
+        }
+        assert_eq!(t.halts, vec![1], "hart 1 halted once for both reads");
+        assert_eq!(t.resumes, vec![1], "and run again when the module is done");
+        assert_eq!(t.sel, 0, "hart 0 selected again");
+    }
+
+    #[test]
+    fn a_hart_someone_else_halted_is_left_halted() {
+        let mut t = HartsDtm::new(2);
+        t.halted[1] = true;
+        DebugModule::new(&mut t).read_reg(RegName::Gpr(3)).unwrap();
+        assert!(t.halts.is_empty() && t.resumes.is_empty());
+        assert!(t.halted[1]);
+    }
+
+    #[test]
+    fn a_dm_that_never_says_nonexistent_has_no_other_hart() {
+        let mut t = HartsDtm::new(0);
+        DebugModule::new(&mut t).read_reg(RegName::Gpr(3)).unwrap();
+        assert!(t.halts.is_empty() && t.resumes.is_empty(), "{:?}", t.halts);
+        assert_eq!(t.sel, 0);
     }
 }

@@ -158,11 +158,13 @@ impl<T: DtmAccess> Ch32Target<T> {
         t.save_mailbox();
         // Make `ebreak` halt into debug mode so software breakpoints stop the core.
         let _ = t.dm().enable_ebreak_debug();
-        t.hw_trigger_count = t.dm().hw_trigger_count();
+        let triggers = t.dm().hw_trigger_count();
+        t.hw_trigger_count = triggers;
         // misa.E (bit 4) marks RV32E: only x0..x15 exist. Reading x16.. would raise cmderr.
         const MISA: u16 = 0x301;
         const MISA_E: u32 = 1 << 4;
-        if let Ok(misa) = t.dm().read_reg(RegName::Csr(MISA))
+        let misa = t.dm().read_reg(RegName::Csr(MISA));
+        if let Ok(misa) = misa
             && misa & MISA_E != 0
         {
             t.gpr_count = 16;

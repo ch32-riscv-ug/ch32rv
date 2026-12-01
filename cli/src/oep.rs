@@ -3204,6 +3204,9 @@ impl ch32rv_dmi::DtmAccess for OnHart<'_, '_> {
     fn selected_hart(&self) -> u32 {
         self.hart
     }
+    fn other_harts_possible(&self) -> bool {
+        true
+    }
     fn dmi_read(&mut self, addr: u8) -> Result<u32, ch32rv_dmi::DmiError> {
         ch32rv_dmi::DtmAccess::dmi_read(self.t, addr)
     }
