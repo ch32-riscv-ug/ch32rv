@@ -528,6 +528,10 @@ pub struct MonitorArgs {
     /// Baud rate of the UART (uart and fixture-uart only)
     #[arg(long, default_value_t = 115200)]
     pub baud: u32,
+    /// The board's own soft-USB serial (HID feature-report frames), found by its usage or by
+    /// VID:PID. A prototype: hidden until the frames are agreed.
+    #[arg(long, hide = true, num_args = 0..=1, default_missing_value = "", value_name = "VID:PID")]
+    pub softusb: Option<String>,
 }
 
 #[derive(Subcommand)]

@@ -35,6 +35,7 @@ mod optbytes;
 mod parse;
 mod progress;
 mod session;
+mod softusb;
 mod source;
 
 use std::sync::Mutex;

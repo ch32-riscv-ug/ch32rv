@@ -227,7 +227,7 @@ fn open_waiting(
     }
 }
 
-fn parse_usb_id(value: &str) -> Result<(u16, u16), String> {
+pub(crate) fn parse_usb_id(value: &str) -> Result<(u16, u16), String> {
     let Some((vid, pid)) = value.split_once(':') else {
         return Err(format!("invalid USB ID `{value}`"));
     };

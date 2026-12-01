@@ -33,6 +33,19 @@ pub fn monitor(cli: &Cli, args: &MonitorArgs) -> ExitCode {
         Some(MonitorCmd::Sdi { state }) => return sdi_toggle(cli, *state),
         None => {}
     }
+    if let Some(id) = &args.softusb {
+        let usb_id = if id.is_empty() {
+            None
+        } else {
+            match crate::cmd_boot::parse_usb_id(id) {
+                Ok(v) => Some(v),
+                Err(e) => {
+                    return fail(cli, "monitor", ErrorKind::Usage, e, None);
+                }
+            }
+        };
+        return crate::softusb::run(cli, usb_id, run_duration(cli).map(|d| Instant::now() + d));
+    }
     // An OEP probe, or a WCH-Link whose broker runs: the console (or fixture UART) through it.
     let addr = match crate::oep::addr(cli, "monitor") {
         Ok(a) => a,
