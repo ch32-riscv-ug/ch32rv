@@ -171,6 +171,8 @@ pub(crate) fn hid_position(d: &str) -> Result<&str, (String, String)> {
 /// en: How long a bootloader asked for over the HID serial is waited for at least (it shows
 /// up in 0.3-0.6 s; a factory bootloader never does). ja: HID のシリアルで頼んだ bootloader を待つ最短時間。
 const SOFTUSB_BOOT_WAIT: Duration = Duration::from_secs(3);
+/// How long the application may stay after a bootloader request before it is asked again.
+const SOFTUSB_ASK_AGAIN: Duration = Duration::from_millis(500);
 
 fn open_waiting(
     usb_id: Option<(u16, u16)>,
@@ -181,6 +183,9 @@ fn open_waiting(
     let mut waiting = false;
     // When the application was asked for its bootloader (and the RESET hint is still to come).
     let mut asked_at: Option<Instant> = None;
+    // The last request and how many went out.
+    let mut last_ask = Instant::now();
+    let mut asks = 0u32;
     let mut countdown = crate::cmd_isp::Countdown::new(deadline);
     loop {
         let err = match HidBoot::open_at(usb_id, topology) {
@@ -219,6 +224,20 @@ fn open_waiting(
             deadline = deadline.max(Instant::now() + SOFTUSB_BOOT_WAIT);
             countdown = crate::cmd_isp::Countdown::new(deadline);
             asked_at = Some(Instant::now());
+            last_ask = Instant::now();
+            asks = 1;
+        }
+        // en: The application does not ack a CMD frame (its A does not move), so a request lost on
+        // the way looks like one taken: while the application is still there 0.5 s on (its
+        // bootloader shows up 0.3 s after one taken), ask again, up to 4 requests in all. Once it
+        // has gone, `request_bootloader` finds nothing to ask and sends nothing.
+        // ja: アプリは CMD のフレームに ack しない(A が進まない)ので、途中で失われた依頼は届いたものと
+        // 区別できない。0.5 秒たってもアプリが居れば頼み直す(合わせて 4 回まで)。消えていれば何も送らない。
+        else if asked_at.is_some() && asks < 4 && last_ask.elapsed() >= SOFTUSB_ASK_AGAIN {
+            last_ask = Instant::now();
+            if let Ok(true) = crate::hid_serial::request_bootloader(topology) {
+                asks += 1;
+            }
         }
         // en: Asked, but no bootloader came (a factory one does not stay; a board may have
         // none): as the waiting port does - the RESET hint, and on the IDE's `ch32rv-hid://`
