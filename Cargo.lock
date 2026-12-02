@@ -124,7 +124,7 @@ checksum = "f079e83a288787bcd14a6aea84cee5c87a67c5a3e660c30f557a3d24761b3527"
 
 [[package]]
 name = "ch32rv"
-version = "0.46.0"
+version = "0.47.0"
 dependencies = [
  "ch32rv-boot",
  "ch32rv-contract",
@@ -152,7 +152,7 @@ dependencies = [
 
 [[package]]
 name = "ch32rv-boot"
-version = "0.46.0"
+version = "0.47.0"
 dependencies = [
  "ch32rv-usb",
  "hidapi",
@@ -161,7 +161,7 @@ dependencies = [
 
 [[package]]
 name = "ch32rv-contract"
-version = "0.46.0"
+version = "0.47.0"
 dependencies = [
  "clap",
  "serde",
@@ -170,7 +170,7 @@ dependencies = [
 
 [[package]]
 name = "ch32rv-debug"
-version = "0.46.0"
+version = "0.47.0"
 dependencies = [
  "ch32rv-dmi",
  "gdbstub",
@@ -178,14 +178,14 @@ dependencies = [
 
 [[package]]
 name = "ch32rv-dmi"
-version = "0.46.0"
+version = "0.47.0"
 dependencies = [
  "thiserror",
 ]
 
 [[package]]
 name = "ch32rv-flash"
-version = "0.46.0"
+version = "0.47.0"
 dependencies = [
  "ch32rv-contract",
  "ch32rv-dmi",
@@ -196,7 +196,7 @@ dependencies = [
 
 [[package]]
 name = "ch32rv-isp"
-version = "0.46.0"
+version = "0.47.0"
 dependencies = [
  "ch32rv-usb",
  "serialport",
@@ -205,7 +205,7 @@ dependencies = [
 
 [[package]]
 name = "ch32rv-oep"
-version = "0.46.0"
+version = "0.47.0"
 dependencies = [
  "ch32rv-dmi",
  "ch32rv-flash",
@@ -216,14 +216,14 @@ dependencies = [
 
 [[package]]
 name = "ch32rv-target"
-version = "0.46.0"
+version = "0.47.0"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "ch32rv-usb"
-version = "0.46.0"
+version = "0.47.0"
 dependencies = [
  "ch32rv-usb-wch-win",
  "fs4",
@@ -236,7 +236,7 @@ dependencies = [
 
 [[package]]
 name = "ch32rv-usb-wch-win"
-version = "0.46.0"
+version = "0.47.0"
 dependencies = [
  "thiserror",
  "windows-sys 0.61.2",
@@ -244,7 +244,7 @@ dependencies = [
 
 [[package]]
 name = "ch32rv-wchlink"
-version = "0.46.0"
+version = "0.47.0"
 dependencies = [
  "ch32rv-dmi",
  "ch32rv-target",
@@ -1137,7 +1137,7 @@ checksum = "8c3b93199df0ab874cdf0c6a94f0a0dc3423fe41f1cafb62b8bd7b1deb277aef"
 
 [[package]]
 name = "xtask"
-version = "0.46.0"
+version = "0.47.0"
 dependencies = [
  "sha2",
  "toml",
