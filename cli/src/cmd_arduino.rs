@@ -589,33 +589,55 @@ fn wchlink_ports() -> Vec<Value> {
         .collect()
 }
 
-/// en: rv003usb / UIAPduino HID bootloaders (`1209:b803`, `1209:b003`) as
-/// `ch32rv-hid://<topology>`, protocol `ch32rv-hid`: a bootloader has no serial number, and the
-/// position is what `boot hid flash --device ch32rv-hid://…` finds it by again. `vid` / `pid`
-/// let boards.txt's `upload_port.N.vid/pid` name the board.
-/// ja: rv003usb / UIAPduino の HID bootloader を `ch32rv-hid://<topology>`(protocol `ch32rv-hid`)で
-/// 出す(serial 番号が無く、`boot hid flash --device ch32rv-hid://…` も位置で引く)。`vid` / `pid` で
-/// boards.txt が板名を出す。
+/// en: The board's own HID port, by USB position: `ch32rv-hid://<topology>`, protocol
+/// `ch32rv-hid`. While the sketch runs it is the application's HID serial (usage page 0xFF32 /
+/// usage 0x52; label `HID serial <topology>`), while the board is in its bootloader the rv003usb /
+/// UIAPduino HID bootloader (`1209:b803`, `1209:b003`, or one known by its report descriptor;
+/// label `HID bootloader <topology>`). Both come up at the same position, so the port the IDE
+/// selected stays while an upload swaps the one for the other. `properties.mode` is `app` or
+/// `bootloader`; `vid` / `pid` are the device's now (boards.txt's `upload_port.N.vid/pid` name a
+/// board by them). A bootloader is listed from the USB device list too (no hidraw access needed).
+/// ja: board 自身の HID の port を位置で `ch32rv-hid://<topology>` に出す。sketch の間はアプリの
+/// HID シリアル、bootloader の間は HID bootloader(VID:PID の表か報告記述子で)。同じ位置なので、
+/// 書き込みで入れ替わっても IDE の選んだ port は残る。`mode` は `app` / `bootloader`。
 fn hid_ports() -> Vec<Value> {
-    let devs = ch32rv_usb::enumerate().unwrap_or_default();
-    devs.iter()
-        .filter(|d| ch32rv_boot::DEFAULT_HID_IDS.contains(&(d.vid(), d.pid())))
-        .map(|d| {
-            let topology = d.topology();
-            json!({
-                "address": format!("{}{topology}", crate::cmd_boot::HID_SCHEME),
-                "label": format!("HID bootloader {topology}"),
-                "protocol": "ch32rv-hid",
-                "protocolLabel": "USB HID bootloader (rv003usb)",
-                "hardwareId": topology,
-                "properties": {
-                    "vid": format!("0x{:04x}", d.vid()),
-                    "pid": format!("0x{:04x}", d.pid()),
-                    "topology": topology,
-                },
-            })
+    use crate::hid_serial::Kind;
+    let port = |topology: &str, kind: Kind, vid: u16, pid: u16| {
+        let (label, mode) = match kind {
+            Kind::App => (format!("HID serial {topology}"), "app"),
+            Kind::Bootloader => (format!("HID bootloader {topology}"), "bootloader"),
+        };
+        json!({
+            "address": format!("{}{topology}", crate::cmd_boot::HID_SCHEME),
+            "label": label,
+            "protocol": "ch32rv-hid",
+            "protocolLabel": "USB HID (HID serial / rv003usb bootloader)",
+            "hardwareId": topology,
+            "properties": {
+                "vid": format!("0x{vid:04x}"),
+                "pid": format!("0x{pid:04x}"),
+                "topology": topology,
+                "mode": mode,
+            },
         })
-        .collect()
+    };
+    let mut seen: Vec<String> = Vec::new();
+    let mut out = Vec::new();
+    for d in ch32rv_usb::enumerate().unwrap_or_default() {
+        if ch32rv_boot::DEFAULT_HID_IDS.contains(&(d.vid(), d.pid())) {
+            let t = d.topology();
+            out.push(port(&t, Kind::Bootloader, d.vid(), d.pid()));
+            seen.push(t);
+        }
+    }
+    for f in crate::hid_serial::list() {
+        let Some(t) = f.topology else { continue };
+        if !seen.contains(&t) {
+            out.push(port(&t, f.kind, f.vid, f.pid));
+            seen.push(t);
+        }
+    }
+    out
 }
 
 /// en: The factory ISP route's ports. A running CH32RV application (a DFU run-time interface named
@@ -771,6 +793,8 @@ const SERIAL_SOURCES: [MonitorSource; 7] = [
 /// dmdata, sdi), the probe's fixture UART, and RTT (run by ch32rv over the probe's riscv-dm).
 /// ja: `oep://` の port の source。target の console(dmseq 既定 / dmdata / sdi)、fixture の UART、RTT
 /// (ch32rv が probe の riscv-dm の上で行う)。
+/// The board's own HID port (`ch32rv-hid://`): its HID serial only.
+const HID_SOURCES: [MonitorSource; 1] = [MonitorSource::Hid];
 const OEP_SOURCES: [MonitorSource; 6] = [
     MonitorSource::Auto,
     MonitorSource::Dmseq,
@@ -838,7 +862,8 @@ impl Settings {
         let sources: &'static [MonitorSource] = match protocol {
             "wchlink" => &WCHLINK_SOURCES,
             "oep" => &OEP_SOURCES,
-            // serial / ch32rv-app (its CDC) / ch32rv-isp / ch32rv-hid / ch32rv-bootloader: the
+            "ch32rv-hid" => &HID_SOURCES,
+            // serial / ch32rv-app (its CDC) / ch32rv-isp / ch32rv-bootloader: the
             // UART source only.
             _ => &SERIAL_SOURCES,
         };
@@ -893,6 +918,20 @@ impl Settings {
 
     fn describe(&self, protocol: &str) -> Value {
         let on_off = |b: bool| if b { "on" } else { "off" };
+        // en: The HID serial has no line settings: only its source. (A baudrate / dtr / rts the
+        // IDE saved earlier is still taken and ignored by `set`.)
+        // ja: HID シリアルに線の設定は無い(source だけ)。保存済みの baudrate などは `set` が受けて無視。
+        if self.sources == HID_SOURCES {
+            return json!({
+                "protocol": protocol,
+                "configuration_parameters": {
+                    "source": {
+                        "label": "Monitor Source", "type": "enum",
+                        "value": ["hid"], "selected": "hid",
+                    },
+                }
+            });
+        }
         json!({
             "protocol": protocol,
             "configuration_parameters": {
@@ -1086,6 +1125,8 @@ struct Resolved {
     port: Option<String>,
     /// An OEP probe's address (`oep://` or a serial port no WCH-Link owns).
     oep: Option<crate::oep::OepAddr>,
+    /// `ch32rv-hid://<topology>`: the board's own HID port at that USB position.
+    hid: Option<String>,
 }
 
 /// en: `wchlink://<serial>` names a probe (its first CDC serves uart / sdi). Anything else is a
@@ -1109,6 +1150,7 @@ fn resolve_address(address: &str) -> Result<Resolved, String> {
             entry: Some(entry),
             port,
             oep: None,
+            hid: None,
         });
     }
     // A CH32RV application: its CDC port, if it has one. The bootloader has no console.
@@ -1121,13 +1163,22 @@ fn resolve_address(address: &str) -> Result<Resolved, String> {
             entry: None,
             port: Some(port),
             oep: None,
+            hid: None,
         });
     }
     if address.starts_with(crate::cmd_isp::ISP_SCHEME) {
         return Err("the ISP bootloader has no console to monitor".to_owned());
     }
+    // en: The board's own HID port: its HID serial, waited for while the bootloader is there.
+    // ja: board 自身の HID の port。HID シリアルを開く(bootloader の間は待つ)。
     if address.starts_with(crate::cmd_boot::HID_SCHEME) {
-        return Err("the HID bootloader has no console to monitor".to_owned());
+        let t = crate::cmd_boot::hid_position(address).map_err(|(m, _)| m)?;
+        return Ok(Resolved {
+            entry: None,
+            port: None,
+            oep: None,
+            hid: Some(t.to_owned()),
+        });
     }
     if address.starts_with(crate::cmd_isp::BOOTLOADER_SCHEME) {
         return Err(
@@ -1143,6 +1194,7 @@ fn resolve_address(address: &str) -> Result<Resolved, String> {
             entry: None,
             port: None,
             oep: Some(a),
+            hid: None,
         });
     }
     let sel = ch32rv_usb::Selector::Port(address.to_owned());
@@ -1167,6 +1219,7 @@ fn resolve_address(address: &str) -> Result<Resolved, String> {
         entry,
         port: Some(address.to_owned()),
         oep,
+        hid: None,
     })
 }
 
@@ -1185,6 +1238,14 @@ enum Backend {
         auto: Box<crate::auto_console::Auto>,
         applied: Settings,
     },
+    /// The board's own HID serial at a USB position (`ch32rv-hid://`), waited for (again)
+    /// while it is not there - the bootloader up during an upload, or unplugged.
+    Hid {
+        at: String,
+        link: Option<Box<crate::hid_serial::Link>>,
+        /// The waiting line has been sent since the link was last up.
+        said: bool,
+    },
     /// A console stream on an OEP probe, through its broker.
     Oep {
         console: Box<crate::oep::ConsoleSession>,
@@ -1192,6 +1253,53 @@ enum Backend {
         /// The fixture UART's baud as last configured.
         baud: u32,
     },
+}
+
+/// en: One turn of the HID port's monitor: poll the HID serial when it is open (dropping it when
+/// it stops answering), else look for it at `at` again every 300 ms, telling the IDE once that
+/// it waits (input typed meanwhile is dropped: there is no one to take it).
+/// ja: HID の port の monitor の 1 回。開いていれば poll(応えなくなれば落とす)、無ければ 300 ms
+/// ごとに `at` を探し直し、待っていることを 1 回だけ IDE に伝える(その間の入力は捨てる)。
+fn hid_poll(
+    at: &str,
+    link: &mut Option<Box<crate::hid_serial::Link>>,
+    said: &mut bool,
+    pending: &mut Vec<u8>,
+    input: &Receiver<Vec<u8>>,
+) -> Vec<u8> {
+    if let Some(l) = link {
+        match l.step(pending) {
+            Ok(st) => {
+                if st.idle
+                    && let Ok(chunk) = input.recv_timeout(Duration::from_millis(2))
+                {
+                    pending.extend_from_slice(&chunk);
+                }
+                return st.data;
+            }
+            Err(_) => *link = None,
+        }
+    }
+    match crate::hid_serial::Link::open(&crate::hid_serial::Which::At(at.to_owned())) {
+        Ok(Some(l)) => {
+            *link = Some(Box::new(l));
+            if std::mem::take(said) {
+                return format!("[ch32rv monitor] HID serial {at} is back\n").into_bytes();
+            }
+            Vec::new()
+        }
+        _ => {
+            pending.clear();
+            std::thread::sleep(Duration::from_millis(300));
+            if *said {
+                Vec::new()
+            } else {
+                *said = true;
+                format!("[ch32rv monitor] waiting for the HID serial at {at} (the sketch is not running there)\n")
+                    .into_bytes()
+            }
+        }
+    }
 }
 
 /// Why a backend returned.
@@ -1209,6 +1317,20 @@ impl Backend {
     fn open(r: &Resolved, s: Settings, env: &Env) -> Result<Self, String> {
         if s.source == MonitorSource::Auto {
             return Self::open_auto(r, s, env);
+        }
+        if s.source == MonitorSource::Hid {
+            let Some(at) = r.hid.clone() else {
+                return Err(HID_NOT_A_PROBE.to_owned());
+            };
+            let link = crate::hid_serial::Link::open(&crate::hid_serial::Which::At(at.clone()))
+                .ok()
+                .flatten()
+                .map(Box::new);
+            return Ok(Backend::Hid {
+                at,
+                link,
+                said: false,
+            });
         }
         // en: A debug source on a serial port no WCH-Link owns: an OEP probe, through its broker.
         // (uart stays the port as it is - opening an unknown port to send an OEP confirm would put
@@ -1444,6 +1566,12 @@ impl Backend {
                         }
                         Err(e) => Err(e),
                     }
+                }
+                Backend::Hid { at, link, said } => {
+                    if now.source != MonitorSource::Hid {
+                        return Leave::Switch;
+                    }
+                    Ok(hid_poll(at, link, said, &mut pending, input))
                 }
                 Backend::Oep {
                     console,

@@ -11,6 +11,65 @@ use hidapi::{HidApi, HidDevice};
 use thiserror::Error;
 
 pub const DEFAULT_HID_IDS: [(u16, u16); 2] = [(0x1209, 0xb803), (0x1209, 0xb003)];
+
+/// en: The rv003usb bootloader's HID top-level collection (its own, the UIAPduino's and a board's
+/// built with a development VID:PID alike): Usage Page Generic Desktop (0x01), Usage 0xff.
+/// ja: rv003usb 系 bootloader の HID の最上位(Generic Desktop 0x01、Usage 0xff)。
+pub const BOOTLOADER_USAGE: (u16, u16) = (0x0001, 0x00ff);
+
+/// en: Whether a HID interface is an rv003usb bootloader by its report descriptor: the top-level
+/// collection [`BOOTLOADER_USAGE`] holding a feature report with ID 0xaa (the 127-byte
+/// scratchpad), so the VID:PID table is not the only way to know one. Where the descriptor can be
+/// read without opening the device (Linux sysfs) the 0xaa feature is checked too; elsewhere the
+/// top-level usage decides.
+/// ja: 報告記述子で rv003usb 系の bootloader か。最上位が [`BOOTLOADER_USAGE`] で、report ID 0xaa の
+/// Feature を持つこと(VID:PID の表だけに頼らない)。開かずに記述子を読める Linux は 0xaa も確かめる。
+pub fn is_bootloader_descriptor(usage_page: u16, usage: u16, path: &std::ffi::CStr) -> bool {
+    if (usage_page, usage) != BOOTLOADER_USAGE {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let node = path.to_string_lossy();
+        if let Some(name) = node.strip_prefix("/dev/")
+            && let Ok(d) =
+                std::fs::read(format!("/sys/class/hidraw/{name}/device/report_descriptor"))
+        {
+            return has_feature_id(&d, REPORT_ID);
+        }
+    }
+    let _ = path;
+    true
+}
+
+/// en: Whether a HID report descriptor declares a Feature main item while Report ID is `id`
+/// (short items only; long items are skipped).
+/// ja: 記述子に Report ID `id` の Feature があるか(短い item だけを読む)。
+pub fn has_feature_id(desc: &[u8], id: u8) -> bool {
+    let mut i = 0;
+    let mut report_id = 0u8;
+    while i < desc.len() {
+        let prefix = desc[i];
+        if prefix == 0xfe {
+            // Long item: size in the next byte.
+            let len = desc.get(i + 1).copied().unwrap_or(0) as usize;
+            i += 3 + len;
+            continue;
+        }
+        let size = match prefix & 0x03 {
+            3 => 4,
+            n => n as usize,
+        };
+        let data = desc.get(i + 1..i + 1 + size).unwrap_or(&[]);
+        match prefix & 0xfc {
+            0x84 => report_id = data.first().copied().unwrap_or(0),
+            0xb0 if report_id == id => return true,
+            _ => {}
+        }
+        i += 1 + size;
+    }
+    false
+}
 pub const V003_FLASH_BASE: u32 = 0x0800_0000;
 pub const V003_FLASH_SIZE: usize = 16 * 1024;
 const SECTOR_SIZE: usize = 64;
@@ -143,7 +202,10 @@ impl HidBoot {
         }
 
         let api = HidApi::new().map_err(|e| HidBootError::Init(e.to_string()))?;
-        // The hidraw nodes of the USB device at `topology` (Linux), to pick that one.
+        // en: The hidraw nodes of the USB device at `topology` (Linux), to pick that one; any
+        // VID:PID, as a bootloader known by its report descriptor may carry a development one.
+        // ja: 位置の USB device の hidraw ノード(Linux)。記述子で分かる bootloader は開発用の
+        // VID:PID のこともあるので、VID:PID では絞らない。
         let at: Option<Vec<String>> = match topology {
             None => None,
             Some(t) => {
@@ -151,48 +213,55 @@ impl HidBoot {
                     ch32rv_usb::enumerate().map_err(|e| HidBootError::Init(e.to_string()))?;
                 let dev = devs
                     .into_iter()
-                    .find(|d| d.topology() == t && ids.contains(&(d.vid(), d.pid())))
+                    .find(|d| d.topology() == t)
                     .ok_or_else(|| HidBootError::NotAt(t.to_owned()))?;
                 Some(dev.hidraw_nodes())
             }
         };
-        for &(vid, pid) in ids {
-            let mut found = api
-                .device_list()
-                .filter(|d| d.vendor_id() == vid && d.product_id() == pid)
-                .filter(|d| match &at {
-                    Some(nodes) if !nodes.is_empty() => {
-                        nodes.iter().any(|n| *n == d.path().to_string_lossy())
-                    }
-                    _ => true,
-                });
-            let first = found.next();
-            if at.as_ref().is_some_and(Vec::is_empty) {
-                // A position was asked for but this OS cannot see it: only a unique ID will do.
-                let more = found.count();
-                if more > 0 {
-                    return Err(HidBootError::Ambiguous(more + 1));
+        let mut found = api
+            .device_list()
+            .filter(|d| match usb_id {
+                Some(id) => (d.vendor_id(), d.product_id()) == id,
+                None => {
+                    ids.contains(&(d.vendor_id(), d.product_id()))
+                        || is_bootloader_descriptor(d.usage_page(), d.usage(), d.path())
                 }
+            })
+            .filter(|d| match &at {
+                Some(nodes) if !nodes.is_empty() => {
+                    nodes.iter().any(|n| *n == d.path().to_string_lossy())
+                }
+                _ => true,
+            });
+        let first = found.next();
+        if at.as_ref().is_some_and(Vec::is_empty) {
+            // A position was asked for but this OS cannot see it: only a unique one will do.
+            let more = found.count();
+            if more > 0 {
+                return Err(HidBootError::Ambiguous(more + 1));
             }
-            if let Some(info) = first {
-                ch32rv_usb::capture::record_hid_device(
-                    vid,
-                    pid,
-                    info.serial_number(),
-                    &info.path().to_string_lossy(),
-                    info.product_string(),
-                );
-                let device = api
-                    .open_path(info.path())
-                    .map_err(|e| HidBootError::Transfer(e.to_string()))?;
-                let boot = Self {
-                    device: HidBackend::Device(device),
-                    vid,
-                    pid,
-                };
-                boot.commit(&payload(HALT_WAIT, &[], &[])?, false)?;
-                return Ok(boot);
-            }
+        } else if at.is_some() && first.is_none() {
+            return Err(HidBootError::NotAt(topology.unwrap_or_default().to_owned()));
+        }
+        if let Some(info) = first {
+            let (vid, pid) = (info.vendor_id(), info.product_id());
+            ch32rv_usb::capture::record_hid_device(
+                vid,
+                pid,
+                info.serial_number(),
+                &info.path().to_string_lossy(),
+                info.product_string(),
+            );
+            let device = api
+                .open_path(info.path())
+                .map_err(|e| HidBootError::Transfer(e.to_string()))?;
+            let boot = Self {
+                device: HidBackend::Device(device),
+                vid,
+                pid,
+            };
+            boot.commit(&payload(HALT_WAIT, &[], &[])?, false)?;
+            return Ok(boot);
         }
         let (vid, pid) = usb_id.unwrap_or(DEFAULT_HID_IDS[0]);
         Err(HidBootError::NotFound(vid, pid))
@@ -409,6 +478,23 @@ mod tests {
     #![allow(clippy::expect_used)]
 
     use super::*;
+
+    #[test]
+    fn bootloader_descriptor_has_feature_aa() {
+        // The UIAPduino softreboot bootloader's, read from sysfs (2026-12-02).
+        let boot = [
+            0x05, 0x01, 0x09, 0xff, 0xa1, 0x01, 0x75, 0x08, 0x95, 0x7f, 0x85, 0xaa, 0x09, 0xff,
+            0xb1, 0x00, 0xc0,
+        ];
+        assert!(has_feature_id(&boot, 0xaa));
+        assert!(!has_feature_id(&boot, 0xab));
+        // The HID serial application's head: a feature report with no report ID.
+        let app = [
+            0x06, 0x32, 0xff, 0x09, 0x52, 0xa1, 0x01, 0x75, 0x08, 0x95, 0x40, 0x09, 0x01, 0xb1,
+            0x02, 0xc0,
+        ];
+        assert!(!has_feature_id(&app, 0xaa));
+    }
 
     #[test]
     fn write64_exactly_fills_report() {

@@ -213,6 +213,8 @@ pub(crate) enum Which {
     UsbId(u16, u16),
     /// `--port <path>` as hidapi lists it.
     Path(String),
+    /// The one at a USB position (`ch32rv-hid://<topology>`).
+    At(String),
 }
 
 impl std::fmt::Display for Which {
@@ -224,22 +226,116 @@ impl std::fmt::Display for Which {
             ),
             Which::UsbId(v, p) => write!(f, "no HID device {v:04x}:{p:04x}"),
             Which::Path(p) => write!(f, "no HID device at {p}"),
+            Which::At(t) => write!(f, "no HID serial at USB position {t}"),
         }
     }
+}
+
+/// What a listed HID interface is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Kind {
+    /// An application with the HID serial (usage page 0xFF32 / usage 0x52).
+    App,
+    /// An rv003usb-style HID bootloader, by its report descriptor
+    /// (`ch32rv_boot::is_bootloader_descriptor`).
+    Bootloader,
+}
+
+/// A HID serial or HID bootloader as listed: where it is and what it is.
+pub(crate) struct Found {
+    pub path: String,
+    pub vid: u16,
+    pub pid: u16,
+    pub kind: Kind,
+    /// Its USB position, where it can be told (see [`list`]).
+    pub topology: Option<String>,
+}
+
+/// en: The HID serials (usage page / usage) and the HID bootloaders known by their report
+/// descriptor connected, each with its USB position: on Linux the USB device whose sysfs holds
+/// its hidraw node (the deepest, as the hubs above list it too); elsewhere the one USB device with
+/// its VID:PID when exactly one listed interface has that VID:PID (two alike boards cannot be
+/// told apart there).
+/// ja: 接続された HID シリアル(usage で)と、記述子で分かる HID bootloader、その USB の位置。Linux は
+/// hidraw を持つ USB device(いちばん深いもの)、ほかの OS は同じ VID:PID のものが 1 台ずつのときだけ。
+pub(crate) fn list() -> Vec<Found> {
+    if ch32rv_usb::replay::active() {
+        return Vec::new();
+    }
+    let Ok(api) = hidapi::HidApi::new() else {
+        return Vec::new();
+    };
+    let found: Vec<(String, u16, u16, Kind)> = api
+        .device_list()
+        .filter_map(|d| {
+            let kind = if d.usage_page() == USAGE_PAGE && d.usage() == USAGE {
+                Kind::App
+            } else if ch32rv_boot::is_bootloader_descriptor(d.usage_page(), d.usage(), d.path()) {
+                Kind::Bootloader
+            } else {
+                return None;
+            };
+            Some((
+                d.path().to_string_lossy().into_owned(),
+                d.vendor_id(),
+                d.product_id(),
+                kind,
+            ))
+        })
+        .collect();
+    let devs = ch32rv_usb::device::enumerate().unwrap_or_default();
+    found
+        .iter()
+        .map(|(path, vid, pid, kind)| {
+            let topology = if cfg!(target_os = "linux") {
+                devs.iter()
+                    .filter(|d| d.hidraw_nodes().contains(path))
+                    .max_by_key(|d| d.topology().len())
+                    .map(|d| d.topology())
+            } else {
+                let same = |v: u16, p: u16| v == *vid && p == *pid;
+                let mut usb = devs.iter().filter(|d| same(d.vid(), d.pid()));
+                match (usb.next(), usb.next()) {
+                    (Some(d), None) if found.iter().filter(|f| same(f.1, f.2)).count() == 1 => {
+                        Some(d.topology())
+                    }
+                    _ => None,
+                }
+            };
+            Found {
+                path: path.clone(),
+                vid: *vid,
+                pid: *pid,
+                kind: *kind,
+                topology,
+            }
+        })
+        .collect()
 }
 
 /// en: Open the one device `which` names. `Ok(None)`: none (or, by usage, more than one).
 /// ja: `which` の device を開く。`Ok(None)`: 無い(usage では 2 台以上も)。
 fn open(which: &Which) -> Result<Option<Port>, String> {
     let api = hidapi::HidApi::new().map_err(|e| e.to_string())?;
+    let at_path = match which {
+        Which::At(t) => match list()
+            .into_iter()
+            .find(|f| f.kind == Kind::App && f.topology.as_deref() == Some(t))
+        {
+            Some(f) => Some(f.path),
+            None => return Ok(None),
+        },
+        _ => None,
+    };
     let mut found = api.device_list().filter(|d| match which {
         Which::Usage => d.usage_page() == USAGE_PAGE && d.usage() == USAGE,
         Which::UsbId(v, p) => d.vendor_id() == *v && d.product_id() == *p,
         Which::Path(p) => d.path().to_string_lossy() == p.as_str(),
+        Which::At(_) => Some(d.path().to_string_lossy().into_owned()) == at_path,
     });
     let info = match (found.next(), found.next(), which) {
         (Some(i), None, _) => i,
-        (Some(i), Some(_), Which::UsbId(..) | Which::Path(_)) => i,
+        (Some(i), Some(_), Which::UsbId(..) | Which::Path(_) | Which::At(_)) => i,
         _ => return Ok(None),
     };
     let hid_err = match info.open_device(&api) {
@@ -264,11 +360,126 @@ fn open(which: &Which) -> Result<Option<Port>, String> {
         .map_err(|e| format!("opening the HID serial failed: {hid_err}; {e}"))
 }
 
+/// What one poll gave.
+pub(crate) struct Step {
+    /// What the device sent (a newline first where it discarded output mid-line).
+    pub data: Vec<u8>,
+    /// Nothing either way: the caller may wait a little before the next poll.
+    pub idle: bool,
+}
+
+/// en: An open HID serial: the port and the host's side of the frames, polled one SET + GET at a
+/// time (the CLI's monitor and the IDE's alike).
+/// ja: 開いた HID シリアル。1 回の poll(SET と GET)ずつ進める(CLI と IDE の monitor が共に使う)。
+pub(crate) struct Link {
+    port: Port,
+    host: Host,
+    mid_line: bool,
+    last_ok: Instant,
+    trace: bool,
+    started: Instant,
+    polls: u64,
+    set_err: u64,
+    get_err: u64,
+    bad: u64,
+}
+
+/// How long a HID serial may give no valid frame before it counts as gone.
+const SILENT_LIMIT: Duration = Duration::from_secs(3);
+
+impl Link {
+    pub(crate) fn open(which: &Which) -> Result<Option<Link>, String> {
+        Ok(open(which)?.map(|port| Link {
+            port,
+            host: Host::default(),
+            mid_line: false,
+            last_ok: Instant::now(),
+            trace: std::env::var_os("CH32RV_HID_TRACE").is_some(),
+            started: Instant::now(),
+            polls: 0,
+            set_err: 0,
+            get_err: 0,
+            bad: 0,
+        }))
+    }
+
+    /// Over the USB node (the kernel's HID driver detached until this is dropped).
+    pub(crate) fn over_usb_node(&self) -> bool {
+        matches!(self.port, Port::Usb(_))
+    }
+
+    /// en: One poll: SET what `out` holds (as much as the device has room for), GET. `Err` once
+    /// the device has given no valid frame for [`SILENT_LIMIT`].
+    /// ja: 1 回の poll。`out` から(device の空きだけ)SET して GET。有効なフレームが 3 秒無ければ `Err`。
+    pub(crate) fn step(&mut self, out: &mut Vec<u8>) -> Result<Step, String> {
+        self.polls += 1;
+        if self.host.synced() {
+            let f = self.host.frame(out);
+            let r = self.port.set(&f);
+            if self.trace {
+                eprintln!("SET {} {}", if r.is_ok() { "ok" } else { "err" }, hex(&f));
+            }
+            if r.is_err() {
+                self.set_err += 1;
+            }
+        }
+        let r = self.port.get();
+        if self.trace {
+            match &r {
+                Ok(Some(b)) => eprintln!("GET {} {}", self.started.elapsed().as_millis(), hex(b)),
+                Ok(None) => eprintln!("GET short"),
+                Err(_) => eprintln!("GET err"),
+            }
+        }
+        let mut data = Vec::new();
+        match r {
+            Ok(Some(buf)) => match parse(&buf) {
+                Some(f) => {
+                    self.last_ok = Instant::now();
+                    let t = self.host.take(&f);
+                    if t.discarded && self.mid_line {
+                        data.push(b'\n');
+                    }
+                    if let Some(&last) = t.data.last() {
+                        self.mid_line = last != b'\n';
+                    }
+                    data.extend_from_slice(&t.data);
+                }
+                None => self.bad += 1,
+            },
+            Ok(None) => self.bad += 1,
+            Err(_) => self.get_err += 1,
+        }
+        if self.last_ok.elapsed() > SILENT_LIMIT {
+            return Err("the HID serial stopped answering for 3 s".to_owned());
+        }
+        // en: Only a poll with nothing either way leaves time for the device's own work: data that
+        // came in, or still to go out (pending, unacked), polls again at once.
+        // ja: どちらにも何も無い poll の後だけ待ってよい。受けたばかり・送りかけがあればすぐ次を poll する。
+        let idle = data.is_empty()
+            && out.is_empty()
+            && self.host.pending.is_empty()
+            && self.host.requeue.is_empty();
+        Ok(Step { data, idle })
+    }
+
+    fn stats(&self) -> String {
+        format!(
+            "hid: {} polls in {:.1} s, SET errors {}, GET errors {}, bad frames {}",
+            self.polls,
+            self.started.elapsed().as_secs_f64(),
+            self.set_err,
+            self.get_err,
+            self.bad
+        )
+    }
+}
+
 /// en: `monitor --source hid [--port VID:PID|<path>]`.
 /// ja: `monitor --source hid [--port VID:PID|<path>]`。
 pub(crate) fn run(cli: &Cli, which: Which, deadline: Option<Instant>) -> ExitCode {
     const CMD: &str = "monitor";
-    let dev = match open(&which) {
+    let mut link = match Link::open(&which) {
         Ok(Some(d)) => d,
         Ok(None) => return fail(cli, CMD, ErrorKind::DeviceNotFound, which.to_string(), None),
         Err(e) => return fail(cli, CMD, ErrorKind::DeviceNotFound, e, None),
@@ -279,12 +490,6 @@ pub(crate) fn run(cli: &Cli, which: Which, deadline: Option<Instant>) -> ExitCod
     let mut sink = Sink::new(cli, "hid");
     let input = source::spawn_reader(std::io::stdin());
     let mut out = Vec::new();
-    let mut host = Host::default();
-    let mut mid_line = false;
-    let (mut polls, mut set_err, mut get_err, mut bad) = (0u64, 0u64, 0u64, 0u64);
-    let started = Instant::now();
-    let trace = std::env::var_os("CH32RV_HID_TRACE").is_some();
-    let mut last_ok = Instant::now();
     // en: Over the USB node the kernel's HID driver is detached while we run and put back when
     // the port is dropped; a Ctrl-C (or SIGTERM) that killed the process would leave the device
     // without its hidraw node - and this command unable to find it again until it is re-plugged.
@@ -293,80 +498,33 @@ pub(crate) fn run(cli: &Cli, which: Which, deadline: Option<Instant>) -> ExitCod
     // プロセスが死ぬと hidraw が無いまま残り(挿し直すまで次の monitor が見つけられない)ので、
     // Ctrl-C / SIGTERM はループを終えるだけにする。
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    if matches!(dev, Port::Usb(_)) {
+    if link.over_usb_node() {
         let s = std::sync::Arc::clone(&stop);
         let _ = ctrlc::set_handler(move || s.store(true, std::sync::atomic::Ordering::Relaxed));
     }
     loop {
-        if stop.load(std::sync::atomic::Ordering::Relaxed) {
-            break;
-        }
-        let mut got = false;
-        if deadline.is_some_and(|dl| Instant::now() >= dl) {
+        if stop.load(std::sync::atomic::Ordering::Relaxed)
+            || deadline.is_some_and(|dl| Instant::now() >= dl)
+        {
             break;
         }
         source::drain_input(&input, &mut out);
-        polls += 1;
-        if host.synced() {
-            let f = host.frame(&mut out);
-            let r = dev.set(&f);
-            if trace {
-                eprintln!("SET {} {}", if r.is_ok() { "ok" } else { "err" }, hex(&f));
-            }
-            if r.is_err() {
-                set_err += 1;
-            }
-        }
-        let r = dev.get();
-        if trace {
-            match &r {
-                Ok(Some(b)) => eprintln!("GET {} {}", started.elapsed().as_millis(), hex(b)),
-                Ok(None) => eprintln!("GET short"),
-                Err(_) => eprintln!("GET err"),
-            }
-        }
-        match r {
-            Ok(Some(buf)) => match parse(&buf) {
-                Some(f) => {
-                    last_ok = Instant::now();
-                    let t = host.take(&f);
-                    if t.discarded && mid_line {
-                        sink.write(b"\n");
-                    }
-                    if let Some(&last) = t.data.last() {
-                        mid_line = last != b'\n';
-                    }
-                    got = !t.data.is_empty();
-                    sink.write(&t.data);
+        match link.step(&mut out) {
+            Ok(st) => {
+                sink.write(&st.data);
+                if st.idle {
+                    std::thread::sleep(Duration::from_millis(2));
                 }
-                None => bad += 1,
-            },
-            Ok(None) => bad += 1,
-            Err(_) => get_err += 1,
-        }
-        if last_ok.elapsed() > Duration::from_secs(3) {
-            sink.finish();
-            return fail(
-                cli,
-                CMD,
-                ErrorKind::TransferFailed,
-                "the HID serial stopped answering for 3 s",
-                None,
-            );
-        }
-        // en: Only a poll with nothing either way leaves time for the device's own work: data that
-        // came in, or still to go out (pending, unacked), polls again at once.
-        // ja: どちらにも何も無い poll の後だけ少し待つ。受けたばかり・送りかけがあればすぐ次を poll する。
-        if !got && out.is_empty() && host.pending.is_empty() && host.requeue.is_empty() {
-            std::thread::sleep(Duration::from_millis(2));
+            }
+            Err(e) => {
+                sink.finish();
+                return fail(cli, CMD, ErrorKind::TransferFailed, e, None);
+            }
         }
     }
     sink.finish();
     if std::env::var_os("CH32RV_HID_STATS").is_some() {
-        eprintln!(
-            "hid: {polls} polls in {:.1} s, SET errors {set_err}, GET errors {get_err}, bad frames {bad}",
-            started.elapsed().as_secs_f64()
-        );
+        eprintln!("{}", link.stats());
     }
     ExitCode::SUCCESS
 }
@@ -403,11 +561,12 @@ pub(crate) fn boot_command(f: &DevFrame<'_>) -> [u8; REPORT] {
 /// ja: HID のシリアルのアプリ(1 台だけ)に bootloader へ入れと頼む。GET で番号を知り、CMD 'B'
 /// を SET、もう 1 回 GET(SET のステータス段の ACK が失われたときはそれで再起動する)。RAM の印を
 /// 知る bootloader なら 0.3〜0.6 秒で 1209:b803 が出る。出荷時の bootloader は留まらない。
-pub(crate) fn request_bootloader() -> Result<bool, String> {
+pub(crate) fn request_bootloader(at: Option<&str>) -> Result<bool, String> {
     if ch32rv_usb::replay::active() {
         return Ok(false);
     }
-    let Some(port) = open(&Which::Usage)? else {
+    let which = at.map_or(Which::Usage, |t| Which::At(t.to_owned()));
+    let Some(port) = open(&which)? else {
         return Ok(false);
     };
     exchange(|| port.get().ok().flatten(), |f| port.set(f))

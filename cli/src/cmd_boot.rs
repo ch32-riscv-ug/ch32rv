@@ -161,7 +161,7 @@ pub(crate) const HID_SCHEME: &str = "ch32rv-hid://";
 /// en: The USB position `boot hid flash --device` names: `ch32rv-hid://<topology>` or
 /// `topology:<topology>` (a bootloader has no serial). Else the message and the hint.
 /// ja: `--device` の位置。bootloader は serial を持たないので位置だけ。
-fn hid_position(d: &str) -> Result<&str, (String, String)> {
+pub(crate) fn hid_position(d: &str) -> Result<&str, (String, String)> {
     match d
         .strip_prefix(HID_SCHEME)
         .or_else(|| d.strip_prefix("topology:"))
@@ -193,6 +193,8 @@ fn open_waiting(
 ) -> Result<HidBoot, HidBootError> {
     let mut deadline = Instant::now() + wait;
     let mut waiting = false;
+    // When the application was asked for its bootloader (and the RESET hint is still to come).
+    let mut asked_at: Option<Instant> = None;
     let mut countdown = crate::cmd_isp::Countdown::new(deadline);
     loop {
         let err = match HidBoot::open_at(usb_id, topology) {
@@ -213,12 +215,14 @@ fn open_waiting(
             return Err(err);
         }
         // en: Not there yet: an application with the HID serial (usage page 0xFF32 / usage 0x52;
-        // ArduinoCore-CH32RV's SerialSoftUSB) is asked once to enter its bootloader, which then shows up in under a
-        // second - also with no --wait. ja: まだ居ない: HID のシリアルのアプリに 1 回だけ
-        // bootloader へ入れと頼む(--wait が無くても、1 秒足らずで出る)。
+        // ArduinoCore-CH32RV's SerialSoftUSB) - the one at `topology` when one is named, as the
+        // IDE's `ch32rv-hid://` port does - is asked once to enter its bootloader, which then
+        // shows up at the same position in under a second, also with no --wait.
+        // ja: まだ居ない: HID のシリアルのアプリ(位置の指定があればその位置のもの)に 1 回だけ
+        // bootloader へ入れと頼む(同じ位置に、--wait が無くても 1 秒足らずで出る)。
         let asked = !waiting
             && matches!(err, HidBootError::NotFound(..) | HidBootError::NotAt(_))
-            && match crate::hid_serial::request_bootloader() {
+            && match crate::hid_serial::request_bootloader(topology) {
                 Ok(sent) => sent,
                 Err(e) => {
                     eprintln!("could not ask the application for its bootloader: {e}");
@@ -228,6 +232,29 @@ fn open_waiting(
         if asked {
             deadline = deadline.max(Instant::now() + SOFTUSB_BOOT_WAIT);
             countdown = crate::cmd_isp::Countdown::new(deadline);
+            asked_at = Some(Instant::now());
+        }
+        // en: Asked, but no bootloader came (a factory one does not stay; a board may have
+        // none): as the waiting port does - the RESET hint, and on the IDE's `ch32rv-hid://`
+        // port the waiting port's time to bring it up by hand.
+        // ja: 頼んだが bootloader が出ない(出荷時のものは留まらない。無い板もある): 待つポートと同じく
+        // RESET の案内。IDE の `ch32rv-hid://` の port では手で入れる時間も待つ。
+        if asked_at.is_some_and(|t| t.elapsed() >= SOFTUSB_BOOT_WAIT) {
+            asked_at = None;
+            if topology.is_some() {
+                deadline = deadline.max(Instant::now() + crate::cmd_isp::BOOT_WAIT);
+                countdown = crate::cmd_isp::Countdown::new(deadline);
+            }
+            if Instant::now() < deadline {
+                eprintln!(
+                    "the application did not bring up its bootloader; waiting up to {} s more",
+                    deadline.saturating_duration_since(Instant::now()).as_secs()
+                );
+                eprintln!(
+                    "  hold RESET, plug in USB, and release RESET right away \
+                     (a board with no HID bootloader is written over a debug probe)"
+                );
+            }
         }
         if Instant::now() >= deadline {
             return Err(err);
@@ -285,7 +312,7 @@ fn hid_error(cli: &Cli, cmd: &str, error: HidBootError) -> ExitCode {
     };
     let hint = match error {
         HidBootError::NotFound(..) | HidBootError::NotAt(_) => Some(
-            "hold RESET, plug in USB, and release RESET right away; --wait <SECS> waits longer",
+            "hold RESET, plug in USB, and release RESET right away; --wait <SECS> waits longer (a board with no HID bootloader is written over a debug probe)",
         ),
         // en: The HID bootloader has no way to turn read protection off (--unprotect included):
         // a debug probe does. ja: HID の bootloader には保護を外す手段が無い(--unprotect でも)。
