@@ -62,26 +62,12 @@ pub fn hid_flash(
             );
         }
     };
-    let image = match std::fs::read(file) {
-        Ok(bytes) if !bytes.is_empty() => bytes,
-        Ok(_) => {
-            return fail(
-                cli,
-                CMD,
-                ErrorKind::Usage,
-                "image is empty".to_owned(),
-                None,
-            );
-        }
-        Err(e) => {
-            return fail(
-                cli,
-                CMD,
-                ErrorKind::Usage,
-                format!("cannot read {}: {e}", file.display()),
-                None,
-            );
-        }
+    // en: bin, Intel HEX or ELF, as the help says (before, every file was taken as a bin: an
+    // ELF or a .hex came out as "too large" or, if small enough, written as it was).
+    // ja: bin・Intel HEX・ELF(以前はどれも bin として読み、ELF や .hex をそのまま扱っていた)。
+    let image = match crate::cmd_isp::load_image(cli, CMD, file) {
+        Ok(i) => i,
+        Err(code) => return code,
     };
     if cli.dry_run {
         println!(

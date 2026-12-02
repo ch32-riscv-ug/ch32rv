@@ -645,9 +645,14 @@ fn info(cli: &Cli, args: &IspArgs) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// en: The image as one block from the start of code flash (`0xff` in gaps), for the bootloader,
-/// which addresses flash by offset. ja: code flash 先頭からの 1 塊にした image。
-fn load_image(cli: &Cli, cmd: &str, file: &std::path::Path) -> Result<Vec<u8>, ExitCode> {
+/// en: The image (bin / Intel HEX / ELF) as one block from the start of code flash (`0xff` in
+/// gaps), for a bootloader, which addresses flash by offset (the ISP and the HID one alike).
+/// ja: code flash 先頭からの 1 塊にした image(ISP と HID の bootloader が使う)。
+pub(crate) fn load_image(
+    cli: &Cli,
+    cmd: &str,
+    file: &std::path::Path,
+) -> Result<Vec<u8>, ExitCode> {
     let bytes = std::fs::read(file).map_err(|e| {
         fail(
             cli,
@@ -674,7 +679,7 @@ fn load_image(cli: &Cli, cmd: &str, file: &std::path::Path) -> Result<Vec<u8>, E
                 cmd,
                 ErrorKind::Usage,
                 format!(
-                    "segment at 0x{:08x} is outside code flash; the ISP route writes code flash only",
+                    "segment at 0x{:08x} is outside code flash; the bootloader writes code flash only",
                     s.addr
                 ),
                 None,
