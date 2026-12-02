@@ -499,8 +499,9 @@ ch32rv monitor sdi <on|off>
   SIGTERM もループを終えるだけにして、戻してから exit 0 で終わる(プロセスが殺されると hidraw が無いまま残り、挿し直す
   まで次の monitor が見つけられない)。stdin は device へ。
   `CH32RV_HID_STATS` で poll と失敗の数、`CH32RV_HID_TRACE` でフレームを stderr に出す。実測(2026-12-02、UIAPduino、
-  ArduinoCore-CH32RV の SoftUsbEcho、ハブの TT の先、USB ノード経由): 20000 byte の往復が 8 回とも一致、片方向
-  10.2〜15.1 KB/s(ArduinoCore-CH32RV の pyusb の試験の host は 13〜15 KB/s)。`arduino monitor` の port には出さない。
+  ArduinoCore-CH32RV の SoftUsbEcho、ハブの TT の先): 20000 byte の往復が、USB ノード経由で 8 回とも一致・片方向
+  10.2〜15.1 KB/s、hidraw 経由(udev の規則を入れた後)で 5 回とも一致・9.7〜13.8 KB/s(ArduinoCore-CH32RV の pyusb の
+  試験の host は 13〜15 KB/s)。`arduino monitor` の port には出さない。
 - **入力**: `uart` / `dmdata` / `dmseq` / `rtt` / `hid` は stdin を target へ流す(端末なら行入力、pipe なら EOF で送信終了)。`sdi` は受信のみ。
 - **出力**: stdout へ生 byte。`--json` 時は §3.5 の `output` event(stderr)。
 - **終了**: Ctrl-C か `--duration`。device 喪失(CDC の EOF / DMI 失敗)は exit 0 ではなく 10 / 40 で終わる(wrapper が再起動を判断できるように)。再 enumeration の追従は持たない。
