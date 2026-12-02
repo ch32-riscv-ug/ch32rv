@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.48.0 - 2026-12-02
+
 - (EN) `flash --before reset-halt|halt`: how the target is stopped before it is written. `reset-halt` (the default) is what flash did. `halt` stops it where it runs, with no reset, for a board whose reset its USB host sees: on a UIAPduino (powered by its USB port) the reset dropped D-, the hub took it for an unplug, retried the enumeration of the halted chip for about 1 s and then cut the port's power - a POR mid-write, verify-mismatch (found by [core] with usbmon). With `halt` the watchdogs are frozen while the hart is halted (DBGMCU IWDG_STOP / WWDG_STOP, per family from the EVT) and the IWDG is reloaded before each RAM-loader run; the peripherals keep running, so it is not for a sketch that DMAs into RAM. Over an OEP probe and both WCH-Link paths (loader and stub).
 - (JA) `flash --before reset-halt|halt`: 書く前の target の止め方。`reset-halt`(既定)は今までの動き。`halt` は reset せずにその場で止める。reset を USB の host が見る板向け: UIAPduino(USB の口が電源)では reset で D- が落ち、ハブが抜き差しと見て、止まった石の列挙を約 1 秒繰り返したあと口の電源を切り、書き込みの途中で POR になって verify-mismatch になっていた([core] が usbmon で見つけた)。`halt` では、止まっている間の watchdog を止め(DBGMCU の IWDG_STOP / WWDG_STOP。family ごとに EVT から)、RAM loader の run の前に毎回 IWDG を再装填する。周辺は動いたままなので、RAM に DMA で書くスケッチには使わない。OEP の probe と WCH-Link の両方の経路(loader と stub)で効く。
 ## 0.47.0 - 2026-12-02
