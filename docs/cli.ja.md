@@ -44,7 +44,7 @@ ch32rv
 │  ├─ regs / reg <read|write> <name>                                               [wlink regs]
 │  └─ dmi <read|write>         DM レジスタ直接操作(expert)                        [minichlink -s/-m, wlink write-reg]
 │
-├─ monitor [--source auto|uart|sdi|dmdata|dmseq|rtt|fixture-uart]   実行時 I/O(sdi 以外は双方向)
+├─ monitor [--source auto|uart|sdi|dmdata|dmseq|rtt|fixture-uart|hid]   実行時 I/O(sdi 以外は双方向)
 │  ├─ list                     monitor 候補 port の列挙
 │  └─ sdi <on|off>             SDI print の有効/無効                               [wlink sdi-print]
 │
@@ -481,15 +481,27 @@ ch32rv dbg dmi read|write <addr> [<value>]          DM レジスタ直接(expert
 ### 4.5 monitor
 
 ```text
-ch32rv monitor [--source auto|uart|sdi|dmdata|dmseq|rtt|fixture-uart]
+ch32rv monitor [--source auto|uart|sdi|dmdata|dmseq|rtt|fixture-uart|hid]
   --source 省略時: WCH-Link では uart、OEP の probe では target の console(dmseq)
   --port <serial port の path>   省略時は --probe の probe の CDC(どの probe かは --probe で選ぶ)
+         hid では VID:PID か HID のパス(省略時は usage page 0xFF32 / usage 0x52 の 1 台)
   --baud 115200      uart と fixture-uart の速さ。ほかの source には当てはまらない
 ch32rv monitor list [--json]                        候補 port と役割(uart/sdi)の対応
 ch32rv monitor sdi <on|off>
 ```
 
-- **入力**: `uart` / `dmdata` / `dmseq` / `rtt` は stdin を target へ流す(端末なら行入力、pipe なら EOF で送信終了)。`sdi` は受信のみ。
+- **`hid`(HID シリアル)**: probe を通さず、board 自身の USB の HID feature 報告(64 byte)でフレームを運ぶシリアル。
+  ArduinoCore-CH32RV の SerialSoftUSB(V003 などのソフトの USB)が出す。device の中がソフトの USB か USB の周辺かは
+  host からは関係なく、usage page `0xFF32` / usage `0x52` を持つ HID を相手にする(VID:PID はスケッチが決めるので
+  使わない)。フレームの配置は ArduinoCore-CH32RV の docs/hid-serial.ja.md(「HID シリアル(約束事)」)。1 回の poll は
+  SET(host のフレームと ack)の後に GET。hidraw を開けない Linux(udev の規則を入れていない)では、USB ノードから HID の
+  interface をカーネルから外して class の制御要求で送る(USB ノードの権限は要る)。終わると戻す: この経路では Ctrl-C /
+  SIGTERM もループを終えるだけにして、戻してから exit 0 で終わる(プロセスが殺されると hidraw が無いまま残り、挿し直す
+  まで次の monitor が見つけられない)。stdin は device へ。
+  `CH32RV_HID_STATS` で poll と失敗の数、`CH32RV_HID_TRACE` でフレームを stderr に出す。実測(2026-12-02、UIAPduino、
+  ArduinoCore-CH32RV の SoftUsbEcho、ハブの TT の先、USB ノード経由): 20000 byte の往復が 8 回とも一致、片方向
+  10.2〜15.1 KB/s(ArduinoCore-CH32RV の pyusb の試験の host は 13〜15 KB/s)。`arduino monitor` の port には出さない。
+- **入力**: `uart` / `dmdata` / `dmseq` / `rtt` / `hid` は stdin を target へ流す(端末なら行入力、pipe なら EOF で送信終了)。`sdi` は受信のみ。
 - **出力**: stdout へ生 byte。`--json` 時は §3.5 の `output` event(stderr)。
 - **終了**: Ctrl-C か `--duration`。device 喪失(CDC の EOF / DMI 失敗)は exit 0 ではなく 10 / 40 で終わる(wrapper が再起動を判断できるように)。再 enumeration の追従は持たない。
 - **attach は target のクロックを変える**: WCH-Link の AttachChip は、**CH32L103 / V20x / V30x / X035 では**クロックを系統ごとの決まった設定に組み直し、**元に戻さない**(L103 / V20x / V30x は PLL の設定へ、X035 は AHB の分周を外して flash の wait を 2 に。L103 / V203 / X035 は線上で、V307 は target 自身に UART で報告させた試験で確認し、L103 / V203 / V307 ではアプリの UART が実際に化けた。**V003 は RCC に触れない**。その他の family は未観測。protocol §7a)。`dmdata` / `dmseq` / `rtt` / `sdi` はどれも attach を通るので、観測中の firmware は **次の reset まで probe のクロックで走る**(UART の baud・タイマ・PWM がずれる。V20x / V30x で HSE + PREDIV / PLL2 を使う firmware は PLL の入力も変わる)。元の値は AttachChip の中で上書きされるので ch32rv は戻せない。monitor は開始時に、**全 target で** warning `attach-reclocks-target` を「クロックが変わっている可能性がある」という形で出す(family ごとの全体像はまだ埋まっておらず、断定すると外れた family で誤りになるため)。**firmware 自身のクロックのまま見たいときは attach のあとに reset する**: `ch32rv run <elf> --no-flash --source dmdata|dmseq|rtt`(接続 → DMI reset-halt → 流す。firmware は再起動する)か、ボードの reset。attach しないのは `uart` だけ。同じことは `target info` / `read` / `dbg` / `arduino monitor` にも当てはまる(警告は monitor だけが出す)。
@@ -648,8 +660,8 @@ hostが列挙をあきらめる)をstderrへ1回出す。IDEの出力欄には�
 待っている間に現れた直後のopen失敗(OSがノードの権限を付ける前)も再試行する。期限切れはexit 10で、
 同じ入り方をhintに出す。`--replay`中は待たない。
 
-**アプリに頼んで bootloader へ入れる**: 最初に見つからなかったとき、soft USB シリアル(ArduinoCore-CH32RV の
-SerialSoftUSB。HID の usage page `0xFF32` / usage `0x52`)を持つアプリがちょうど 1 台居れば、CMD 'B' のフレーム
+**アプリに頼んで bootloader へ入れる**: 最初に見つからなかったとき、HID のシリアル(§4.5 `monitor --source hid`。
+usage page `0xFF32` / usage `0x52`。ArduinoCore-CH32RV の SerialSoftUSB)を持つアプリがちょうど 1 台居れば、CMD 'B' のフレーム
 (byte0 の CMD ビットと、中身 'B'。番号は最初の GET からの再同期)を 1 回 SET し、もう 1 回 GET する
 (SET のステータス段の ACK が失われたアプリは、それで再起動する)。送れたら RESET の案内は出さず、少なくとも 3 秒
 (`--wait` がそれより長ければその長さ)待つ。RAM の印(`0x20000780` = `0xB007B007`)を知る bootloader なら 0.3〜0.6 秒で
@@ -657,7 +669,7 @@ SerialSoftUSB。HID の usage page `0xFF32` / usage `0x52`)を持つアプリが
 開けない機器(Linux で udev の規則を入れていないなど)は、同じ USB 機器の USB ノードを開き、HID の interface を
 カーネルから外して、GET_REPORT / SET_REPORT を class の制御要求で送る(USB ノードにも権限が要る)。SerialSoftUSB の
 VID:PID はスケッチが `begin(vid, pid)` で決める(既定は試しの `1209:0001`)ので、ch32rv は VID:PID ではなく usage で
-探す(`monitor --softusb` も同じ。`=VID:PID` で決め打ちもできる)。udev の規則(`doctor --emit-udev`)も VID:PID ではなく、
+探す(`monitor --source hid` も同じ。`--port VID:PID` で決め打ちもできる)。udev の規則(`doctor --emit-udev`)も VID:PID ではなく、
 hidraw の報告記述子に usage page `0xFF32`(`06 32 ff`)・usage `0x52`(`09 52`)があれば `uaccess` を付ける。UIAPduino(8-1、SoftUsbEcho、自作の
 bootloader)で、RESET を押さずに 10 回とも書けた(1 回 2.3〜3.2 秒、2026-12-02)。
 

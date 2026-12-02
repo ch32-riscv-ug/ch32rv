@@ -73,6 +73,11 @@ pub fn discovery(_cli: &Cli) -> ExitCode {
 /// en: How long one command may still run after stdin closed before the process ends anyway.
 /// A LIST over many probes takes seconds (6 s on the bench); a stuck one never ends.
 /// ja: stdin が閉じた後、1 つのコマンドをどれだけ待ってから終えるか。
+/// en: `hid` is the board's own USB, not something a probe's port serves.
+/// ja: `hid` は board 自身の USB で、probe の口が出すものではない。
+const HID_NOT_A_PROBE: &str =
+    "hid is the board's own USB, not a probe's source: use `ch32rv monitor --source hid`";
+
 const ORPHAN_GRACE: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// en: stdin's lines, read on a thread of their own, so that stdin closing (arduino-cli quit or
@@ -1234,6 +1239,7 @@ impl Backend {
                 MonitorSource::FixtureUart => StreamWanted::FixtureUart(s.baud),
                 MonitorSource::Rtt => StreamWanted::Rtt,
                 MonitorSource::Auto => unreachable!("auto opens in open_auto"),
+                MonitorSource::Hid => return Err(HID_NOT_A_PROBE.to_owned()),
                 MonitorSource::Uart => {
                     return Err(
                         "uart is not available on an OEP probe (it offers dmseq, dmdata, sdi, fixture-uart and rtt)"
@@ -1256,6 +1262,7 @@ impl Backend {
         }
         match s.source {
             MonitorSource::Auto => unreachable!("auto opens in open_auto"),
+            MonitorSource::Hid => Err(HID_NOT_A_PROBE.to_owned()),
             MonitorSource::FixtureUart => {
                 Err("fixture-uart is an OEP probe's source (this port is not one)".to_owned())
             }

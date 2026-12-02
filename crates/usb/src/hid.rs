@@ -1,10 +1,11 @@
 //! en: HID feature reports over the USB node, for a HID device whose hidraw node cannot be opened
 //! (Linux: no udev rule for it) but whose USB node can: the interface is taken from the kernel's
-//! HID driver and GET_REPORT / SET_REPORT go as class control requests (HID 1.11 §7.2). Used to
-//! ask a soft-USB serial application for its bootloader, after which it re-enumerates anyway.
+//! HID driver and GET_REPORT / SET_REPORT go as class control requests (HID 1.11 §7.2). Used for
+//! the HID serial (`monitor --source hid`, and asking an application for its bootloader); the
+//! kernel's driver comes back when the device re-enumerates or is plugged again.
 //! ja: USB ノード経由の HID feature 報告。hidraw は開けないが USB ノードは開ける HID 機器向け
 //! (Linux で udev 規則が無い)。interface をカーネルの HID ドライバから外し、class の制御要求で
-//! GET_REPORT / SET_REPORT を送る。soft USB シリアルのアプリに bootloader を頼むのに使う。
+//! GET_REPORT / SET_REPORT を送る。HID のシリアル(monitor と bootloader の依頼)に使う。
 
 use std::time::Duration;
 

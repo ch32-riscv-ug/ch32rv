@@ -33,18 +33,19 @@ pub fn monitor(cli: &Cli, args: &MonitorArgs) -> ExitCode {
         Some(MonitorCmd::Sdi { state }) => return sdi_toggle(cli, *state),
         None => {}
     }
-    if let Some(id) = &args.softusb {
-        let usb_id = if id.is_empty() {
-            None
-        } else {
-            match crate::cmd_boot::parse_usb_id(id) {
-                Ok(v) => Some(v),
-                Err(e) => {
-                    return fail(cli, "monitor", ErrorKind::Usage, e, None);
-                }
-            }
+    // en: The board's own USB, not a probe: --port names the device (VID:PID or a HID path).
+    // ja: probe ではなく board 自身の USB。--port で機器を決め打ち(VID:PID か HID のパス)。
+    if args.source == Some(MonitorSource::Hid) {
+        let which = match args.port.as_deref() {
+            None => crate::hid_serial::Which::Usage,
+            // en: VID:PID, else a path as hidapi lists it (/dev/hidraw3, \\?\HID#..., DevSrvsID:...).
+            // ja: VID:PID、でなければ hidapi の示すパス。
+            Some(p) => match crate::cmd_boot::parse_usb_id(p) {
+                Ok((v, id)) => crate::hid_serial::Which::UsbId(v, id),
+                Err(_) => crate::hid_serial::Which::Path(p.to_owned()),
+            },
         };
-        return crate::softusb::run(cli, usb_id, run_duration(cli).map(|d| Instant::now() + d));
+        return crate::hid_serial::run(cli, which, run_duration(cli).map(|d| Instant::now() + d));
     }
     // An OEP probe, or a WCH-Link whose broker runs: the console (or fixture UART) through it.
     let addr = match crate::oep::addr(cli, "monitor") {
@@ -95,6 +96,7 @@ pub fn monitor(cli: &Cli, args: &MonitorArgs) -> ExitCode {
             None,
         ),
         MonitorSource::Auto => run_auto(cli, args, None),
+        MonitorSource::Hid => unreachable!("hid runs in hid_serial::run"),
     }
 }
 
@@ -500,6 +502,7 @@ fn run_oep(cli: &Cli, args: &MonitorArgs, a: &crate::oep::OepAddr) -> ExitCode {
         Some(MonitorSource::FixtureUart) => StreamWanted::FixtureUart(args.baud),
         Some(MonitorSource::Rtt) => StreamWanted::Rtt,
         Some(MonitorSource::Auto) => unreachable!("auto runs in run_auto"),
+        Some(MonitorSource::Hid) => unreachable!("hid runs in hid_serial::run"),
         Some(MonitorSource::Uart) => {
             return fail(
                 cli,

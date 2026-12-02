@@ -29,6 +29,7 @@ mod cmd_run;
 mod cmd_target;
 mod cmd_write;
 mod config;
+mod hid_serial;
 mod mdns;
 mod oep;
 mod openocd;
@@ -36,7 +37,6 @@ mod optbytes;
 mod parse;
 mod progress;
 mod session;
-mod softusb;
 mod source;
 
 use std::sync::Mutex;

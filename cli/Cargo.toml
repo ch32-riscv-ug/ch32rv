@@ -23,6 +23,7 @@ ch32rv-debug = { workspace = true }
 ch32rv-boot = { workspace = true }
 ch32rv-isp = { workspace = true }
 hidapi = { workspace = true }
+ctrlc = { workspace = true }
 clap = { workspace = true }
 clap_complete = { workspace = true }
 gdbstub = { workspace = true }

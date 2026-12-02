@@ -182,8 +182,8 @@ fn hid_position(d: &str) -> Result<&str, (String, String)> {
 /// ja: bootloader を最大 `wait` 待って開く。入るのは手動なので、最初に見つからなかったときに
 /// 入り方を stderr へ 1 回出す(IDE はそれしか見せないので `--progress none` でも出す)。現れた
 /// 直後は OS がノードの権限をまだ付けていないことがあるので、待っていた場合は open の失敗も再試行する。
-/// en: How long a bootloader asked for over the soft USB serial is waited for at least (it shows
-/// up in 0.3-0.6 s; a factory bootloader never does). ja: soft USB で頼んだ bootloader を待つ最短時間。
+/// en: How long a bootloader asked for over the HID serial is waited for at least (it shows
+/// up in 0.3-0.6 s; a factory bootloader never does). ja: HID のシリアルで頼んだ bootloader を待つ最短時間。
 const SOFTUSB_BOOT_WAIT: Duration = Duration::from_secs(3);
 
 fn open_waiting(
@@ -212,13 +212,13 @@ fn open_waiting(
         if !retry || ch32rv_usb::replay::active() {
             return Err(err);
         }
-        // en: Not there yet: an application with the soft USB serial (ArduinoCore-CH32RV's
-        // SerialSoftUSB) is asked once to enter its bootloader, which then shows up in under a
-        // second - also with no --wait. ja: まだ居ない: soft USB シリアルのアプリに 1 回だけ
+        // en: Not there yet: an application with the HID serial (usage page 0xFF32 / usage 0x52;
+        // ArduinoCore-CH32RV's SerialSoftUSB) is asked once to enter its bootloader, which then shows up in under a
+        // second - also with no --wait. ja: まだ居ない: HID のシリアルのアプリに 1 回だけ
         // bootloader へ入れと頼む(--wait が無くても、1 秒足らずで出る)。
         let asked = !waiting
             && matches!(err, HidBootError::NotFound(..) | HidBootError::NotAt(_))
-            && match crate::softusb::request_bootloader() {
+            && match crate::hid_serial::request_bootloader() {
                 Ok(sent) => sent,
                 Err(e) => {
                     eprintln!("could not ask the application for its bootloader: {e}");
@@ -239,7 +239,7 @@ fn open_waiting(
             });
             if asked {
                 eprintln!(
-                    "asked the application (soft USB serial) to enter its bootloader; waiting for {id} ..."
+                    "asked the application (HID serial) to enter its bootloader; waiting for {id} ..."
                 );
             } else {
                 eprintln!(

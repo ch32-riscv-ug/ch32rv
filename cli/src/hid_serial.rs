@@ -1,6 +1,8 @@
-//! en: The serial of a board's own USB done in software (V003 soft USB, ArduinoCore-CH32RV): 64-byte
-//! HID feature reports carrying dmseq-like frames. PROTOTYPE - the frame layout follows the
-//! ArduinoCore-CH32RV prototype (libraries/SerialSoftUSB) and is not a contract yet.
+//! en: The HID serial (`monitor --source hid`): a serial over the board's own USB as 64-byte HID
+//! feature reports carrying dmseq-like frames, found by usage page 0xFF32 / usage 0x52. The device
+//! side may be USB done in software (ArduinoCore-CH32RV's SerialSoftUSB on a V003) or a USB
+//! peripheral; the host sees the same frames. The convention is ArduinoCore-CH32RV's "HID Serial"
+//! (docs/hid-serial.md).
 //!
 //! Frame (both directions, 64 bytes, no report ID):
 //!   byte0  bit6 D, bit5 S (this frame's number), bit4 A (the last number taken from the other
@@ -13,8 +15,9 @@
 //! A poll is SET_REPORT(feature) (the host's frame: its payload and its ack) then GET_REPORT
 //! (feature). Only a SET moves the device on; a GET answers the same frame until it is acked, so a
 //! failed GET is just tried again.
-//! ja: board 自身の USB をソフトで行うシリアル(V003 ソフト USB)。64 byte の HID feature 報告で dmseq
-//! に似たフレームを運ぶ。試作(配置は ArduinoCore-CH32RV の試作に合わせる。まだ約束ではない)。
+//! ja: HID のシリアル(`monitor --source hid`)。board 自身の USB の 64 byte の HID feature 報告で dmseq
+//! に似たフレームを運ぶ。usage page 0xFF32 / usage 0x52 で探す。device 側はソフトの USB(V003 の
+//! SerialSoftUSB)でも USB の周辺でもよく、host からは同じ。約束事は ArduinoCore-CH32RV の「HID シリアル」(docs/hid-serial.ja.md)。
 
 use std::time::{Duration, Instant};
 
@@ -161,78 +164,169 @@ impl Host {
     }
 }
 
-/// en: Find the device: by `usb_id` when given, else by the serial's usage page / usage.
-/// ja: device を探す。`usb_id` があればそれで、無ければ usage page / usage で。
-fn open(usb_id: Option<(u16, u16)>) -> Result<hidapi::HidDevice, String> {
-    let api = hidapi::HidApi::new().map_err(|e| e.to_string())?;
-    let found = api.device_list().find(|d| match usb_id {
-        Some((v, p)) => d.vendor_id() == v && d.product_id() == p,
-        None => d.usage_page() == USAGE_PAGE && d.usage() == USAGE,
-    });
-    match found {
-        Some(d) => d.open_device(&api).map_err(|e| e.to_string()),
-        None => Err(match usb_id {
-            Some((v, p)) => format!("no HID device {v:04x}:{p:04x}"),
-            None => format!("no HID device with usage page {USAGE_PAGE:#06x} / usage {USAGE:#04x}"),
-        }),
+/// en: The serial's HID feature reports: through hidraw (hidapi), or - Linux, where the hidraw node
+/// does not open (no udev rule for it) - as class control requests on the USB node.
+/// ja: シリアルの HID feature 報告。hidraw(hidapi)か、hidraw が開けない Linux では USB ノードの
+/// class の制御要求で。
+enum Port {
+    Hid(hidapi::HidDevice),
+    Usb(ch32rv_usb::hid::HidControl),
+}
+
+impl Port {
+    /// One GET: `Ok(None)` for a report of another length.
+    fn get(&self) -> Result<Option<[u8; REPORT]>, String> {
+        match self {
+            Port::Hid(d) => {
+                let mut b = [0u8; REPORT + 1];
+                let n = d.get_feature_report(&mut b).map_err(|e| e.to_string())?;
+                Ok(if n == REPORT + 1 {
+                    b[1..].try_into().ok()
+                } else {
+                    None
+                })
+            }
+            Port::Usb(h) => {
+                let v = h.get_feature(REPORT as u16).map_err(|e| e.to_string())?;
+                Ok(v.as_slice().try_into().ok())
+            }
+        }
+    }
+
+    fn set(&self, f: &[u8; REPORT]) -> Result<(), String> {
+        match self {
+            Port::Hid(d) => {
+                let mut b = [0u8; REPORT + 1];
+                b[1..].copy_from_slice(f);
+                d.send_feature_report(&b).map_err(|e| e.to_string())
+            }
+            Port::Usb(h) => h.set_feature(f).map_err(|e| e.to_string()),
+        }
     }
 }
 
-/// en: `monitor --softusb[=VID:PID]` (hidden while the frames are a prototype).
-/// ja: `monitor --softusb[=VID:PID]`(試作の間は隠す)。
-pub(crate) fn run(cli: &Cli, usb_id: Option<(u16, u16)>, deadline: Option<Instant>) -> ExitCode {
+/// How `monitor --source hid` picks the device.
+pub(crate) enum Which {
+    /// The one with the serial's usage page / usage.
+    Usage,
+    /// `--port VID:PID` (the first listed).
+    UsbId(u16, u16),
+    /// `--port <path>` as hidapi lists it.
+    Path(String),
+}
+
+impl std::fmt::Display for Which {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Which::Usage => write!(
+                f,
+                "no HID device with usage page {USAGE_PAGE:#06x} / usage {USAGE:#04x} (or more than one)"
+            ),
+            Which::UsbId(v, p) => write!(f, "no HID device {v:04x}:{p:04x}"),
+            Which::Path(p) => write!(f, "no HID device at {p}"),
+        }
+    }
+}
+
+/// en: Open the one device `which` names. `Ok(None)`: none (or, by usage, more than one).
+/// ja: `which` の device を開く。`Ok(None)`: 無い(usage では 2 台以上も)。
+fn open(which: &Which) -> Result<Option<Port>, String> {
+    let api = hidapi::HidApi::new().map_err(|e| e.to_string())?;
+    let mut found = api.device_list().filter(|d| match which {
+        Which::Usage => d.usage_page() == USAGE_PAGE && d.usage() == USAGE,
+        Which::UsbId(v, p) => d.vendor_id() == *v && d.product_id() == *p,
+        Which::Path(p) => d.path().to_string_lossy() == p.as_str(),
+    });
+    let info = match (found.next(), found.next(), which) {
+        (Some(i), None, _) => i,
+        (Some(i), Some(_), Which::UsbId(..) | Which::Path(_)) => i,
+        _ => return Ok(None),
+    };
+    let hid_err = match info.open_device(&api) {
+        Ok(d) => return Ok(Some(Port::Hid(d))),
+        Err(e) => e,
+    };
+    // en: The USB device that owns this hidraw node (one VID:PID may be on several): the deepest
+    // one listing it, as the hubs above it list it too.
+    // ja: この hidraw の USB device(上のハブも配下として持つので、いちばん深いもの)。
+    let node = info.path().to_string_lossy().into_owned();
+    let number = u8::try_from(info.interface_number()).unwrap_or(0);
+    let devs = ch32rv_usb::device::enumerate().map_err(|e| e.to_string())?;
+    let Some(dev) = devs
+        .iter()
+        .filter(|d| d.hidraw_nodes().contains(&node))
+        .max_by_key(|d| d.topology().len())
+    else {
+        return Err(format!("opening the HID serial failed: {hid_err}"));
+    };
+    ch32rv_usb::hid::HidControl::open(dev, number)
+        .map(|h| Some(Port::Usb(h)))
+        .map_err(|e| format!("opening the HID serial failed: {hid_err}; {e}"))
+}
+
+/// en: `monitor --source hid [--port VID:PID|<path>]`.
+/// ja: `monitor --source hid [--port VID:PID|<path>]`。
+pub(crate) fn run(cli: &Cli, which: Which, deadline: Option<Instant>) -> ExitCode {
     const CMD: &str = "monitor";
-    let dev = match open(usb_id) {
-        Ok(d) => d,
+    let dev = match open(&which) {
+        Ok(Some(d)) => d,
+        Ok(None) => return fail(cli, CMD, ErrorKind::DeviceNotFound, which.to_string(), None),
         Err(e) => return fail(cli, CMD, ErrorKind::DeviceNotFound, e, None),
     };
     if !cli.json {
-        eprintln!("monitor: soft USB serial (HID feature reports) (Ctrl-C to stop)");
+        eprintln!("monitor: HID serial (feature reports) (Ctrl-C to stop)");
     }
-    let mut sink = Sink::new(cli, "softusb");
+    let mut sink = Sink::new(cli, "hid");
     let input = source::spawn_reader(std::io::stdin());
     let mut out = Vec::new();
     let mut host = Host::default();
     let mut mid_line = false;
     let (mut polls, mut set_err, mut get_err, mut bad) = (0u64, 0u64, 0u64, 0u64);
     let started = Instant::now();
-    let trace = std::env::var_os("CH32RV_SOFTUSB_TRACE").is_some();
+    let trace = std::env::var_os("CH32RV_HID_TRACE").is_some();
     let mut last_ok = Instant::now();
+    // en: Over the USB node the kernel's HID driver is detached while we run and put back when
+    // the port is dropped; a Ctrl-C (or SIGTERM) that killed the process would leave the device
+    // without its hidraw node - and this command unable to find it again until it is re-plugged.
+    // So both end the loop instead.
+    // ja: USB ノード経由ではカーネルの HID ドライバを外して走り、port を落とすと戻す。Ctrl-C で
+    // プロセスが死ぬと hidraw が無いまま残り(挿し直すまで次の monitor が見つけられない)ので、
+    // Ctrl-C / SIGTERM はループを終えるだけにする。
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    if matches!(dev, Port::Usb(_)) {
+        let s = std::sync::Arc::clone(&stop);
+        let _ = ctrlc::set_handler(move || s.store(true, std::sync::atomic::Ordering::Relaxed));
+    }
     loop {
+        if stop.load(std::sync::atomic::Ordering::Relaxed) {
+            break;
+        }
+        let mut got = false;
         if deadline.is_some_and(|dl| Instant::now() >= dl) {
             break;
         }
         source::drain_input(&input, &mut out);
         polls += 1;
         if host.synced() {
-            let mut buf = [0u8; REPORT + 1];
-            buf[1..].copy_from_slice(&host.frame(&mut out));
-            let r = dev.send_feature_report(&buf);
+            let f = host.frame(&mut out);
+            let r = dev.set(&f);
             if trace {
-                eprintln!(
-                    "SET {} {}",
-                    if r.is_ok() { "ok" } else { "err" },
-                    hex(&buf[1..])
-                );
+                eprintln!("SET {} {}", if r.is_ok() { "ok" } else { "err" }, hex(&f));
             }
             if r.is_err() {
                 set_err += 1;
             }
         }
-        let mut buf = [0u8; REPORT + 1];
-        let r = dev.get_feature_report(&mut buf);
+        let r = dev.get();
         if trace {
             match &r {
-                Ok(n) => eprintln!(
-                    "GET {n} {} {}",
-                    started.elapsed().as_millis(),
-                    hex(&buf[1..])
-                ),
+                Ok(Some(b)) => eprintln!("GET {} {}", started.elapsed().as_millis(), hex(b)),
+                Ok(None) => eprintln!("GET short"),
                 Err(_) => eprintln!("GET err"),
             }
         }
         match r {
-            Ok(n) if n == REPORT + 1 => match parse(&buf[1..]) {
+            Ok(Some(buf)) => match parse(&buf) {
                 Some(f) => {
                     last_ok = Instant::now();
                     let t = host.take(&f);
@@ -242,11 +336,12 @@ pub(crate) fn run(cli: &Cli, usb_id: Option<(u16, u16)>, deadline: Option<Instan
                     if let Some(&last) = t.data.last() {
                         mid_line = last != b'\n';
                     }
+                    got = !t.data.is_empty();
                     sink.write(&t.data);
                 }
                 None => bad += 1,
             },
-            Ok(_) => bad += 1,
+            Ok(None) => bad += 1,
             Err(_) => get_err += 1,
         }
         if last_ok.elapsed() > Duration::from_secs(3) {
@@ -255,20 +350,21 @@ pub(crate) fn run(cli: &Cli, usb_id: Option<(u16, u16)>, deadline: Option<Instan
                 cli,
                 CMD,
                 ErrorKind::TransferFailed,
-                "the soft USB serial stopped answering for 3 s",
+                "the HID serial stopped answering for 3 s",
                 None,
             );
         }
-        // en: A poll with nothing either way leaves time for the device's own work.
-        // ja: どちらにも何も無い poll の後は少し待つ。
-        if out.is_empty() && !mid_line {
+        // en: Only a poll with nothing either way leaves time for the device's own work: data that
+        // came in, or still to go out (pending, unacked), polls again at once.
+        // ja: どちらにも何も無い poll の後だけ少し待つ。受けたばかり・送りかけがあればすぐ次を poll する。
+        if !got && out.is_empty() && host.pending.is_empty() && host.requeue.is_empty() {
             std::thread::sleep(Duration::from_millis(2));
         }
     }
     sink.finish();
-    if std::env::var_os("CH32RV_SOFTUSB_STATS").is_some() {
+    if std::env::var_os("CH32RV_HID_STATS").is_some() {
         eprintln!(
-            "softusb: {polls} polls in {:.1} s, SET errors {set_err}, GET errors {get_err}, bad frames {bad}",
+            "hid: {polls} polls in {:.1} s, SET errors {set_err}, GET errors {get_err}, bad frames {bad}",
             started.elapsed().as_secs_f64()
         );
     }
@@ -298,69 +394,23 @@ pub(crate) fn boot_command(f: &DevFrame<'_>) -> [u8; REPORT] {
     out
 }
 
-/// en: Ask the one application with the soft USB serial (usage page / usage) to enter its
+/// en: Ask the one application with the HID serial (usage page / usage) to enter its
 /// bootloader: GET to learn its numbers, SET the CMD 'B' frame, then one more GET (the application
 /// reboots on it when the SET's status-stage ACK was lost). An application with a bootloader that
 /// knows the RAM mark (ArduinoCore-CH32RV's) shows up as 1209:b803 0.3-0.6 s later; a factory
 /// bootloader does not stay, so the caller keeps its RESET hint. `Ok(false)`: none (or more than
 /// one) to ask. Replay never asks.
-/// ja: soft USB シリアルのアプリ(1 台だけ)に bootloader へ入れと頼む。GET で番号を知り、CMD 'B'
+/// ja: HID のシリアルのアプリ(1 台だけ)に bootloader へ入れと頼む。GET で番号を知り、CMD 'B'
 /// を SET、もう 1 回 GET(SET のステータス段の ACK が失われたときはそれで再起動する)。RAM の印を
 /// 知る bootloader なら 0.3〜0.6 秒で 1209:b803 が出る。出荷時の bootloader は留まらない。
 pub(crate) fn request_bootloader() -> Result<bool, String> {
     if ch32rv_usb::replay::active() {
         return Ok(false);
     }
-    let api = hidapi::HidApi::new().map_err(|e| e.to_string())?;
-    let mut found = api
-        .device_list()
-        .filter(|d| d.usage_page() == USAGE_PAGE && d.usage() == USAGE);
-    let (Some(info), None) = (found.next(), found.next()) else {
+    let Some(port) = open(&Which::Usage)? else {
         return Ok(false);
     };
-    match info.open_device(&api) {
-        Ok(dev) => exchange(
-            || {
-                let mut b = [0u8; REPORT + 1];
-                match dev.get_feature_report(&mut b) {
-                    Ok(n) if n == REPORT + 1 => b[1..].try_into().ok(),
-                    _ => None,
-                }
-            },
-            |f| {
-                let mut b = [0u8; REPORT + 1];
-                b[1..].copy_from_slice(f);
-                dev.send_feature_report(&b).map_err(|e| e.to_string())
-            },
-        ),
-        // en: Linux without ch32rv's udev rules (they match the hidraw node by this usage): its USB
-        // node may still open. ja: hidraw は開けないが USB ノードは開けることがある(Linux)。
-        Err(hid_err) => {
-            // en: The USB device that owns this hidraw node (one VID:PID may be on several): the
-            // deepest one listing it, as the hubs above it list it too.
-            // ja: この hidraw の USB device(上のハブも配下として持つので、いちばん深いもの)。
-            let node = info.path().to_string_lossy().into_owned();
-            let number = u8::try_from(info.interface_number()).unwrap_or(0);
-            let devs = ch32rv_usb::device::enumerate().map_err(|e| e.to_string())?;
-            let Some(dev) = devs
-                .iter()
-                .filter(|d| d.hidraw_nodes().contains(&node))
-                .max_by_key(|d| d.topology().len())
-            else {
-                return Err(format!("opening the soft USB serial failed: {hid_err}"));
-            };
-            let hid = ch32rv_usb::hid::HidControl::open(dev, number)
-                .map_err(|e| format!("opening the soft USB serial failed: {hid_err}; {e}"))?;
-            exchange(
-                || {
-                    hid.get_feature(REPORT as u16)
-                        .ok()
-                        .and_then(|v| v.as_slice().try_into().ok())
-                },
-                |f| hid.set_feature(f).map_err(|e| e.to_string()),
-            )
-        }
-    }
+    exchange(|| port.get().ok().flatten(), |f| port.set(f))
 }
 
 /// en: GET until a valid frame, SET the CMD 'B' frame numbered from it, one more GET.
@@ -371,7 +421,7 @@ fn exchange(
 ) -> Result<bool, String> {
     let cmd = (0..5)
         .find_map(|_| get().and_then(|g| parse(&g).map(|f| boot_command(&f))))
-        .ok_or_else(|| "the soft USB serial gave no valid frame".to_owned())?;
+        .ok_or_else(|| "the HID serial gave no valid frame".to_owned())?;
     let mut last = Ok(());
     for _ in 0..5 {
         last = set(&cmd);

@@ -101,6 +101,9 @@ policy_enum! {
         Rtt => "rtt",
         /// An OEP probe's fixture UART (`oep.fixture.uart`), at the monitor's baud rate.
         FixtureUart => "fixture-uart",
+        /// A serial over the board's own USB as HID feature reports (usage page 0xFF32 / usage
+        /// 0x52; ArduinoCore-CH32RV's SerialSoftUSB), not through a probe.
+        Hid => "hid",
     }
 }
 

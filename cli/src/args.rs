@@ -522,16 +522,13 @@ pub struct MonitorArgs {
     /// Default: `uart` on a WCH-Link; on an OEP probe the target's console by dmseq
     #[arg(long, value_enum)]
     pub source: Option<MonitorSource>,
-    /// The serial port's path (default: the CDC of the probe --probe selects)
+    /// The serial port's path (default: the CDC of the probe --probe selects); with `--source hid`
+    /// the device's VID:PID or HID path (default: the one with usage page 0xFF32 / usage 0x52)
     #[arg(long)]
     pub port: Option<String>,
     /// Baud rate of the UART (uart and fixture-uart only)
     #[arg(long, default_value_t = 115200)]
     pub baud: u32,
-    /// The board's own soft-USB serial (HID feature-report frames), found by its usage or by
-    /// VID:PID. A prototype: hidden until the frames are agreed.
-    #[arg(long, hide = true, num_args = 0..=1, default_missing_value = "", value_name = "VID:PID")]
-    pub softusb: Option<String>,
 }
 
 #[derive(Subcommand)]

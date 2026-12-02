@@ -20,9 +20,10 @@ SUBSYSTEM=="usb", ATTR{idVendor}=="1209", ATTR{idProduct}=="b803", MODE="0660", 
 SUBSYSTEM=="usb", ATTR{idVendor}=="1209", ATTR{idProduct}=="b003", MODE="0660", GROUP="plugdev", TAG+="uaccess"
 KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="1209", ATTRS{idProduct}=="b803", MODE="0660", GROUP="plugdev", TAG+="uaccess"
 KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="1209", ATTRS{idProduct}=="b003", MODE="0660", GROUP="plugdev", TAG+="uaccess"
-# SerialSoftUSB applications (`monitor --softusb`, and `boot hid flash` asking one for its
-# bootloader): a sketch picks any VID:PID, so match the hidraw node by its HID usage instead - the
-# report descriptor declaring usage page 0xFF32 (06 32 ff) then usage 0x52 (09 52).
+# The HID serial (`monitor --source hid`, and `boot hid flash` asking an application for its
+# bootloader; ArduinoCore-CH32RV's SerialSoftUSB): a sketch picks any VID:PID, so match the hidraw
+# node by its HID usage instead - the report descriptor declaring usage page 0xFF32 (06 32 ff)
+# then usage 0x52 (09 52).
 KERNEL=="hidraw*", SUBSYSTEM=="hidraw", PROGRAM="/bin/sh -c 'od -An -tx1 -v /sys%p/device/report_descriptor | tr -dc 0-9a-f | grep -q 0632ff0952'", MODE="0660", GROUP="plugdev", TAG+="uaccess"
 # OEP probes (oep-transports §3): the project's USB ID 1209:4F45. The USB node carries the vendor bulk
 # pair; hidraw carries the OEP HID.

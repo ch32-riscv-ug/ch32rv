@@ -55,6 +55,7 @@ sha2 = "0.11"
 fs4 = "1"
 rustix = { version = "1", default-features = false, features = ["std", "termios"] }
 hidapi = { version = "2.6.7", default-features = false, features = ["linux-native-basic-udev", "windows-native"] }
+ctrlc = { version = "3.5.3", features = ["termination"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

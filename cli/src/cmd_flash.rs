@@ -1539,7 +1539,6 @@ fn finish_flash(
             source: Some(source),
             port: None,
             baud: 115_200,
-            softusb: None,
         };
         return crate::cmd_monitor::monitor(cli, &margs);
     }
@@ -1606,7 +1605,6 @@ fn finish_lent_ok(
             source: Some(source),
             port: None,
             baud: 115_200,
-            softusb: None,
         };
         return crate::cmd_monitor::monitor(cli, &margs);
     }
