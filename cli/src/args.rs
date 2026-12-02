@@ -194,6 +194,13 @@ pub struct FlashArgs {
     pub preverify: bool,
     #[arg(long, value_enum, default_value = "run")]
     pub reset: ResetPolicy,
+    /// How the target is stopped before it is written: reset-halt (reset it and halt at the reset
+    /// vector: the peripherals and a running watchdog start over) | halt (halt it where it runs,
+    /// no reset - for a board whose reset its USB host sees, such as a USB device powered by its
+    /// port; the watchdogs are frozen while it is halted and the IWDG is reloaded before each
+    /// loader run). Debug-probe writes only
+    #[arg(long, value_enum, default_value = "reset-halt")]
+    pub before: BeforeMode,
     /// Confirm the target is actually running after reset (exit 50 on failure)
     #[arg(long, value_enum, num_args = 0..=1, default_missing_value = "pc")]
     pub confirm_run: Option<ConfirmRunMode>,
@@ -213,6 +220,15 @@ pub struct FlashArgs {
     /// (the OEP path, run over plain DMI; for checking the loader on a WCH-Link)
     #[arg(long, value_enum, default_value = "auto", hide = true)]
     pub programmer: ProgrammerChoice,
+}
+
+/// How `flash` stops the target before writing (`--before`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum BeforeMode {
+    /// Reset, then halt at the reset vector.
+    ResetHalt,
+    /// Halt where it runs (no reset); watchdogs frozen while halted.
+    Halt,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]

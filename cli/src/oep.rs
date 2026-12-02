@@ -1546,7 +1546,7 @@ fn flash_attached(
             .map_or_else(|| family.clone(), |p| p.sku);
         return crate::cmd_flash::protected_refusal(cli, CMD, &part);
     }
-    let Some(plan) = ch32rv_flash::loader::plan_for_family(&family) else {
+    let Some(mut plan) = ch32rv_flash::loader::plan_for_family(&family) else {
         return fail(
             cli,
             CMD,
@@ -1593,13 +1593,27 @@ fn flash_attached(
             Some("wrong --chip or --at?"),
         );
     }
-    // Halt before the first instruction, so a running watchdog cannot reset the part mid-write.
-    if let Err(e) = t.reset(ResetMode::HaltAtReset) {
+    // en: Halt before the first instruction, so a running watchdog cannot reset the part
+    // mid-write - or, `--before halt`, where it runs: no reset, which a USB host sees on a board
+    // that is a USB device (UIAPduino: its D- dropped, the hub took it for an unplug, retried the
+    // enumeration of the halted chip and cut the port's power, which is the board's: a POR
+    // mid-write); the watchdogs are frozen and the IWDG reloaded before each loader run.
+    // ja: 最初の命令の前で止める(watchdog に途中で reset させない)。`--before halt` は reset せずに
+    // その場で(USB の板では reset を host が抜き差しと見て、ハブが口の電源を切った)。watchdog は止め、
+    // loader の run の前に IWDG を再装填する。
+    let stopped = match args.before {
+        crate::args::BeforeMode::ResetHalt => t.reset(ResetMode::HaltAtReset).map(|_| ()),
+        crate::args::BeforeMode::Halt => {
+            plan.watchdog_kr = crate::cmd_target::iwdg_key_register(&family);
+            crate::cmd_target::halt_in_place(&mut t, &family)
+        }
+    };
+    if let Err(e) = stopped {
         return fail(
             cli,
             CMD,
             ErrorKind::TransferFailed,
-            format!("reset-halt: {e}"),
+            format!("halt before writing: {e}"),
             None,
         );
     }

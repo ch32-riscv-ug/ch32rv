@@ -594,6 +594,81 @@ pub(crate) fn reset_flags_register(family: &str) -> Option<u32> {
 
 const RCC_RMVF: u32 = 1 << 24;
 
+/// en: Where a family's DBGMCU_CR keeps its watchdog freeze bits (EVT `*_dbgmcu.c` / `.h`).
+/// ja: family の DBGMCU_CR の watchdog を止めるビットの在り処(EVT)。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WatchdogFreeze {
+    /// CSR 0x7C0 (`__get_DEBUG_CR`), these bits.
+    Csr(u32),
+    /// A memory-mapped DBGMCU register, these bits.
+    Mmio(u32, u32),
+}
+
+/// en: The watchdog freeze for a CH32 family: IWDG_STOP / WWDG_STOP, which hold the watchdogs
+/// while the core is halted. CH32V003 has them at bits 0 / 1 of CSR 0x7C0, the other CH32 with
+/// that CSR at bits 8 / 9; CH32V103 in DBGMCU CFGR0 (0xE000D000, bits 0 / 1); CH32M030 has no
+/// IWDG and its WWDG_STOP in DBGMCU CR2 (0xE000D004, bit 1). None elsewhere.
+/// ja: family の watchdog の停止(core が止まっている間 watchdog を止める)。V003 は CSR 0x7C0 の
+/// bit0/1、ほかの CH32 は bit8/9、V103 は 0xE000D000 の bit0/1、M030 は IWDG が無く 0xE000D004 の bit1。
+pub(crate) fn watchdog_freeze(family: &str) -> Option<WatchdogFreeze> {
+    let f = family.to_ascii_uppercase();
+    if f == "CH32V003" {
+        Some(WatchdogFreeze::Csr(0x3))
+    } else if f.starts_with("CH32V10") {
+        Some(WatchdogFreeze::Mmio(0xE000_D000, 0x3))
+    } else if f.starts_with("CH32M030") {
+        Some(WatchdogFreeze::Mmio(0xE000_D004, 0x2))
+    } else if f.starts_with("CH32") {
+        Some(WatchdogFreeze::Csr(0x300))
+    } else {
+        None
+    }
+}
+
+/// en: IWDG_CTLR (the key register) where a family has an IWDG: 0x4000_3000 on every CH32 but
+/// CH32M030, which has none (EVT `IWDG_BASE`). Writing 0xAAAA reloads the counter; a stopped IWDG
+/// stays stopped. ja: IWDG の key レジスタ(M030 は IWDG が無い)。0xAAAA で再装填(止まっていれば
+/// そのまま)。
+pub(crate) fn iwdg_key_register(family: &str) -> Option<u32> {
+    let f = family.to_ascii_uppercase();
+    (f.starts_with("CH32") && !f.starts_with("CH32M030")).then_some(0x4000_3000)
+}
+
+/// en: `flash --before halt`: stop the hart where it runs - no reset, so a board whose reset its
+/// USB host sees (a USB device powered by its port: the hub took a reset for an unplug and cut
+/// the port's power) is left alone - and freeze the watchdogs while it is halted (best effort:
+/// set on what the family has, a failure is not reported - the loader also feeds the IWDG before
+/// each run, see [`iwdg_key_register`]).
+/// ja: `flash --before halt`: reset せずにその場で止める(reset を host が抜き差しと見る USB 給電の
+/// 板向け)。止まっている間の watchdog を止める(できるところだけ。loader も run の前に IWDG に餌をやる)。
+pub(crate) fn halt_in_place<T: ch32rv_dmi::TargetAccess>(
+    t: &mut T,
+    family: &str,
+) -> Result<(), ch32rv_dmi::DmiError> {
+    t.halt()?;
+    if ch32rv_usb::replay::active() {
+        return Ok(());
+    }
+    match watchdog_freeze(family) {
+        Some(WatchdogFreeze::Csr(bits)) => {
+            let mut dm = ch32rv_dmi::DebugModule::new(t);
+            let csr = ch32rv_dmi::RegName::Csr(0x7C0);
+            if let Ok(v) = dm.read_reg(csr) {
+                let _ = dm.write_reg(csr, v | bits);
+            }
+        }
+        Some(WatchdogFreeze::Mmio(addr, bits)) => {
+            if let Ok(w) = t.read_words(addr, 1)
+                && let Some(&v) = w.first()
+            {
+                let _ = t.write_words(addr, &[v | bits]);
+            }
+        }
+        None => {}
+    }
+    Ok(())
+}
+
 /// en: Clear the reset flags (RMVF) before a reset that runs what was just written. A bootloader
 /// that stays on a pin reset (UIAPduino's, factory and custom: PINRSTF) otherwise keeps the board
 /// in itself after the probe's reset when the board was put there with its RESET button, as the
@@ -1451,9 +1526,41 @@ fn identify_at(exe: &std::path::Path, selector: &str) -> Result<serde_json::Valu
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::{
-        BLANKET_FACTORY, option_base, option_bytes_plausible, option_method_warning, parse_hex16,
-        reset_flags_register, reset_user_byte, unprotect_image,
+        BLANKET_FACTORY, WatchdogFreeze, iwdg_key_register, option_base, option_bytes_plausible,
+        option_method_warning, parse_hex16, reset_flags_register, reset_user_byte, unprotect_image,
+        watchdog_freeze,
     };
+
+    #[test]
+    fn watchdog_freeze_per_family() {
+        // EVT *_dbgmcu.c / .h: CSR 0x7C0 with IWDG_STOP / WWDG_STOP at bits 0 / 1 on V003 and
+        // 8 / 9 elsewhere; V103 DBGMCU CFGR0; M030 DBGMCU CR2 (WWDG only).
+        assert_eq!(watchdog_freeze("CH32V003"), Some(WatchdogFreeze::Csr(0x3)));
+        assert_eq!(
+            watchdog_freeze("CH32V00x"),
+            Some(WatchdogFreeze::Csr(0x300))
+        );
+        assert_eq!(
+            watchdog_freeze("CH32V20x"),
+            Some(WatchdogFreeze::Csr(0x300))
+        );
+        assert_eq!(
+            watchdog_freeze("CH32H417"),
+            Some(WatchdogFreeze::Csr(0x300))
+        );
+        assert_eq!(
+            watchdog_freeze("CH32V103"),
+            Some(WatchdogFreeze::Mmio(0xE000_D000, 0x3))
+        );
+        assert_eq!(
+            watchdog_freeze("CH32M030"),
+            Some(WatchdogFreeze::Mmio(0xE000_D004, 0x2))
+        );
+        assert_eq!(watchdog_freeze("CH641"), None);
+        assert_eq!(iwdg_key_register("CH32V003"), Some(0x4000_3000));
+        assert_eq!(iwdg_key_register("CH32M030"), None);
+        assert_eq!(iwdg_key_register("CH641"), None);
+    }
 
     #[test]
     fn reset_flags_register_per_family() {

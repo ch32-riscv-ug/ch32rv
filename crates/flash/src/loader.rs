@@ -81,6 +81,11 @@ pub struct LoaderPlan {
     /// ja: モードのビットが立っているときの消去単位(DB の flash_mode_bit / page_erase_bytes_dual)。
     /// 消す前に target から読み、1 ならこちらを使う。
     pub page_dual: Option<PageDual>,
+    /// en: The IWDG key register to reload (0xAAAA) before each run, when the hart was halted in
+    /// place rather than reset (`flash --before halt`): a watchdog the sketch started keeps
+    /// counting while the loader runs. None after a reset-halt (the default).
+    /// ja: その場で止めたとき(`--before halt`)、run の前に IWDG を再装填する key レジスタ。
+    pub watchdog_kr: Option<u32>,
 }
 
 /// The register bit that switches a family's erase page, and the page while it is set.
@@ -139,6 +144,7 @@ pub fn plan_for_family(family: &str) -> Option<LoaderPlan> {
                 SRAM
             },
             page_dual: dual,
+            watchdog_kr: None,
         });
     }
     let page = geo.fast_program;
@@ -164,6 +170,7 @@ pub fn plan_for_family(family: &str) -> Option<LoaderPlan> {
         page,
         ram: SRAM,
         page_dual: None,
+        watchdog_kr: None,
     })
 }
 
@@ -279,6 +286,9 @@ fn run_batch<T: TargetAccess + ?Sized>(
 ) -> Result<Run, LoaderError> {
     let buffer = plan.ram + BUFFER_OFFSET;
     t.write_words(buffer, &words(content))?;
+    if let Some(kr) = plan.watchdog_kr {
+        t.write_words(kr, &[0xAAAA])?;
+    }
     let regs = [
         (regno::A0, addr),
         (regno::A1, buffer),
@@ -454,7 +464,8 @@ mod tests {
                 mode: LoaderMode::PgStart,
                 page: 256,
                 ram: SRAM,
-                page_dual: None
+                page_dual: None,
+                watchdog_kr: None
             })
         );
         assert_eq!(
@@ -468,7 +479,8 @@ mod tests {
                 mode: LoaderMode::Buffered,
                 page: 256,
                 ram: SRAM,
-                page_dual: None
+                page_dual: None,
+                watchdog_kr: None
             })
         );
         assert_eq!(
@@ -477,7 +489,8 @@ mod tests {
                 mode: LoaderMode::PgStartPageErase,
                 page: 4096,
                 ram: SRAM,
-                page_dual: None
+                page_dual: None,
+                watchdog_kr: None
             })
         );
         assert_eq!(
@@ -486,7 +499,8 @@ mod tests {
                 mode: LoaderMode::V103,
                 page: 128,
                 ram: SRAM,
-                page_dual: None
+                page_dual: None,
+                watchdog_kr: None
             })
         );
         // H417: the X315 mechanism, despite the row's `conflict` (RM text only), with the loader
@@ -501,7 +515,8 @@ mod tests {
                     register: FLASH_CFGR0,
                     bit: 28,
                     page: 8192
-                })
+                }),
+                watchdog_kr: None
             })
         );
         // CH32M030 loads its buffer 64 bits at a time: its own mode, 128-byte pages.
@@ -511,7 +526,8 @@ mod tests {
                 mode: LoaderMode::M030,
                 page: 128,
                 ram: SRAM,
-                page_dual: None
+                page_dual: None,
+                watchdog_kr: None
             })
         );
         assert_eq!(
@@ -520,7 +536,8 @@ mod tests {
                 mode: LoaderMode::PgStartPageErase,
                 page: 4096,
                 ram: SRAM,
-                page_dual: None
+                page_dual: None,
+                watchdog_kr: None
             })
         );
         assert_eq!(plan_for_family("CH32NOPE"), None);

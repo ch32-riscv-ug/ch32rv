@@ -1197,7 +1197,20 @@ fn flash_once(cli: &Cli, args: &FlashArgs, addr: Option<crate::oep::OepAddr>) ->
     // attach し直すと Link の PROGBUF が戻り、V003 の stub が消去しなくなる)。実機で確かめた
     // V103 / V20x / V30x だけ。V003 は system reset で DM もリセットされ(dmactive が落ちる)、stub が
     // 消去に使う PROGBUF を失うおそれがある。X035 / L103 は確かめるまで入れない。
-    if matches!(programmer, Programmer::Stub(_))
+    // `--before halt`: no reset (the host of a USB board sees one); halted in place instead.
+    if matches!(programmer, Programmer::Stub(_)) && args.before == crate::args::BeforeMode::Halt {
+        let family = crate::cmd_target::db_family_of(&mut session);
+        let mut t = ch32rv_dmi::DmTarget::new(session.link());
+        if let Err(e) = crate::cmd_target::halt_in_place(&mut t, &family) {
+            return fail(
+                cli,
+                CMD,
+                ErrorKind::AttachFailed,
+                format!("halt before programming failed: {e}"),
+                store_hint.as_deref(),
+            );
+        }
+    } else if matches!(programmer, Programmer::Stub(_))
         && stub_reset_halts(session.attach.family_byte)
         && let Err(e) = session.dm().reset_halt()
     {
@@ -1661,7 +1674,7 @@ fn flash_via_loader(
     let family = crate::cmd_target::db_family_of(&mut session);
     let part =
         crate::cmd_target::flashed_part(session.db(), session.attach.chip_id, cli.chip.as_deref());
-    let Some(plan) = ch32rv_flash::loader::plan_for_family(&family) else {
+    let Some(mut plan) = ch32rv_flash::loader::plan_for_family(&family) else {
         return fail(
             cli,
             CMD,
@@ -1694,7 +1707,11 @@ fn flash_via_loader(
     // link mid-write. The hart is halted where it is instead.
     // ja: H417 では reset-halt しない(リセット直後に止まらず、RAM に写したコードが走ってから止まる。
     // そのコードが PB8 / PB9 を USB にすると書き込みの途中で線が切れる)。今いる所で止める。
-    let halted = if family.eq_ignore_ascii_case("CH32H417") {
+    let halted = if args.before == crate::args::BeforeMode::Halt {
+        // `--before halt`: in place, watchdogs frozen, the IWDG reloaded before each run.
+        plan.watchdog_kr = crate::cmd_target::iwdg_key_register(&family);
+        crate::cmd_target::halt_in_place(&mut ch32rv_dmi::DmTarget::new(session.link()), &family)
+    } else if family.eq_ignore_ascii_case("CH32H417") {
         session.dm().halt()
     } else {
         session.dm().reset_halt()
