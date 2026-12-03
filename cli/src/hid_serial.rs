@@ -393,6 +393,8 @@ pub(crate) struct Link {
     host: Host,
     mid_line: bool,
     last_ok: Instant,
+    /// Polls since the last valid frame.
+    misses: u32,
     trace: bool,
     started: Instant,
     polls: u64,
@@ -407,6 +409,12 @@ pub(crate) struct Link {
 
 /// How long a HID serial may give no valid frame before it counts as gone.
 const SILENT_LIMIT: Duration = Duration::from_secs(3);
+/// en: ... and over at least this many polls: one transfer the OS gives up on after its own
+/// timeout (Windows: a GET_REPORT that never answered came back after 5 s, and the next ones
+/// went through) is not a device that has gone.
+/// ja: ...かつ、この回数以上の poll で。OS が自分の時間切れであきらめた 1 回(Windows で 5 秒かかって
+/// 返った GET。次からは通った)は、居なくなったデバイスではない。
+const SILENT_POLLS: u32 = 3;
 
 impl Link {
     pub(crate) fn open(which: &Which) -> Result<Option<Link>, String> {
@@ -415,6 +423,7 @@ impl Link {
             host: Host::default(),
             mid_line: false,
             last_ok: Instant::now(),
+            misses: 0,
             trace: std::env::var_os("CH32RV_HID_TRACE").is_some(),
             started: Instant::now(),
             polls: 0,
@@ -483,10 +492,13 @@ impl Link {
         }
         let r = sized.map(|(_, f)| f);
         let mut data = Vec::new();
+        // Counted as missed until a valid frame resets it below.
+        self.misses += 1;
         match r {
             Ok(Some(buf)) => match parse(&buf) {
                 Some(f) => {
                     self.last_ok = Instant::now();
+                    self.misses = 0;
                     let t = self.host.take(&f);
                     if t.discarded && self.mid_line {
                         data.push(b'\n');
@@ -501,7 +513,7 @@ impl Link {
             Ok(None) => self.bad += 1,
             Err(_) => self.get_err += 1,
         }
-        if self.last_ok.elapsed() > SILENT_LIMIT {
+        if self.last_ok.elapsed() > SILENT_LIMIT && self.misses >= SILENT_POLLS {
             return Err("the HID serial stopped answering for 3 s".to_owned());
         }
         // en: Only a poll with nothing either way leaves time for the device's own work: data that

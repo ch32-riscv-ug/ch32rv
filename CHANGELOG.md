@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- (EN) The HID serial monitor no longer gives up on one transfer the OS timed out: "stopped answering for 3 s" now also needs 3 polls without a valid frame. On Windows a GET_REPORT the device never answered came back after 5 s and the next ones went through, but `monitor --source hid` had ended (exit 40).
+- (JA) HID シリアルの monitor が、OS が時間切れにした 1 回の転送であきらめなくなった。「3 秒応答なし」には、有効なフレームの無い poll が 3 回あることも要るようにした。Windows では、デバイスが応えなかった GET_REPORT が 5 秒で返り、次からは通っていたのに、`monitor --source hid` は終わっていた(exit 40)。
 - (EN) The HID serial's diagnostics say more: `CH32RV_HID_TRACE` gives each SET / GET its start (ms since open), how long it took and, for a failure, the OS's error text (a GET of the wrong length says its length); `CH32RV_HID_STATS` adds the slowest SET and GET and how many calls took 50 ms or more. For a host where the frames hardly reach the device (a Windows report).
 - (JA) HID シリアルの切り分けの出力を増やした。`CH32RV_HID_TRACE` は SET / GET ごとに開始時刻(開いてからの ms)・かかった時間・失敗なら OS のエラーの文(長さの違う GET はその長さ)を出す。`CH32RV_HID_STATS` は一番遅かった SET と GET、50 ms 以上かかった回数を足す。フレームがほとんどデバイスに届かない host(Windows の報告)の切り分け用。
 ## 0.49.0 - 2026-12-03
