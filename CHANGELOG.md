@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- (EN) The HID serial's diagnostics say more: `CH32RV_HID_TRACE` gives each SET / GET its start (ms since open), how long it took and, for a failure, the OS's error text (a GET of the wrong length says its length); `CH32RV_HID_STATS` adds the slowest SET and GET and how many calls took 50 ms or more. For a host where the frames hardly reach the device (a Windows report).
+- (JA) HID シリアルの切り分けの出力を増やした。`CH32RV_HID_TRACE` は SET / GET ごとに開始時刻(開いてからの ms)・かかった時間・失敗なら OS のエラーの文(長さの違う GET はその長さ)を出す。`CH32RV_HID_STATS` は一番遅かった SET と GET、50 ms 以上かかった回数を足す。フレームがほとんどデバイスに届かない host(Windows の報告)の切り分け用。
 ## 0.49.0 - 2026-12-03
 
 - (EN) `boot hid flash` says what it is doing on stderr, also under `--progress none` (as the IDE runs it): which bootloader it found (`bootloader found (1209:b803 at 3-2.4.2)`), `writing N bytes through the HID bootloader ...`, every quarter of the sectors, and `100%, verified; starting the application`. Before, `bootloader found` was the last line for the few seconds of the write, and it did not tell that a write was under way.

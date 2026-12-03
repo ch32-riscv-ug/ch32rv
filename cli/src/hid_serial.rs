@@ -176,19 +176,27 @@ enum Port {
 impl Port {
     /// One GET: `Ok(None)` for a report of another length.
     fn get(&self) -> Result<Option<[u8; REPORT]>, String> {
+        self.get_sized().map(|(_, f)| f)
+    }
+
+    /// One GET and the length the OS gave (hidraw / hidapi: with the report-ID byte).
+    fn get_sized(&self) -> Result<(usize, Option<[u8; REPORT]>), String> {
         match self {
             Port::Hid(d) => {
                 let mut b = [0u8; REPORT + 1];
                 let n = d.get_feature_report(&mut b).map_err(|e| e.to_string())?;
-                Ok(if n == REPORT + 1 {
-                    b[1..].try_into().ok()
-                } else {
-                    None
-                })
+                Ok((
+                    n,
+                    if n == REPORT + 1 {
+                        b[1..].try_into().ok()
+                    } else {
+                        None
+                    },
+                ))
             }
             Port::Usb(h) => {
                 let v = h.get_feature(REPORT as u16).map_err(|e| e.to_string())?;
-                Ok(v.as_slice().try_into().ok())
+                Ok((v.len(), v.as_slice().try_into().ok()))
             }
         }
     }
@@ -391,6 +399,10 @@ pub(crate) struct Link {
     set_err: u64,
     get_err: u64,
     bad: u64,
+    /// The slowest SET / GET, and how many took 50 ms or more.
+    set_max: Duration,
+    get_max: Duration,
+    slow: u64,
 }
 
 /// How long a HID serial may give no valid frame before it counts as gone.
@@ -409,6 +421,9 @@ impl Link {
             set_err: 0,
             get_err: 0,
             bad: 0,
+            set_max: Duration::ZERO,
+            get_max: Duration::ZERO,
+            slow: 0,
         }))
     }
 
@@ -422,24 +437,51 @@ impl Link {
     /// ja: 1 回の poll。`out` から(device の空きだけ)SET して GET。有効なフレームが 3 秒無ければ `Err`。
     pub(crate) fn step(&mut self, out: &mut Vec<u8>) -> Result<Step, String> {
         self.polls += 1;
+        // en: The trace gives each SET / GET its start (ms since open), how long it took and,
+        // for a failure, what the OS said - what a host that sends little (Windows) needs.
+        // ja: トレースは SET / GET ごとに開始時刻(開いてからの ms)、かかった時間、失敗なら OS の言葉。
         if self.host.synced() {
             let f = self.host.frame(out);
+            let at = self.started.elapsed();
+            let t0 = Instant::now();
             let r = self.port.set(&f);
+            let took = t0.elapsed();
+            self.note(took, true);
             if self.trace {
-                eprintln!("SET {} {}", if r.is_ok() { "ok" } else { "err" }, hex(&f));
+                match &r {
+                    Ok(()) => eprintln!(
+                        "{:>8.1} SET ok {:.1} ms {}",
+                        at.as_secs_f64() * 1e3,
+                        took.as_secs_f64() * 1e3,
+                        hex(&f)
+                    ),
+                    Err(e) => eprintln!(
+                        "{:>8.1} SET error {:.1} ms: {e}",
+                        at.as_secs_f64() * 1e3,
+                        took.as_secs_f64() * 1e3
+                    ),
+                }
             }
             if r.is_err() {
                 self.set_err += 1;
             }
         }
-        let r = self.port.get();
+        let at = self.started.elapsed();
+        let t0 = Instant::now();
+        let sized = self.port.get_sized();
+        let took = t0.elapsed();
+        self.note(took, false);
         if self.trace {
-            match &r {
-                Ok(Some(b)) => eprintln!("GET {} {}", self.started.elapsed().as_millis(), hex(b)),
-                Ok(None) => eprintln!("GET short"),
-                Err(_) => eprintln!("GET err"),
+            let (ms, d) = (at.as_secs_f64() * 1e3, took.as_secs_f64() * 1e3);
+            match &sized {
+                Ok((_, Some(b))) => eprintln!("{ms:>8.1} GET ok {d:.1} ms {}", hex(b)),
+                Ok((n, None)) => {
+                    eprintln!("{ms:>8.1} GET length {n} (not {}) {d:.1} ms", REPORT + 1)
+                }
+                Err(e) => eprintln!("{ms:>8.1} GET error {d:.1} ms: {e}"),
             }
         }
+        let r = sized.map(|(_, f)| f);
         let mut data = Vec::new();
         match r {
             Ok(Some(buf)) => match parse(&buf) {
@@ -472,14 +514,29 @@ impl Link {
         Ok(Step { data, idle })
     }
 
+    fn note(&mut self, took: Duration, set: bool) {
+        let max = if set {
+            &mut self.set_max
+        } else {
+            &mut self.get_max
+        };
+        *max = (*max).max(took);
+        if took >= Duration::from_millis(50) {
+            self.slow += 1;
+        }
+    }
+
     fn stats(&self) -> String {
         format!(
-            "hid: {} polls in {:.1} s, SET errors {}, GET errors {}, bad frames {}",
+            "hid: {} polls in {:.1} s, SET errors {}, GET errors {}, bad frames {}; slowest SET {:.1} ms, GET {:.1} ms, {} call(s) of 50 ms or more",
             self.polls,
             self.started.elapsed().as_secs_f64(),
             self.set_err,
             self.get_err,
-            self.bad
+            self.bad,
+            self.set_max.as_secs_f64() * 1e3,
+            self.get_max.as_secs_f64() * 1e3,
+            self.slow
         )
     }
 }
