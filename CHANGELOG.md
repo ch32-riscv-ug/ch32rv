@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.49.0 - 2026-12-03
+
 - (EN) `boot hid flash` says what it is doing on stderr, also under `--progress none` (as the IDE runs it): which bootloader it found (`bootloader found (1209:b803 at 3-2.4.2)`), `writing N bytes through the HID bootloader ...`, every quarter of the sectors, and `100%, verified; starting the application`. Before, `bootloader found` was the last line for the few seconds of the write, and it did not tell that a write was under way.
 - (JA) `boot hid flash` が、何をしているかを stderr に出すようになった(`--progress none` でも。IDE はこれで呼ぶ)。見つけた bootloader(`bootloader found (1209:b803 at 3-2.4.2)`)、`writing N bytes through the HID bootloader ...`、sector の 4 分の 1 ごとの進み具合、`100%, verified; starting the application`。以前は書き込みの数秒の間 `bootloader found` が最後の行で、書いているのか分からなかった。
 - (EN) Fix: on Windows the IDE's `ch32rv-hid://` port for a HID serial (and for a HID bootloader known by its descriptor) was missing whenever another device shared its VID:PID - the test ID 1209:0001 is shared by many prototypes: the USB position was taken only from a VID:PID that was unique. It is now taken from the HID collection's devnode parents, matched to the USB device's instance ID, as Linux takes it from sysfs; `boot hid flash --device ch32rv-hid://...` finds its bootloader the same way. `ch32rv monitor list` lists the HID serials and HID bootloaders with their hidapi path, VID:PID, usage and port address, or why there is none (`--json`: `result.hid`), for a diagnosis on the user's machine. Linux checked on the UIAPduino; the Windows path is built and linted for Windows but not run on one here.
