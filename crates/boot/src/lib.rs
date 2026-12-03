@@ -268,6 +268,23 @@ impl HidBoot {
     }
 
     pub fn flash(&self, image: &[u8], run: bool) -> Result<FlashReport, HidBootError> {
+        self.flash_with_progress(image, run, &mut |_, _| {})
+    }
+
+    /// The USB ID of the bootloader opened.
+    pub fn usb_id(&self) -> (u16, u16) {
+        (self.vid, self.pid)
+    }
+
+    /// en: [`Self::flash`], calling `progress(done, total)` in sectors after each one is checked
+    /// (written or found already there) - a 14 KiB image is 229 sectors and a few seconds.
+    /// ja: [`Self::flash`] と同じ。sector ごとに `progress(済んだ数, 全数)` を呼ぶ。
+    pub fn flash_with_progress(
+        &self,
+        image: &[u8],
+        run: bool,
+        progress: &mut dyn FnMut(usize, usize),
+    ) -> Result<FlashReport, HidBootError> {
         if image.len() > V003_FLASH_SIZE {
             return Err(HidBootError::ImageTooLarge {
                 actual: image.len(),
@@ -280,7 +297,8 @@ impl HidBoot {
         self.unlock_flash()?;
 
         let mut sectors_written = 0;
-        for sector in 0..padded_len / SECTOR_SIZE {
+        let total = padded_len / SECTOR_SIZE;
+        for sector in 0..total {
             let start = sector * SECTOR_SIZE;
             let expected = &padded[start..start + SECTOR_SIZE];
             let addr = V003_FLASH_BASE + (sector * SECTOR_SIZE) as u32;
@@ -291,6 +309,7 @@ impl HidBoot {
                 }
                 sectors_written += 1;
             }
+            progress(sector + 1, total);
         }
         if run {
             self.commit(&payload(RUN_APP, &[], &[])?, true)?;

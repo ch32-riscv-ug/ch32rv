@@ -103,7 +103,29 @@ pub fn hid_flash(
         Ok(boot) => boot,
         Err(e) => return hid_error(cli, CMD, e),
     };
-    let report = match boot.flash(&image, true) {
+    // en: What is going on, on stderr whatever --progress says (the IDE runs with none and shows
+    // only stderr): the size, every quarter of the sectors, and the start of the application -
+    // "bootloader found" alone did not say a write was under way (14 KiB takes a few seconds).
+    // ja: 何をしているかを stderr に(--progress に関わらず。IDE は none で、stderr しか見せない)。
+    // 大きさ、sector の 4 分の 1 ごと、アプリの起動。「bootloader found」だけでは書いているのか分からなかった。
+    let say = !cli.json;
+    if say {
+        eprintln!(
+            "writing {} bytes through the HID bootloader ...",
+            image.len()
+        );
+    }
+    let mut quarter = 0;
+    let report = match boot.flash_with_progress(&image, true, &mut |done, total| {
+        let q = done * 4 / total.max(1);
+        if say && q > quarter && done < total {
+            quarter = q;
+            eprintln!("  {}% ({done} / {total} sectors)", q * 25);
+        }
+        if say && done == total {
+            eprintln!("  100%, verified; starting the application");
+        }
+    }) {
         Ok(report) => report,
         Err(e) => return hid_error(cli, CMD, e),
     };
@@ -190,8 +212,12 @@ fn open_waiting(
     loop {
         let err = match HidBoot::open_at(usb_id, topology) {
             Ok(boot) => {
+                let (v, p) = boot.usb_id();
                 if waiting {
-                    eprintln!("bootloader found");
+                    eprintln!(
+                        "bootloader found ({v:04x}:{p:04x}{})",
+                        topology.map_or(String::new(), |t| format!(" at {t}"))
+                    );
                 }
                 return Ok(boot);
             }
