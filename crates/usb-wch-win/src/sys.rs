@@ -127,6 +127,16 @@ impl std::fmt::Debug for DeviceInterface {
 }
 
 impl DeviceInterface {
+    /// en: A device interface by its path as another API gives it (hidapi's HID path
+    /// `\\?\HID#VID_1209&PID_0001#...#{4d1e55b2-...}`), to look its devnode up.
+    /// ja: 他の API が返す path(hidapi の HID の path)の device interface。devnode を引くため。
+    pub fn from_path(path: &str) -> DeviceInterface {
+        DeviceInterface {
+            path_utf16: to_utf16z(path),
+            path: path.to_owned(),
+        }
+    }
+
     /// The interface path, e.g. `\\?\USB#VID_1A86&PID_8010&MI_00#6&27b6deca&0&0000#{f8d5edca-...}`.
     pub fn path(&self) -> &str {
         &self.path
@@ -177,6 +187,19 @@ impl DeviceInterface {
     /// `USB\VID_xxxx&PID_xxxx\<serial>` になり、serial を持たない MI_xx 機能と
     /// serial 基準の列挙(nusb 等)を突き合わせる手掛かりになる。
     pub fn parent_instance_id(&self) -> Result<String, Ch375Error> {
+        let mut up = self.ancestor_instance_ids(1)?;
+        up.pop().ok_or(Ch375Error::Cm {
+            op: "CM_Get_Parent",
+            code: 0,
+        })
+    }
+
+    /// en: The instance IDs of this interface's devnode's ancestors, nearest first, up to `depth`
+    /// of them (fewer at the root). A HID interface's are its HID-class collection's parent - the
+    /// USB device, or for a composite one its `MI_xx` function and then the USB device.
+    /// ja: この interface の devnode の祖先の instance ID(近い順、最大 `depth` 個)。HID の口なら
+    /// USB device(composite なら MI_xx の機能、その上に USB device)。
+    pub fn ancestor_instance_ids(&self, depth: usize) -> Result<Vec<String>, Ch375Error> {
         let own = to_utf16z(&self.instance_id()?);
         let mut devinst: u32 = 0;
         let cr =
@@ -184,22 +207,30 @@ impl DeviceInterface {
         if cr != CR_SUCCESS {
             return Err(cm_err("CM_Locate_DevNodeW", cr));
         }
-        let mut parent: u32 = 0;
-        let cr = unsafe { CM_Get_Parent(&mut parent, devinst, 0) };
-        if cr != CR_SUCCESS {
-            return Err(cm_err("CM_Get_Parent", cr));
+        let mut out = Vec::new();
+        for _ in 0..depth {
+            let mut parent: u32 = 0;
+            let cr = unsafe { CM_Get_Parent(&mut parent, devinst, 0) };
+            if cr != CR_SUCCESS {
+                if out.is_empty() {
+                    return Err(cm_err("CM_Get_Parent", cr));
+                }
+                break;
+            }
+            let mut chars: u32 = 0;
+            let cr = unsafe { CM_Get_Device_ID_Size(&mut chars, parent, 0) };
+            if cr != CR_SUCCESS {
+                return Err(cm_err("CM_Get_Device_ID_Size", cr));
+            }
+            let mut buf = vec![0u16; chars as usize + 1];
+            let cr = unsafe { CM_Get_Device_IDW(parent, buf.as_mut_ptr(), chars + 1, 0) };
+            if cr != CR_SUCCESS {
+                return Err(cm_err("CM_Get_Device_IDW", cr));
+            }
+            out.push(from_utf16_trimmed(&buf));
+            devinst = parent;
         }
-        let mut chars: u32 = 0;
-        let cr = unsafe { CM_Get_Device_ID_Size(&mut chars, parent, 0) };
-        if cr != CR_SUCCESS {
-            return Err(cm_err("CM_Get_Device_ID_Size", cr));
-        }
-        let mut buf = vec![0u16; chars as usize + 1];
-        let cr = unsafe { CM_Get_Device_IDW(parent, buf.as_mut_ptr(), chars + 1, 0) };
-        if cr != CR_SUCCESS {
-            return Err(cm_err("CM_Get_Device_IDW", cr));
-        }
-        Ok(from_utf16_trimmed(&buf))
+        Ok(out)
     }
 
     /// Open this interface for bulk transfers.

@@ -202,22 +202,16 @@ impl HidBoot {
         }
 
         let api = HidApi::new().map_err(|e| HidBootError::Init(e.to_string()))?;
-        // en: The hidraw nodes of the USB device at `topology` (Linux), to pick that one; any
-        // VID:PID, as a bootloader known by its report descriptor may carry a development one.
-        // ja: 位置の USB device の hidraw ノード(Linux)。記述子で分かる bootloader は開発用の
-        // VID:PID のこともあるので、VID:PID では絞らない。
-        let at: Option<Vec<String>> = match topology {
-            None => None,
-            Some(t) => {
-                let devs =
-                    ch32rv_usb::enumerate().map_err(|e| HidBootError::Init(e.to_string()))?;
-                let dev = devs
-                    .into_iter()
-                    .find(|d| d.topology() == t)
-                    .ok_or_else(|| HidBootError::NotAt(t.to_owned()))?;
-                Some(dev.hidraw_nodes())
-            }
+        // en: The interfaces at `topology`: the OS's own link from a HID interface to its USB
+        // device (Linux sysfs, Windows devnode parents; `ch32rv_usb::device_of_hid`), any VID:PID,
+        // as a bootloader known by its report descriptor may carry a development one. Where the
+        // OS gives no such link (macOS) a candidate is taken, but only a unique one.
+        // ja: 位置の HID の口(OS の対応で引く。VID:PID では絞らない)。対応の無い OS は一意のときだけ。
+        let devs = match topology {
+            Some(_) => ch32rv_usb::enumerate().map_err(|e| HidBootError::Init(e.to_string()))?,
+            None => Vec::new(),
         };
+        let mut unknown_position = false;
         let mut found = api
             .device_list()
             .filter(|d| match usb_id {
@@ -227,21 +221,27 @@ impl HidBoot {
                         || is_bootloader_descriptor(d.usage_page(), d.usage(), d.path())
                 }
             })
-            .filter(|d| match &at {
-                Some(nodes) if !nodes.is_empty() => {
-                    nodes.iter().any(|n| *n == d.path().to_string_lossy())
-                }
-                _ => true,
-            });
+            .filter(|d| match topology {
+                None => true,
+                Some(t) => match ch32rv_usb::device_of_hid(&devs, &d.path().to_string_lossy()) {
+                    Ok(u) => u.topology() == t,
+                    Err(_) => {
+                        unknown_position = true;
+                        true
+                    }
+                },
+            })
+            .collect::<Vec<_>>()
+            .into_iter();
         let first = found.next();
-        if at.as_ref().is_some_and(Vec::is_empty) {
+        if unknown_position {
             // A position was asked for but this OS cannot see it: only a unique one will do.
             let more = found.count();
             if more > 0 {
                 return Err(HidBootError::Ambiguous(more + 1));
             }
-        } else if at.is_some() && first.is_none() {
-            return Err(HidBootError::NotAt(topology.unwrap_or_default().to_owned()));
+        } else if let (Some(t), None) = (topology, &first) {
+            return Err(HidBootError::NotAt(t.to_owned()));
         }
         if let Some(info) = first {
             let (vid, pid) = (info.vendor_id(), info.product_id());

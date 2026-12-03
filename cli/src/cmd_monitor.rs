@@ -602,7 +602,33 @@ pub(crate) fn open_error(cli: &Cli, cmd: &str, e: OpenError) -> ExitCode {
 
 fn list(cli: &Cli) -> ExitCode {
     let entries = crate::cmd_probe::wch_devices().unwrap_or_default();
+    // en: The HID serials (`--source hid`) and the HID bootloaders known by their descriptor, with
+    // how each was found: the IDE's `ch32rv-hid://` port needs the USB position, and this says
+    // why one has none (a diagnosis to run on the user's machine).
+    // ja: HID シリアルと記述子で分かる HID bootloader を、見つけ方つきで(IDE の `ch32rv-hid://` は
+    // 位置が要る。無ければ理由を出す。利用者の機械で打ってもらう切り分け用)。
+    let hids = crate::hid_serial::list();
+    let kind = |k: crate::hid_serial::Kind| match k {
+        crate::hid_serial::Kind::App => "hid-serial",
+        crate::hid_serial::Kind::Bootloader => "hid-bootloader",
+    };
     if cli.json {
+        let hid: Vec<_> = hids
+            .iter()
+            .map(|h| {
+                serde_json::json!({
+                    "kind": kind(h.kind),
+                    "path": h.path,
+                    "vid": format!("0x{:04x}", h.vid),
+                    "pid": format!("0x{:04x}", h.pid),
+                    "usage_page": format!("0x{:04x}", h.usage.0),
+                    "usage": format!("0x{:04x}", h.usage.1),
+                    "topology": h.topology,
+                    "address": h.topology.as_ref().map(|t| format!("{}{t}", crate::cmd_boot::HID_SCHEME)),
+                    "no_position": h.why_no_position,
+                })
+            })
+            .collect();
         let ports: Vec<_> = entries
             .iter()
             .map(|e| {
@@ -614,7 +640,7 @@ fn list(cli: &Cli) -> ExitCode {
             })
             .collect();
         let mut env = ch32rv_contract::ResultEnvelope::success("monitor.list");
-        env.result = Some(serde_json::json!({ "probes": ports }));
+        env.result = Some(serde_json::json!({ "probes": ports, "hid": hid }));
         crate::print_envelope(&env)
     } else {
         println!(
@@ -630,6 +656,28 @@ fn list(cli: &Cli) -> ExitCode {
             );
         }
         println!("\ndmdata / rtt do not use a CDC port (host reads them over DMI).");
+        println!(
+            "\nHID (usage page 0xFF32 / usage 0x52 serials; rv003usb-style bootloaders by descriptor):"
+        );
+        if hids.is_empty() {
+            println!("  none");
+        }
+        for h in &hids {
+            println!(
+                "  {:<14} {:04x}:{:04x} usage {:04x}/{:04x}  {}",
+                kind(h.kind),
+                h.vid,
+                h.pid,
+                h.usage.0,
+                h.usage.1,
+                h.path
+            );
+            match (&h.topology, &h.why_no_position) {
+                (Some(t), _) => println!("    port {}{t}", crate::cmd_boot::HID_SCHEME),
+                (None, Some(why)) => println!("    no USB position, not listed as a port: {why}"),
+                (None, None) => println!("    no USB position"),
+            }
+        }
         ExitCode::SUCCESS
     }
 }

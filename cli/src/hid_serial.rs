@@ -249,6 +249,10 @@ pub(crate) struct Found {
     pub kind: Kind,
     /// Its USB position, where it can be told (see [`list`]).
     pub topology: Option<String>,
+    /// Why there is no position (for `monitor list`).
+    pub why_no_position: Option<String>,
+    /// Its HID usage page / usage, as hidapi reports them.
+    pub usage: (u16, u16),
 }
 
 /// en: The HID serials (usage page / usage) and the HID bootloaders known by their report
@@ -265,7 +269,7 @@ pub(crate) fn list() -> Vec<Found> {
     let Ok(api) = hidapi::HidApi::new() else {
         return Vec::new();
     };
-    let found: Vec<(String, u16, u16, Kind)> = api
+    let mut found: Vec<Found> = api
         .device_list()
         .filter_map(|d| {
             let kind = if d.usage_page() == USAGE_PAGE && d.usage() == USAGE {
@@ -275,42 +279,47 @@ pub(crate) fn list() -> Vec<Found> {
             } else {
                 return None;
             };
-            Some((
-                d.path().to_string_lossy().into_owned(),
-                d.vendor_id(),
-                d.product_id(),
+            Some(Found {
+                path: d.path().to_string_lossy().into_owned(),
+                vid: d.vendor_id(),
+                pid: d.product_id(),
                 kind,
-            ))
+                topology: None,
+                why_no_position: None,
+                usage: (d.usage_page(), d.usage()),
+            })
         })
         .collect();
     let devs = ch32rv_usb::device::enumerate().unwrap_or_default();
-    found
-        .iter()
-        .map(|(path, vid, pid, kind)| {
-            let topology = if cfg!(target_os = "linux") {
-                devs.iter()
-                    .filter(|d| d.hidraw_nodes().contains(path))
-                    .max_by_key(|d| d.topology().len())
-                    .map(|d| d.topology())
-            } else {
-                let same = |v: u16, p: u16| v == *vid && p == *pid;
-                let mut usb = devs.iter().filter(|d| same(d.vid(), d.pid()));
-                match (usb.next(), usb.next()) {
-                    (Some(d), None) if found.iter().filter(|f| same(f.1, f.2)).count() == 1 => {
-                        Some(d.topology())
+    let ids: Vec<(u16, u16)> = found.iter().map(|f| (f.vid, f.pid)).collect();
+    for f in &mut found {
+        // en: The OS's own link from the HID interface to its USB device (Linux sysfs, Windows
+        // devnode parents); failing that, the one USB device with its VID:PID when exactly one
+        // listed interface has that VID:PID.
+        // ja: OS の対応(Linux の sysfs、Windows の devnode の親)。無ければ VID:PID が 1 台ずつのとき。
+        match ch32rv_usb::device_of_hid(&devs, &f.path) {
+            Ok(d) => f.topology = Some(d.topology()),
+            Err(e) => {
+                let usb: Vec<_> = devs
+                    .iter()
+                    .filter(|d| (d.vid(), d.pid()) == (f.vid, f.pid))
+                    .collect();
+                let hids = ids.iter().filter(|&&i| i == (f.vid, f.pid)).count();
+                match usb.as_slice() {
+                    [d] if hids == 1 => f.topology = Some(d.topology()),
+                    _ => {
+                        f.why_no_position = Some(format!(
+                            "{e}; {} USB device(s) and {hids} such HID interface(s) are {:04x}:{:04x}",
+                            usb.len(),
+                            f.vid,
+                            f.pid
+                        ));
                     }
-                    _ => None,
                 }
-            };
-            Found {
-                path: path.clone(),
-                vid: *vid,
-                pid: *pid,
-                kind: *kind,
-                topology,
             }
-        })
-        .collect()
+        }
+    }
+    found
 }
 
 /// en: Open the one device `which` names. `Ok(None)`: none (or, by usage, more than one).

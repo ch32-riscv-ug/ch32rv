@@ -336,6 +336,17 @@ impl UsbDeviceInfo {
             .collect()
     }
 
+    /// en: Windows: this device's devnode instance ID (`USB\\VID_1209&PID_0001\\5&...`), to tell
+    /// which USB device a HID interface belongs to. None elsewhere.
+    /// ja: Windows の devnode の instance ID(HID の口がどの USB device のものか引くため)。
+    pub fn windows_instance_id(&self) -> Option<String> {
+        match &self.inner {
+            #[cfg(windows)]
+            Inner::Nusb(d) => Some(d.instance_id().to_string_lossy().into_owned()),
+            _ => None,
+        }
+    }
+
     /// en: hidraw nodes belonging to this USB device (`/dev/hidraw3`), to pick the HID device
     /// at a given position. Linux only; elsewhere empty (HID paths there carry no position).
     /// ja: この USB device に属する hidraw ノード。位置で HID device を選ぶため。Linux のみ。
@@ -516,6 +527,45 @@ impl UsbDeviceInfo {
             }
         }
         None
+    }
+}
+
+/// en: The USB device a HID interface (its hidapi path) belongs to, and how it was told: on Linux
+/// the device whose sysfs holds that hidraw node (the deepest, as the hubs above list it too); on
+/// Windows the device whose instance ID is one of the HID collection's ancestors (the USB device,
+/// or above a composite device's `MI_xx` function). `Err` says why none was found (for a
+/// diagnosis); other OSes have no way here and say so.
+/// ja: HID の口(hidapi の path)が属する USB device。Linux は hidraw を持つ device(いちばん深い
+/// もの)、Windows は HID の collection の祖先の instance ID と一致する device。無ければ理由を返す。
+pub fn device_of_hid<'a>(
+    devs: &'a [UsbDeviceInfo],
+    hid_path: &str,
+) -> Result<&'a UsbDeviceInfo, String> {
+    #[cfg(target_os = "linux")]
+    {
+        devs.iter()
+            .filter(|d| d.hidraw_nodes().iter().any(|n| n == hid_path))
+            .max_by_key(|d| d.topology().len())
+            .ok_or_else(|| format!("no USB device lists {hid_path} in sysfs"))
+    }
+    #[cfg(windows)]
+    {
+        let up = ch32rv_usb_wch_win::DeviceInterface::from_path(hid_path)
+            .ancestor_instance_ids(3)
+            .map_err(|e| format!("its devnode's parents: {e}"))?;
+        up.iter()
+            .find_map(|id| {
+                devs.iter().find(|d| {
+                    d.windows_instance_id()
+                        .is_some_and(|own| own.eq_ignore_ascii_case(id))
+                })
+            })
+            .ok_or_else(|| format!("no USB device is one of its parents ({})", up.join(" < ")))
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    {
+        let _ = (devs, hid_path);
+        Err("this OS gives no way from a HID path to its USB device".to_owned())
     }
 }
 

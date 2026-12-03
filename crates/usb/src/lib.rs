@@ -23,8 +23,8 @@ pub mod replay;
 pub mod selector;
 
 pub use device::{
-    UsbDeviceInfo, UsbError, UsbInterface, current_enumeration, enumerate, with_enumeration,
-    with_one_enumeration,
+    UsbDeviceInfo, UsbError, UsbInterface, current_enumeration, device_of_hid, enumerate,
+    with_enumeration, with_one_enumeration,
 };
 pub use lock::{
     DeviceLock, LockError, create_oep_brokers_dir, create_runtime_dir, oep_brokers_dir,
