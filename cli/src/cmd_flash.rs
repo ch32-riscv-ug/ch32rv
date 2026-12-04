@@ -781,8 +781,15 @@ fn flash_once(cli: &Cli, args: &FlashArgs, addr: Option<crate::oep::OepAddr>) ->
         Ok(i) => i,
         Err(e) => return fail(cli, CMD, ErrorKind::Usage, e.to_string(), None),
     };
-    // The probe reports flash size; use it to reject out-of-range segments.
-    let flash_size = session.flash_capacity().0.unwrap_or(0);
+    // en: The probe reports flash size (the zero-wait part on V20x / V30x); the window takes the
+    // part's whole code flash when the DB knows it. ja: probe の申告。DB が全体を知っていればそれ。
+    let flash_size = crate::cmd_target::writable_flash(
+        session.db(),
+        session.attach.chip_id,
+        cli.chip.as_deref(),
+        session.flash_capacity().0,
+    )
+    .unwrap_or(0);
     if flash_size > 0
         && let Err(e) = image.check_within_flash(CODE_FLASH_START, flash_size)
     {
@@ -798,6 +805,10 @@ fn flash_once(cli: &Cli, args: &FlashArgs, addr: Option<crate::oep::OepAddr>) ->
     // The STORE (ELF `.ch32rv_store`) `--erase keep-store` keeps, and the name its host backup
     // takes (the chip's UID, else the probe's serial).
     let store = ch32rv_flash::store_region(&bytes, CODE_FLASH_START);
+    // en: The far STORE (`.ch32rv_far_store`, past the zero-wait flash): a chip erase would take it
+    // with everything else, so keep-store never chooses one while it is there.
+    // ja: 外側の STORE。全消去はこれも消すので、あるときは keep-store が全消去を選ばない。
+    let far_store = ch32rv_flash::far_store_region(&bytes, CODE_FLASH_START);
     let backup_id = match session.uid() {
         Some(u) => u,
         None => entry
@@ -938,7 +949,10 @@ fn flash_once(cli: &Cli, args: &FlashArgs, addr: Option<crate::oep::OepAddr>) ->
             .any(|s| s.addr < hi && s.addr.saturating_add(s.data.len() as u32) > lo);
         let written: u32 = planned.iter().map(|s| s.data.len() as u32).sum();
         let choice = ch32rv_flash::erase_plan::choose_keep_store(family, written, hi - lo);
-        if !overlaps && choice.way == ch32rv_flash::erase_plan::KeepStoreWay::ChipAndRestore {
+        if !overlaps
+            && far_store.is_none()
+            && choice.way == ch32rv_flash::erase_plan::KeepStoreWay::ChipAndRestore
+        {
             restore = Some(StoreRestore {
                 lo,
                 hi,
@@ -1694,7 +1708,13 @@ fn flash_via_loader(
         Ok(i) => i,
         Err(e) => return fail(cli, CMD, ErrorKind::Usage, e.to_string(), None),
     };
-    let flash_size = session.flash_capacity().0.unwrap_or(0);
+    let flash_size = crate::cmd_target::writable_flash(
+        session.db(),
+        session.attach.chip_id,
+        cli.chip.as_deref(),
+        session.flash_capacity().0,
+    )
+    .unwrap_or(0);
     if flash_size > 0
         && let Err(e) = image.check_within_flash(CODE_FLASH_START, flash_size)
     {

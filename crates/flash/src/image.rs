@@ -332,6 +332,40 @@ impl StoreRegion {
 /// whose STORE is 0 bytes (the core links it only when something uses it).
 /// ja: ELF の STORE。bin / hex / UF2、section も記号も無い ELF、0 byte の STORE は `None`。
 pub fn store_region(bytes: &[u8], code_flash_start: u32) -> Option<StoreRegion> {
+    named_region(
+        bytes,
+        code_flash_start,
+        b".ch32rv_store",
+        b"_ch32rv_store_start",
+        b"_ch32rv_store_end",
+    )
+}
+
+/// en: The far STORE region of an ArduinoCore-CH32RV ELF: `.ch32rv_far_store` (NOLOAD, at the start
+/// of the non-zero-wait flash after the zero-wait part, CH32V20x / V30x), else the
+/// `_ch32rv_far_store_start` / `_end` symbols. The sketch writes it while it runs; a flash keeps
+/// it (`--erase keep-store` never chooses a chip erase while one is there). `None` as for
+/// [`store_region`].
+/// ja: ArduinoCore-CH32RV の ELF の外側の STORE(zero-wait の外の先頭。スケッチが実行中に書く)。
+/// keep-store はこれがあるとき全消去を選ばない。
+pub fn far_store_region(bytes: &[u8], code_flash_start: u32) -> Option<StoreRegion> {
+    named_region(
+        bytes,
+        code_flash_start,
+        b".ch32rv_far_store",
+        b"_ch32rv_far_store_start",
+        b"_ch32rv_far_store_end",
+    )
+}
+
+/// A region named by a section, else by its start / end symbols.
+fn named_region(
+    bytes: &[u8],
+    code_flash_start: u32,
+    section: &[u8],
+    start_sym: &[u8],
+    end_sym: &[u8],
+) -> Option<StoreRegion> {
     if !bytes.starts_with(b"\x7fELF") || bytes.get(4) != Some(&1) || bytes.get(5) != Some(&1) {
         return None;
     }
@@ -358,7 +392,7 @@ pub fn store_region(bytes: &[u8], code_flash_start: u32) -> Option<StoreRegion> 
     for i in 0..shnum {
         let h = sh(i)?;
         let name = u32le(bytes, h)? as usize;
-        if cstr(strtab_off.checked_add(name)?)? == b".ch32rv_store" {
+        if cstr(strtab_off.checked_add(name)?)? == section {
             return region(u32le(bytes, h + 12)?, u32le(bytes, h + 20)?);
         }
     }
@@ -376,10 +410,10 @@ pub fn store_region(bytes: &[u8], code_flash_start: u32) -> Option<StoreRegion> 
         for s in (off..off.checked_add(size)?).step_by(16) {
             let name = cstr(str_off.checked_add(u32le(bytes, s)? as usize)?)?;
             let value = u32le(bytes, s + 4)?;
-            match name {
-                b"_ch32rv_store_start" => start = Some(value),
-                b"_ch32rv_store_end" => end = Some(value),
-                _ => {}
+            if name == start_sym {
+                start = Some(value);
+            } else if name == end_sym {
+                end = Some(value);
             }
         }
     }
@@ -827,6 +861,30 @@ mod tests {
         let none = tiny_elf(&[(".text", 1, 0, 0, 0, vec![0x13; 8])]);
         assert_eq!(store_region(&none, 0x0800_0000), None);
         assert_eq!(store_region(&[0xffu8; 64], 0x0800_0000), None);
+    }
+
+    #[test]
+    fn far_store_region_from_the_section() {
+        // CH32V203C8: the far STORE at the start of the non-zero-wait flash (after 64 KiB).
+        let elf = tiny_elf(&[
+            (".text", 1, 0, 0, 0, vec![0x13; 8]),
+            (".ch32rv_store", 8, 0x0000_fc00, 0x400, 0, vec![]),
+            (".ch32rv_far_store", 8, 0x0801_0000, 0x1000, 0, vec![]),
+        ]);
+        assert_eq!(
+            far_store_region(&elf, 0x0800_0000),
+            Some(StoreRegion {
+                addr: 0x0801_0000,
+                len: 0x1000
+            })
+        );
+        // The near STORE is still found apart from it.
+        assert_eq!(
+            store_region(&elf, 0x0800_0000).map(|r| r.addr),
+            Some(0x0800_fc00)
+        );
+        let none = tiny_elf(&[(".text", 1, 0, 0, 0, vec![0x13; 8])]);
+        assert_eq!(far_store_region(&none, 0x0800_0000), None);
     }
 
     #[test]

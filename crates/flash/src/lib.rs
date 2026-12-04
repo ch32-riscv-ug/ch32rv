@@ -31,7 +31,7 @@ pub mod image;
 pub mod loader;
 pub mod stub;
 
-pub use image::{Image, ImageError, Segment, StoreRegion, store_region};
+pub use image::{Image, ImageError, Segment, StoreRegion, far_store_region, store_region};
 
 /// en: Lay the bytes of `segments` that fall inside the page at `page_addr` over `content` (the
 /// page's current bytes), so a page rewrite keeps what lies outside the image.

@@ -1575,13 +1575,15 @@ fn flash_attached(
     // en: Every segment inside code flash, as over a WCH-Link (0.46.0 and earlier took any
     // address here: an image at 0x1FFFF000 went to the loader as if it were code flash).
     // ja: 全 segment が code flash に入ること(0.46.0 までは確かめず、どの番地も loader に渡していた)。
-    let flash_bytes =
-        chip_id.and_then(
-            |id| match ch32rv_target::Db::builtin().resolve_by_chip_id(id) {
-                ch32rv_target::Resolution::Sku(s) => Some(s.flash_bytes),
-                _ => None,
-            },
-        );
+    // The part's whole code flash when the DB knows it (zero-wait and after), else flash_bytes.
+    let flash_bytes = chip_id.and_then(|id| {
+        let db = ch32rv_target::Db::builtin();
+        let capacity = match db.resolve_by_chip_id(id) {
+            ch32rv_target::Resolution::Sku(s) => Some(s.flash_bytes),
+            _ => None,
+        };
+        crate::cmd_target::writable_flash(&db, id, cli.chip.as_deref(), capacity)
+    });
     if let Some(size) = flash_bytes.filter(|s| *s > 0)
         && let Err(e) = image.check_within_flash(ch32rv_flash::CODE_FLASH_START, size)
     {

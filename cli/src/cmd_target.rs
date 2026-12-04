@@ -532,6 +532,28 @@ pub(crate) struct FlashedPart {
     pub sram_bytes: u32,
 }
 
+/// en: The flash window a write may use: the part's whole code flash when the DB knows it
+/// (`ch32rv_target::code_flash_total`: the zero-wait part and the non-zero-wait part after it,
+/// CH32V20x / V30x / V407 / X315), else `capacity` (what the probe reports, or the DB's
+/// `flash_bytes` - the zero-wait part only on those families). The part comes from the chip id,
+/// or `--chip` naming it.
+/// ja: 書き込みに使える flash の窓。DB が型番の code flash の全体を知っていればそれ(zero-wait の外も
+/// 含む)、無ければ `capacity`(probe の申告か DB の flash_bytes)。型番は chip id か `--chip`。
+pub(crate) fn writable_flash(
+    db: &ch32rv_target::Db,
+    chip_id: u32,
+    chip: Option<&str>,
+    capacity: Option<u32>,
+) -> Option<u32> {
+    let total = flashed_part(db, chip_id, chip)
+        .and_then(|p| ch32rv_target::code_flash_total(&p.sku))
+        .map(|(b, _)| b);
+    match (capacity, total) {
+        (Some(c), Some(t)) => Some(c.max(t)),
+        (c, t) => c.or(t),
+    }
+}
+
 pub(crate) fn flashed_part(
     db: &ch32rv_target::Db,
     chip_id: u32,
