@@ -545,9 +545,8 @@ pub(crate) fn writable_flash(
     chip: Option<&str>,
     capacity: Option<u32>,
 ) -> Option<u32> {
-    let total = flashed_part(db, chip_id, chip)
-        .and_then(|p| ch32rv_target::code_flash_total(&p.sku))
-        .map(|(b, _)| b);
+    let total =
+        flashed_part(db, chip_id, chip).and_then(|p| ch32rv_target::code_flash_total(&p.sku));
     match (capacity, total) {
         (Some(c), Some(t)) => Some(c.max(t)),
         (c, t) => c.or(t),

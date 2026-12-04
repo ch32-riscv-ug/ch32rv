@@ -55,10 +55,8 @@ const GENERATED_ESIG: &str = include_str!("../generated/esig.csv");
 /// Whether each part has a USB port (`cargo xtask db-gen`, capabilities.csv): `sku,usb`.
 const GENERATED_USB: &str = include_str!("../generated/usb.csv");
 
-/// Each part's whole code flash (`cargo xtask db-gen`, capabilities.csv): `sku,bytes`.
+/// Each part's whole code flash (`cargo xtask db-gen`, parts.csv): `sku,bytes`.
 const GENERATED_CODE_FLASH_TOTAL: &str = include_str!("../generated/code_flash_total.csv");
-/// The provisional rows of the same, for parts the data repo does not carry yet.
-const PROVISIONAL_CODE_FLASH_TOTAL: &str = include_str!("../provisional/code_flash_total.csv");
 
 /// The embedded generated per-family flash geometry (produced by `cargo xtask db-gen`).
 const GENERATED_FLASH_GEOMETRY: &str = include_str!("../generated/flash_geometry.csv");
@@ -116,7 +114,6 @@ pub fn provenance() -> DbProvenance {
         GENERATED_ESIG,
         GENERATED_USB,
         GENERATED_CODE_FLASH_TOTAL,
-        PROVISIONAL_CODE_FLASH_TOTAL,
         GENERATED_LINK_FIRMWARE,
         GENERATED_LINK_FIRMWARE_ISSUES,
     ] {
@@ -338,26 +335,21 @@ pub fn part_has_usb(sku: &str) -> Option<bool> {
 
 /// en: The whole code flash of part `sku` in bytes - its zero-wait part (`flash_bytes`) and the
 /// non-zero-wait part after it (CH32V20x / V30x / V407 / X315: the datasheets' `flash_bytes` is the
-/// zero-wait part only) - and whether the value is provisional. `None` when the DB does not say:
-/// the writable window is then `flash_bytes`. The generated table wins over the provisional one.
-/// ja: 部品の code flash の全体(zero-wait + non-zero-wait)と、暫定の値か。DB に無ければ `None`
-/// (書き込みの窓は flash_bytes のまま)。生成物が暫定より優先。
-pub fn code_flash_total(sku: &str) -> Option<(u32, bool)> {
-    let find = |table: &str| {
-        table.lines().find_map(|line| {
-            let line = line.trim();
-            if line.starts_with('#') {
-                return None;
-            }
-            let mut f = line.split(',');
-            let part = f.next()?;
-            let bytes = f.next()?.parse::<u32>().ok()?;
-            part.eq_ignore_ascii_case(sku).then_some(bytes)
-        })
-    };
-    find(GENERATED_CODE_FLASH_TOTAL)
-        .map(|b| (b, false))
-        .or_else(|| find(PROVISIONAL_CODE_FLASH_TOTAL).map(|b| (b, true)))
+/// zero-wait part only). `None` when the DB does not say: the writable window is then
+/// `flash_bytes`.
+/// ja: 部品の code flash の全体(zero-wait + non-zero-wait)。DB に無ければ `None`(書き込みの窓は
+/// flash_bytes のまま)。
+pub fn code_flash_total(sku: &str) -> Option<u32> {
+    GENERATED_CODE_FLASH_TOTAL.lines().find_map(|line| {
+        let line = line.trim();
+        if line.starts_with('#') {
+            return None;
+        }
+        let (part, bytes) = line.split_once(',')?;
+        part.eq_ignore_ascii_case(sku)
+            .then(|| bytes.parse::<u32>().ok())
+            .flatten()
+    })
 }
 
 /// en: Where a family keeps its unique ID (ESIG UNIID1; read with UNIID2 after it as 8 bytes).
@@ -1081,17 +1073,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn code_flash_total_generated_then_provisional() {
-        // Generated from capabilities.csv code_flash_bytes.
-        assert_eq!(code_flash_total("CH32V307VCT6"), Some((480 * 1024, false)));
-        assert_eq!(code_flash_total("CH32V407RET6"), Some((992 * 1024, false)));
-        // `480K(1)`: the note mark dropped.
-        assert_eq!(code_flash_total("CH32X315CCU6"), Some((480 * 1024, false)));
-        // Provisional (the datasheet notes): V203 224K / RB 480K, V208 480K.
-        assert_eq!(code_flash_total("CH32V203C8T6"), Some((224 * 1024, true)));
-        assert_eq!(code_flash_total("ch32v203rbt6"), Some((480 * 1024, true)));
-        assert_eq!(code_flash_total("CH32V208WBU6"), Some((480 * 1024, true)));
-        // Not known: the window stays flash_bytes.
+    fn code_flash_total_from_the_parts() {
+        // parts.csv code_flash_total_bytes.
+        assert_eq!(code_flash_total("CH32V307VCT6"), Some(480 * 1024));
+        assert_eq!(code_flash_total("CH32V407RET6"), Some(992 * 1024));
+        assert_eq!(code_flash_total("CH32X315CCU6"), Some(480 * 1024));
+        assert_eq!(code_flash_total("CH32V203C8T6"), Some(224 * 1024));
+        assert_eq!(code_flash_total("ch32v203rbt6"), Some(480 * 1024));
+        assert_eq!(code_flash_total("CH32V208WBU6"), Some(480 * 1024));
+        // Not split by the datasheet: the window stays flash_bytes.
         assert_eq!(code_flash_total("CH32V203CCT6"), None);
         assert_eq!(code_flash_total("CH32V003F4P6"), None);
     }
