@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- (EN) `flash --before halt` on a CH32V20x / V30x halves HCLK before writing when the system clock is the PLL and HCLK is undivided: their EVT (FLASH_Program) says flash operations above 120 MHz need HCLK halved, keeping the flash access clock at 60 MHz or less, and a target halted in place may be running at 144 MHz (a reset-halt starts at the 8 MHz HSI). `--reset run` puts the clocks back; `--reset none` / `halt` leave HCLK halved. A CH32V203RB over a WCH-Link: its backup written back with `--before halt` and read back the same.
+- (JA) `flash --before halt` が、CH32V20x / V30x で system clock が PLL で HCLK が分周されていなければ、書く前に HCLK を半分にするようになった。EVT(FLASH_Program)は、120 MHz を超えるときは flash の操作の間 HCLK を半分にして flash のアクセスクロックを 60 MHz 以下にする、としている。その場で止めた target は 144 MHz で走っていることがある(reset-halt は 8 MHz の HSI から始まる)。`--reset run` で戻り、`--reset none` / `halt` では半分のまま残る。WCH-Link の CH32V203RB で、控えを `--before halt` で書き戻して読み戻しが一致した。
+
 ## 0.50.0 - 2026-12-03
 
 - (EN) The HID serial monitor no longer gives up on one transfer the OS timed out: "stopped answering for 3 s" now also needs 3 polls without a valid frame. On Windows a GET_REPORT the device never answered came back after 5 s and the next ones went through, but `monitor --source hid` had ended (exit 40).

@@ -666,7 +666,35 @@ pub(crate) fn halt_in_place<T: ch32rv_dmi::TargetAccess>(
         }
         None => {}
     }
+    halve_hclk_for_flash(t, family);
     Ok(())
+}
+
+/// RCC_CFGR0 on the CH32V20x / V30x.
+const RCC_CFGR0: u32 = 0x4002_1004;
+
+/// en: CH32V20x / V30x: halve HCLK when the system clock is the PLL and HCLK is not divided.
+/// Their EVT (FLASH_Program) says that above 120 MHz HCLK must be halved for flash operations,
+/// keeping the flash access clock at 60 MHz or less (FLASH_CTLR.SCKMOD halves it again by
+/// default); a target halted in place may be running at 144 MHz, where a reset-halt starts at the
+/// 8 MHz HSI. The PLL frequency is not worked out: halving it whenever it may be over is safe. The
+/// `--reset run` that follows puts the clocks back; `--reset none` / `halt` leave HCLK halved.
+/// Best effort, like the rest.
+/// ja: V20x / V30x で、system clock が PLL で HCLK が分周されていなければ半分にする(EVT: 120 MHz を
+/// 超えるとき flash の操作には HCLK を半分に。その場で止めた target は 144 MHz のことがある)。PLL の
+/// 周波数は求めず、超えうるときは半分にする。続く `--reset run` で戻る(none / halt では半分のまま)。
+fn halve_hclk_for_flash<T: ch32rv_dmi::TargetAccess>(t: &mut T, family: &str) {
+    let f = family.to_ascii_uppercase();
+    if !(f.starts_with("CH32V20X") || f.starts_with("CH32V30")) {
+        return;
+    }
+    if let Ok(w) = t.read_words(RCC_CFGR0, 1)
+        && let Some(&v) = w.first()
+        && v & 0x0C == 0x08
+        && v & 0x80 == 0
+    {
+        let _ = t.write_words(RCC_CFGR0, &[(v & !0xF0) | 0x80]);
+    }
 }
 
 /// en: Clear the reset flags (RMVF) before a reset that runs what was just written. A bootloader
