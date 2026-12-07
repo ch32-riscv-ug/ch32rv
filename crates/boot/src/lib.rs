@@ -148,12 +148,59 @@ pub enum HidBootError {
     Payload,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct FlashReport {
     pub bytes: usize,
+    /// Pages rewritten (erased and written), of [`Self::page_size`] bytes.
     pub sectors_written: usize,
+    /// The erase page the write went by: 64 on a CH32V003, 256 on the CH32V00x.
+    pub page_size: usize,
+    /// Pages written again after a read-back that differed.
+    pub rewritten: usize,
+    /// The part the bootloader runs on, from its chip id (None when it did not resolve).
+    pub part: Option<String>,
     pub vid: u16,
     pub pid: u16,
+}
+
+/// en: What the write goes by on the chip the bootloader runs on: the erase page (the fast page
+/// erase, 64 B on a CH32V003 and 256 B on the CH32V00x) and the code flash size, from the chip id
+/// it reads (0x1FFFF7C4 on a V003, 0x1FFFF704 on the others) through the device DB. A chip that
+/// does not resolve is taken as a CH32V003, as before.
+/// ja: 書き込みの単位(消去のページ。V003 は 64 B、V00x は 256 B)と code flash の大きさ。chip id
+/// から DB で引く。引けなければ今までどおり V003 として扱う。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Target {
+    page: usize,
+    flash: usize,
+    part: Option<String>,
+}
+
+const V003_TARGET: Target = Target {
+    page: SECTOR_SIZE,
+    flash: V003_FLASH_SIZE,
+    part: None,
+};
+
+/// en: The target for a chip id read from the part (see [`Target`]). A family-level match (the
+/// part ambiguous) takes the family's page and the smallest flash of its candidates.
+/// ja: chip id から引く。family までしか決まらなければ family のページと候補の最小の flash。
+fn target_for_chip_id(id: u32) -> Option<Target> {
+    let db = ch32rv_target::Db::builtin();
+    let (family, flash, part) = match db.resolve_by_chip_id(id) {
+        ch32rv_target::Resolution::Sku(s) => (s.family.clone(), s.flash_bytes, Some(s.sku.clone())),
+        ch32rv_target::Resolution::Family(f, cands) => {
+            let flash = cands.iter().map(|c| c.flash_bytes).min()?;
+            (f, flash, None)
+        }
+        ch32rv_target::Resolution::Unknown => return None,
+    };
+    let page = ch32rv_target::flash_geometry(&family)?.fast_erase as usize;
+    (page >= SECTOR_SIZE && page.is_multiple_of(SECTOR_SIZE) && flash > 0).then_some(Target {
+        page,
+        flash: flash as usize,
+        part,
+    })
 }
 
 pub struct HidBoot {
@@ -285,38 +332,72 @@ impl HidBoot {
         run: bool,
         progress: &mut dyn FnMut(usize, usize),
     ) -> Result<FlashReport, HidBootError> {
-        if image.len() > V003_FLASH_SIZE {
+        let target = self.target();
+        if image.len() > target.flash {
             return Err(HidBootError::ImageTooLarge {
                 actual: image.len(),
-                limit: V003_FLASH_SIZE,
+                limit: target.flash,
             });
         }
-        let padded_len = image.len().div_ceil(SECTOR_SIZE) * SECTOR_SIZE;
+        let page = target.page;
+        let padded_len = image.len().div_ceil(page) * page;
         let mut padded = vec![0xff; padded_len];
         padded[..image.len()].copy_from_slice(image);
         self.unlock_flash()?;
 
-        let mut sectors_written = 0;
-        let total = padded_len / SECTOR_SIZE;
-        for sector in 0..total {
-            let start = sector * SECTOR_SIZE;
-            let expected = &padded[start..start + SECTOR_SIZE];
-            let addr = V003_FLASH_BASE + (sector * SECTOR_SIZE) as u32;
-            if self.read64(addr)? != expected {
-                self.flash64(addr, expected)?;
-                if self.read64(addr)? != expected {
+        // en: Page by page: a page that differs is erased once and written 64 bytes at a time,
+        // then read back whole. On a CH32V00x the page erase takes 256 bytes; erasing before each
+        // 64-byte write (as for the V003's 64-byte pages) took the quarters already written, and
+        // each was checked right after its own write, so the write said "verified" with three
+        // quarters of every page left blank.
+        // ja: ページごと。違えば 1 回だけ消し、64 byte ずつ書いてからページ全体を読み戻す。V00x の
+        // ページ消去は 256 byte で、64 byte ごとに消していた(V003 の形)ために書いた分が消え、書いた
+        // 直後の照合では一致したので、3/4 が空のまま verified と出ていた。
+        let mut pages_written = 0;
+        let mut rewritten = 0;
+        let total = padded_len / page;
+        for p in 0..total {
+            let start = p * page;
+            let expected = &padded[start..start + page];
+            let addr = V003_FLASH_BASE + start as u32;
+            if self.read_page(addr, page)? != expected {
+                // en: A page that reads back wrong is erased and written again, twice at most
+                // (a CH32V006 behind rv003usb's bootloader: 2 pages in 9 writes of 11 KB came back
+                // wrong once, then right).
+                // ja: 読み戻しが違うページは消して書き直す(2 回まで)。
+                let mut ok = false;
+                for attempt in 0..3 {
+                    if attempt > 0 {
+                        rewritten += 1;
+                    }
+                    self.erase_page(addr)?;
+                    for (k, chunk) in expected.chunks(SECTOR_SIZE).enumerate() {
+                        if chunk.iter().any(|&b| b != 0xff) {
+                            self.write64(addr + (k * SECTOR_SIZE) as u32, chunk)?;
+                        }
+                    }
+                    if self.read_page(addr, page)? == expected {
+                        ok = true;
+                        break;
+                    }
+                }
+                if !ok {
                     return Err(HidBootError::Verify(addr));
                 }
-                sectors_written += 1;
+                pages_written += 1;
             }
-            progress(sector + 1, total);
+            progress(p + 1, total);
         }
+        let sectors_written = pages_written;
         if run {
             self.commit(&payload(RUN_APP, &[], &[])?, true)?;
         }
         Ok(FlashReport {
             bytes: image.len(),
             sectors_written,
+            page_size: page,
+            rewritten,
+            part: target.part,
             vid: self.vid,
             pid: self.pid,
         })
@@ -347,11 +428,44 @@ impl HidBoot {
         Ok(())
     }
 
-    fn flash64(&self, addr: u32, data: &[u8]) -> Result<(), HidBootError> {
+    /// The part the bootloader runs on (see [`Target`]); a V003 when it does not resolve.
+    fn target(&self) -> Target {
+        if matches!(self.device, HidBackend::Replay) {
+            return V003_TARGET;
+        }
+        // V003: 0x1FFFF7C4; the CH32V00x and later: 0x1FFFF704 (0x1FFFF7C4 reads blank there).
+        for at in [0x1FFF_F7C4, 0x1FFF_F704] {
+            if let Ok(id) = self.read_word(at)
+                && id != 0
+                && id != 0xFFFF_FFFF
+                && id != 0xE339_E339
+                && let Some(t) = target_for_chip_id(id)
+            {
+                return t;
+            }
+        }
+        V003_TARGET
+    }
+
+    /// Read `len` bytes (a multiple of 64) at `addr`.
+    fn read_page(&self, addr: u32, len: usize) -> Result<Vec<u8>, HidBootError> {
+        let mut out = Vec::with_capacity(len);
+        for k in 0..len / SECTOR_SIZE {
+            out.extend(self.read64(addr + (k * SECTOR_SIZE) as u32)?);
+        }
+        Ok(out)
+    }
+
+    /// Fast page erase of the page at `addr`.
+    fn erase_page(&self, addr: u32) -> Result<(), HidBootError> {
         self.write_word(FLASH_CTLR, CTLR_PAGE_ER, false)?;
         self.write_word(FLASH_ADDR, addr, false)?;
         self.write_word(FLASH_CTLR, CTLR_PAGE_ER | CTLR_START, true)?;
-        self.wait_flash()?;
+        self.wait_flash()
+    }
+
+    /// Program 64 bytes at `addr` (fast page program of one 64-byte buffer; erased first).
+    fn write64(&self, addr: u32, data: &[u8]) -> Result<(), HidBootError> {
         self.write_word(FLASH_CTLR, CTLR_PAGE_PG, false)?;
         self.write_word(FLASH_CTLR, CTLR_PAGE_PG | CTLR_BUF_RST, false)?;
         self.commit(&payload(WRITE64_FLASH, &[addr, FLASH_STATR], data)?, false)?;
@@ -497,6 +611,18 @@ mod tests {
     #![allow(clippy::expect_used)]
 
     use super::*;
+
+    #[test]
+    fn target_by_chip_id() {
+        // CH32V003F4P6: 64-byte pages, 16 KiB.
+        let v003 = target_for_chip_id(0x0030_0500).expect("V003 resolves");
+        assert_eq!((v003.page, v003.flash), (64, 16 * 1024));
+        // CH32V006F8P7: 256-byte pages (the fast page erase), 62 KiB.
+        let v006 = target_for_chip_id(0x0063_0600).expect("V006 resolves");
+        assert_eq!((v006.page, v006.flash), (256, 62 * 1024));
+        assert_eq!(v006.part.as_deref(), Some("CH32V006F8P7"));
+        assert_eq!(target_for_chip_id(0x1234_5678), None);
+    }
 
     #[test]
     fn bootloader_descriptor_has_feature_aa() {

@@ -12,6 +12,7 @@ repository.workspace = true
 authors.workspace = true
 
 [dependencies]
+ch32rv-target = { workspace = true }
 ch32rv-usb = { workspace = true }
 hidapi = { workspace = true }
 thiserror = { workspace = true }

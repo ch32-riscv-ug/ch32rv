@@ -223,7 +223,10 @@ fn hid_boot_flash_replays() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "exit failure; stderr: {stderr}");
-    assert!(stdout.contains("11 sector(s) changed"), "stdout: {stdout}");
+    assert!(
+        stdout.contains("11 page(s) of 64 B changed"),
+        "stdout: {stdout}"
+    );
     assert!(stdout.contains("verified"), "stdout: {stdout}");
     assert!(
         !stderr.contains("diverged"),

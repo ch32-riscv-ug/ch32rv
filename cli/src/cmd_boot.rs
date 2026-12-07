@@ -120,7 +120,7 @@ pub fn hid_flash(
         let q = done * 4 / total.max(1);
         if say && q > quarter && done < total {
             quarter = q;
-            eprintln!("  {}% ({done} / {total} sectors)", q * 25);
+            eprintln!("  {}% ({done} / {total} pages)", q * 25);
         }
         if say && done == total {
             eprintln!("  100%, verified; starting the application");
@@ -136,11 +136,13 @@ pub fn hid_flash(
             "flash": {
                 "bytes": report.bytes,
                 "programmer": "hid",
-                // The bootloader does not say which chip it runs on.
+                // The bootloader does not say which chip it runs on; the chip id it reads does.
                 "family": null,
+                "part": report.part,
                 "usb": format!("{:04x}:{:04x}", report.vid, report.pid),
                 "sectors_written": report.sectors_written,
-                "sector_size": 64,
+                "sector_size": report.page_size,
+                "rewritten": report.rewritten,
                 "skipped": false,
                 "scope": erase.as_str(),
                 "verified": true,
@@ -156,8 +158,21 @@ pub fn hid_flash(
         crate::print_envelope(&env)
     } else {
         println!(
-            "flashed {} byte(s) through {:04x}:{:04x}: {} sector(s) changed, verified, application started",
-            report.bytes, report.vid, report.pid, report.sectors_written
+            "flashed {} byte(s){} through {:04x}:{:04x}: {} page(s) of {} B changed{}, verified, application started",
+            report.bytes,
+            report
+                .part
+                .as_deref()
+                .map_or(String::new(), |p| format!(" to {p}")),
+            report.vid,
+            report.pid,
+            report.sectors_written,
+            report.page_size,
+            if report.rewritten > 0 {
+                format!(" ({} written again)", report.rewritten)
+            } else {
+                String::new()
+            }
         );
         ExitCode::SUCCESS
     }

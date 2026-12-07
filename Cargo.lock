@@ -154,6 +154,7 @@ dependencies = [
 name = "ch32rv-boot"
 version = "0.51.0"
 dependencies = [
+ "ch32rv-target",
  "ch32rv-usb",
  "hidapi",
  "thiserror",
