@@ -106,8 +106,9 @@ const WORD_WRITE: &[u8] = &[
 /// en: How long the host stays off the bus after starting a page erase or program (and does not
 /// read the START stub's answer): the bootloader runs from flash, and a transfer while the
 /// controller is busy now and then left a page that read back wrong (written again: 4 writes in 12
-/// to a CH32V006 behind rv003usb's bootloader, none with this wait). The fast page operations take
-/// a few milliseconds.
+/// to a CH32V006 behind rv003usb's bootloader, 1 in 9 to a CH32V003 behind the UIAPduino's; none
+/// in 16 and 18 with this wait, which costs about 1.5 s on 115 pages of 64 bytes). The fast page
+/// operations take a few milliseconds.
 /// ja: ページの消去・書き込みを始めた後に USB で話しかけない時間(START の返事も読まない)。bootloader
 /// は flash から走り、controller が忙しい間の転送では、時々読み戻しの合わないページが出た。
 const FLASH_BUSY_QUIET: Duration = Duration::from_millis(10);
@@ -412,16 +413,8 @@ impl HidBoot {
         // 直後の照合では一致したので、3/4 が空のまま verified と出ていた。
         let mut pages_written = 0;
         let mut rewritten = 0;
-        // en: The quiet wait after a page erase / program, on the parts with pages larger than
-        // 64 bytes (the CH32V00x): a CH32V003 never needed it, and its 64-byte pages would take
-        // it some 200 times for a 7 KB image (12 s against 3 s).
-        // ja: 消去・書き込みの後の待ちは 64 byte より大きいページの石(V00x)だけ。V003 は要らず、
-        // 64 byte のページで 7 KB なら 200 回ほど待つことになる(3 秒が 12 秒に)。
-        let quiet = if page > SECTOR_SIZE {
-            FLASH_BUSY_QUIET
-        } else {
-            Duration::ZERO
-        };
+        // The quiet wait after each page erase / program, on every part (see FLASH_BUSY_QUIET).
+        let quiet = FLASH_BUSY_QUIET;
         let total = padded_len / page;
         for p in 0..total {
             let start = p * page;
