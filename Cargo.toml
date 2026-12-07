@@ -42,7 +42,7 @@ ch32rv-boot = { path = "crates/boot", version = "=0.51.0" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # en: DNS-SD on every IPv4 interface (OEP probes on TCP). ja: 全 IPv4 の口で DNS-SD を引く。
-if-addrs = "0.15"
+if-addrs = "0.16"
 socket2 = { version = "0.6", features = ["all"] }
 thiserror = "2"
 nusb = "0.2.7"
