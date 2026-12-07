@@ -240,7 +240,7 @@ name = "ch32rv-usb-wch-win"
 version = "0.51.0"
 dependencies = [
  "thiserror",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
