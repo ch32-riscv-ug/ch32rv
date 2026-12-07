@@ -112,18 +112,49 @@ const WORD_WRITE: &[u8] = &[
 /// は flash から走り、controller が忙しい間の転送では、時々読み戻しの合わないページが出た。
 const FLASH_BUSY_QUIET: Duration = Duration::from_millis(10);
 
-/// en: `stubs/load64.S`: 64 bytes into the FLASH page buffer, each word's BUF_LOAD followed by a
-/// read of that flash address, which stalls until the load is done (rv003usb / minichlink's
-/// write_block; polling FLASH_STATR.BSY instead never ended on a CH32V003 behind its bootloader).
-/// Assembled with riscv-none-elf-gcc 14.3 (`-march=rv32ec_zicsr -mabi=ilp32e -nostartfiles
-/// -nostdlib -Ttext 0x0 -mno-relax`, then objcopy -O binary).
-/// ja: `stubs/load64.S`。64 byte を page buffer へ。word ごとの BUF_LOAD の後にその番地を読み、
-/// 終わるまで待たされる(rv003usb の write_block と同じ。BSY を読む待ちは V003 で終わらなかった)。
+/// en: `stubs/load64.S`: 64 bytes into the FLASH page buffer. The data comes XORed with a mask
+/// ([`chunk_mask`]) and is XORed back on the part; each word's BUF_LOAD is followed by a read of
+/// that flash address, which stalls until the load is done (rv003usb / minichlink's write_block;
+/// polling FLASH_STATR.BSY instead never ended on a CH32V003 behind its bootloader). Assembled
+/// with riscv-none-elf-gcc 14.3 (`-march=rv32ec_zicsr -mabi=ilp32e -nostartfiles -nostdlib
+/// -Ttext 0x0 -mno-relax`, then objcopy -O binary).
+/// ja: `stubs/load64.S`。64 byte を page buffer へ。中身は鍵で XOR して送り、石の上で戻す。word ごとの
+/// BUF_LOAD の後にその番地を読み、終わるまで待たされる(BSY を読む待ちは V003 で終わらなかった)。
 const LOAD64: &[u8] = &[
-    0x13, 0x07, 0xc5, 0x02, 0x0c, 0x43, 0x5c, 0x43, 0x13, 0x86, 0x05, 0x04, 0x14, 0x47, 0x94, 0xc1,
-    0xb7, 0x06, 0x05, 0x00, 0xd4, 0xc3, 0x94, 0x41, 0x91, 0x05, 0x11, 0x07, 0xe3, 0xc8, 0xc5, 0xfe,
-    0xfd, 0x56, 0x14, 0xc1, 0x82, 0x80, 0x01, 0x00,
+    0x13, 0x07, 0x05, 0x03, 0x0c, 0x43, 0x5c, 0x43, 0x10, 0x47, 0x54, 0x47, 0xb1, 0x8e, 0x94, 0xc1,
+    0xb7, 0x06, 0x05, 0x00, 0xd4, 0xc3, 0x94, 0x41, 0x91, 0x05, 0x11, 0x07, 0x13, 0xf3, 0xf5, 0x03,
+    0xe3, 0x15, 0x03, 0xfe, 0xfd, 0x56, 0x14, 0xc1, 0x82, 0x80, 0x01, 0x00,
 ];
+
+/// en: The mask byte to XOR a chunk with on the wire: the one whose encoding needs the fewest USB
+/// stuff bits (a bit stuffed after every six 1s in a row, bytes sent LSB first). rv003usb's
+/// software USB refused a SET_REPORT full of 1-runs every time - 64 bytes of 0xFF or of 0x7F,
+/// 0 of 6 each on a CH32V006 - while other content went through.
+/// ja: 送るときに XOR する鍵(1 byte)。USB の bit stuffing(1 が 6 個続くたびに 1 bit)が最も少なく
+/// なるもの。rv003usb のソフトの USB は、1 が長く続く報告(0xFF や 0x7F が 64 byte)を毎回拒んだ。
+fn chunk_mask(chunk: &[u8]) -> u8 {
+    let stuff_bits = |m: u8| {
+        let (mut run, mut stuffed) = (0u32, 0u32);
+        for &b in chunk {
+            let x = b ^ m;
+            for bit in 0..8 {
+                if x >> bit & 1 == 1 {
+                    run += 1;
+                    if run == 6 {
+                        stuffed += 1;
+                        run = 0;
+                    }
+                } else {
+                    run = 0;
+                }
+            }
+        }
+        stuffed
+    };
+    (0..=u8::MAX)
+        .min_by_key(|&m| (stuff_bits(m), m))
+        .unwrap_or(0)
+}
 
 /// en: `stubs/start.S`: FLASH_ADDR = the page, CTLR = PAGE_PG | STRT, and back at once - the host
 /// waits for BSY. A stub that waited kept the bootloader from answering the GET_REPORT that
@@ -521,7 +552,10 @@ impl HidBoot {
                 continue;
             }
             let at = addr + (k * SECTOR_SIZE) as u32;
-            self.commit(&payload(LOAD64, &[at, FLASH_STATR], chunk)?, false)?;
+            let m = chunk_mask(chunk);
+            let wire: Vec<u8> = chunk.iter().map(|&b| b ^ m).collect();
+            let mask = u32::from_le_bytes([m; 4]);
+            self.commit(&payload(LOAD64, &[at, FLASH_STATR, mask], &wire)?, false)?;
         }
         self.commit(&payload(START, &[addr, FLASH_STATR], &[])?, true)?;
         thread::sleep(quiet);
@@ -670,6 +704,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn chunk_mask_breaks_up_the_one_runs() {
+        // 64 bytes of 0xFF or 0x7F (refused by rv003usb's USB) go out with no stuff bits.
+        for b in [0xffu8, 0x7f] {
+            let m = chunk_mask(&[b; 64]);
+            let wire: Vec<u8> = [b; 64].iter().map(|&x| x ^ m).collect();
+            let mut run = 0;
+            for x in &wire {
+                for bit in 0..8 {
+                    run = if x >> bit & 1 == 1 { run + 1 } else { 0 };
+                    assert!(run < 6, "{b:#x} -> mask {m:#x}: six 1s in a row");
+                }
+            }
+        }
+        // Content that needs none keeps the mask 0.
+        assert_eq!(chunk_mask(&[0u8; 64]), 0);
+    }
+
+    #[test]
     fn target_by_chip_id() {
         // CH32V003F4P6: 64-byte pages, 16 KiB.
         let v003 = target_for_chip_id(0x0030_0500).expect("V003 resolves");
@@ -701,13 +753,18 @@ mod tests {
     #[test]
     fn load64_and_start_reports() {
         // The stubs read their args at a0 + 4 + their length (`addi a4, a0, ...`).
-        let report = payload(LOAD64, &[V003_FLASH_BASE, FLASH_STATR], &[0x5a; 64])
-            .expect("valid load64 payload");
+        let report = payload(
+            LOAD64,
+            &[V003_FLASH_BASE, FLASH_STATR, 0x0101_0101],
+            &[0x5a; 64],
+        )
+        .expect("valid load64 payload");
         assert_eq!(report[0], 0xaa);
-        assert_eq!(LOAD64[..4], [0x13, 0x07, 0xc5, 0x02]); // addi a4, a0, 44
-        assert_eq!(&report[44..48], &V003_FLASH_BASE.to_le_bytes());
-        assert_eq!(&report[48..52], &FLASH_STATR.to_le_bytes());
-        assert_eq!(&report[52..116], &[0x5a; 64]);
+        assert_eq!(LOAD64[..4], [0x13, 0x07, 0x05, 0x03]); // addi a4, a0, 48
+        assert_eq!(&report[48..52], &V003_FLASH_BASE.to_le_bytes());
+        assert_eq!(&report[52..56], &FLASH_STATR.to_le_bytes());
+        assert_eq!(&report[56..60], &[1; 4]);
+        assert_eq!(&report[60..124], &[0x5a; 64]);
         assert_eq!(&report[124..128], &[0xcd, 0xab, 0x34, 0x12]);
         let start = payload(START, &[V003_FLASH_BASE, FLASH_STATR], &[]).expect("start payload");
         assert_eq!(START[..4], [0x13, 0x07, 0x05, 0x02]); // addi a4, a0, 32
