@@ -103,10 +103,36 @@ const WORD_WRITE: &[u8] = &[
     0x14, 0xc1, 0x82, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
 ];
 
-const WRITE64_FLASH: &[u8] = &[
-    0x13, 0x07, 0x45, 0x03, 0x0c, 0x43, 0x13, 0x86, 0x05, 0x04, 0x5c, 0x43, 0x8c, 0xc7, 0x14, 0x47,
-    0x94, 0xc1, 0xb7, 0x06, 0x05, 0x00, 0xd4, 0xc3, 0x94, 0x41, 0x91, 0x05, 0x11, 0x07, 0xe3, 0xc8,
-    0xc5, 0xfe, 0xc1, 0x66, 0x93, 0x86, 0x06, 0x04, 0xd4, 0xc3, 0xfd, 0x56, 0x14, 0xc1, 0x82, 0x80,
+/// en: How long the host stays off the bus after starting a page erase or program (and does not
+/// read the START stub's answer): the bootloader runs from flash, and a transfer while the
+/// controller is busy now and then left a page that read back wrong (written again: 4 writes in 12
+/// to a CH32V006 behind rv003usb's bootloader, none with this wait). The fast page operations take
+/// a few milliseconds.
+/// ja: ページの消去・書き込みを始めた後に USB で話しかけない時間(START の返事も読まない)。bootloader
+/// は flash から走り、controller が忙しい間の転送では、時々読み戻しの合わないページが出た。
+const FLASH_BUSY_QUIET: Duration = Duration::from_millis(10);
+
+/// en: `stubs/load64.S`: 64 bytes into the FLASH page buffer, each word's BUF_LOAD followed by a
+/// read of that flash address, which stalls until the load is done (rv003usb / minichlink's
+/// write_block; polling FLASH_STATR.BSY instead never ended on a CH32V003 behind its bootloader).
+/// Assembled with riscv-none-elf-gcc 14.3 (`-march=rv32ec_zicsr -mabi=ilp32e -nostartfiles
+/// -nostdlib -Ttext 0x0 -mno-relax`, then objcopy -O binary).
+/// ja: `stubs/load64.S`。64 byte を page buffer へ。word ごとの BUF_LOAD の後にその番地を読み、
+/// 終わるまで待たされる(rv003usb の write_block と同じ。BSY を読む待ちは V003 で終わらなかった)。
+const LOAD64: &[u8] = &[
+    0x13, 0x07, 0xc5, 0x02, 0x0c, 0x43, 0x5c, 0x43, 0x13, 0x86, 0x05, 0x04, 0x14, 0x47, 0x94, 0xc1,
+    0xb7, 0x06, 0x05, 0x00, 0xd4, 0xc3, 0x94, 0x41, 0x91, 0x05, 0x11, 0x07, 0xe3, 0xc8, 0xc5, 0xfe,
+    0xfd, 0x56, 0x14, 0xc1, 0x82, 0x80, 0x01, 0x00,
+];
+
+/// en: `stubs/start.S`: FLASH_ADDR = the page, CTLR = PAGE_PG | STRT, and back at once - the host
+/// waits for BSY. A stub that waited kept the bootloader from answering the GET_REPORT that
+/// follows (EPIPE on 3 writes in 4 to a CH32V006).
+/// ja: `stubs/start.S`。ページの番地を入れて STRT し、すぐ戻る(BSY は host が待つ。stub で待つと
+/// 続く GET_REPORT に bootloader が答えられず EPIPE になった)。
+const START: &[u8] = &[
+    0x13, 0x07, 0x05, 0x02, 0x0c, 0x43, 0x5c, 0x43, 0x8c, 0xc7, 0xb7, 0x06, 0x01, 0x00, 0x93, 0x86,
+    0x06, 0x04, 0xd4, 0xc3, 0xfd, 0x56, 0x14, 0xc1, 0x82, 0x80, 0x01, 0x00,
 ];
 
 const RUN_APP: &[u8] = &[
@@ -355,6 +381,16 @@ impl HidBoot {
         // 直後の照合では一致したので、3/4 が空のまま verified と出ていた。
         let mut pages_written = 0;
         let mut rewritten = 0;
+        // en: The quiet wait after a page erase / program, on the parts with pages larger than
+        // 64 bytes (the CH32V00x): a CH32V003 never needed it, and its 64-byte pages would take
+        // it some 200 times for a 7 KB image (12 s against 3 s).
+        // ja: 消去・書き込みの後の待ちは 64 byte より大きいページの石(V00x)だけ。V003 は要らず、
+        // 64 byte のページで 7 KB なら 200 回ほど待つことになる(3 秒が 12 秒に)。
+        let quiet = if page > SECTOR_SIZE {
+            FLASH_BUSY_QUIET
+        } else {
+            Duration::ZERO
+        };
         let total = padded_len / page;
         for p in 0..total {
             let start = p * page;
@@ -370,11 +406,9 @@ impl HidBoot {
                     if attempt > 0 {
                         rewritten += 1;
                     }
-                    self.erase_page(addr)?;
-                    for (k, chunk) in expected.chunks(SECTOR_SIZE).enumerate() {
-                        if chunk.iter().any(|&b| b != 0xff) {
-                            self.write64(addr + (k * SECTOR_SIZE) as u32, chunk)?;
-                        }
+                    self.erase_page(addr, quiet)?;
+                    if expected.iter().any(|&b| b != 0xff) {
+                        self.program_page(addr, expected, quiet)?;
                     }
                     if self.read_page(addr, page)? == expected {
                         ok = true;
@@ -430,9 +464,6 @@ impl HidBoot {
 
     /// The part the bootloader runs on (see [`Target`]); a V003 when it does not resolve.
     fn target(&self) -> Target {
-        if matches!(self.device, HidBackend::Replay) {
-            return V003_TARGET;
-        }
         // V003: 0x1FFFF7C4; the CH32V00x and later: 0x1FFFF704 (0x1FFFF7C4 reads blank there).
         for at in [0x1FFF_F7C4, 0x1FFF_F704] {
             if let Ok(id) = self.read_word(at)
@@ -457,19 +488,45 @@ impl HidBoot {
     }
 
     /// Fast page erase of the page at `addr`.
-    fn erase_page(&self, addr: u32) -> Result<(), HidBootError> {
+    fn erase_page(&self, addr: u32, quiet: Duration) -> Result<(), HidBootError> {
         self.write_word(FLASH_CTLR, CTLR_PAGE_ER, false)?;
         self.write_word(FLASH_ADDR, addr, false)?;
         self.write_word(FLASH_CTLR, CTLR_PAGE_ER | CTLR_START, true)?;
+        thread::sleep(quiet);
         self.wait_flash()
     }
 
-    /// Program 64 bytes at `addr` (fast page program of one 64-byte buffer; erased first).
-    fn write64(&self, addr: u32, data: &[u8]) -> Result<(), HidBootError> {
+    /// en: Program the (erased) page at `addr` with `data` (one page): as the EVT's
+    /// FLASH_ROM_WRITE - reset the page buffer, load it a word at a time waiting for each
+    /// BUF_LOAD to finish (64 bytes per report, [`LOAD64`]), then one STRT for the whole page
+    /// ([`START`]). Before, a 64-byte stub started a program after each 64 bytes without waiting
+    /// between the loads: on a CH32V006's 256-byte page that programmed each page in four parts,
+    /// and now and then a page read back wrong (3 writes in 4 had one or two such pages).
+    /// ja: 消したページに書く(EVT と同じ: buffer を空にし、word ごとに BUF_LOAD して BSY を待ち、
+    /// ページ全体に STRT を 1 回)。以前は 64 byte ごとに STRT し、積む間も待たなかったので、V006 の
+    /// 256 byte のページを 4 回に分けて書き、時々読み戻しが合わなかった。
+    fn program_page(&self, addr: u32, data: &[u8], quiet: Duration) -> Result<(), HidBootError> {
         self.write_word(FLASH_CTLR, CTLR_PAGE_PG, false)?;
         self.write_word(FLASH_CTLR, CTLR_PAGE_PG | CTLR_BUF_RST, false)?;
-        self.commit(&payload(WRITE64_FLASH, &[addr, FLASH_STATR], data)?, false)?;
-        self.wait_flash()
+        self.wait_flash()?;
+        for (k, chunk) in data.chunks(SECTOR_SIZE).enumerate() {
+            // en: An all-0xFF chunk is left out: the reset buffer already holds 0xFF there, and a
+            // report of 64 0xFF bytes (the most USB bit stuffing there is) now and then did not
+            // get through to rv003usb's software USB: the GET_REPORT after it came back EPIPE
+            // (a CH32V006: 4 writes in 5 of a 10560-byte image, at its last page's padding).
+            // ja: 全部 0xFF の塊は積まない(空にした buffer は既に 0xFF)。0xFF が 64 byte の報告
+            // (USB の bit stuffing が最も多い)は、rv003usb のソフトの USB に時々届かず、続く
+            // GET_REPORT が EPIPE になった。
+            if chunk.iter().all(|&b| b == 0xff) {
+                continue;
+            }
+            let at = addr + (k * SECTOR_SIZE) as u32;
+            self.commit(&payload(LOAD64, &[at, FLASH_STATR], chunk)?, false)?;
+        }
+        self.commit(&payload(START, &[addr, FLASH_STATR], &[])?, true)?;
+        thread::sleep(quiet);
+        self.wait_flash()?;
+        self.write_word(FLASH_CTLR, 0, false)
     }
 
     fn wait_flash(&self) -> Result<(), HidBootError> {
@@ -642,14 +699,19 @@ mod tests {
     }
 
     #[test]
-    fn write64_exactly_fills_report() {
-        let report = payload(WRITE64_FLASH, &[V003_FLASH_BASE, FLASH_STATR], &[0x5a; 64])
-            .expect("valid write64 payload");
+    fn load64_and_start_reports() {
+        // The stubs read their args at a0 + 4 + their length (`addi a4, a0, ...`).
+        let report = payload(LOAD64, &[V003_FLASH_BASE, FLASH_STATR], &[0x5a; 64])
+            .expect("valid load64 payload");
         assert_eq!(report[0], 0xaa);
-        assert_eq!(&report[52..56], &V003_FLASH_BASE.to_le_bytes());
-        assert_eq!(&report[56..60], &FLASH_STATR.to_le_bytes());
-        assert_eq!(&report[60..124], &[0x5a; 64]);
+        assert_eq!(LOAD64[..4], [0x13, 0x07, 0xc5, 0x02]); // addi a4, a0, 44
+        assert_eq!(&report[44..48], &V003_FLASH_BASE.to_le_bytes());
+        assert_eq!(&report[48..52], &FLASH_STATR.to_le_bytes());
+        assert_eq!(&report[52..116], &[0x5a; 64]);
         assert_eq!(&report[124..128], &[0xcd, 0xab, 0x34, 0x12]);
+        let start = payload(START, &[V003_FLASH_BASE, FLASH_STATR], &[]).expect("start payload");
+        assert_eq!(START[..4], [0x13, 0x07, 0x05, 0x02]); // addi a4, a0, 32
+        assert_eq!(&start[32..36], &V003_FLASH_BASE.to_le_bytes());
     }
 
     #[test]
