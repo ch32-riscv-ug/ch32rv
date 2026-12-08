@@ -676,7 +676,7 @@ BOOT 領域へソフトリセットして、同じ位置に `1209:b803` / `1209:
 出す。アプリの USB ノードを開くので、Linux では udev の規則(`doctor --emit-udev`。DFU run-time interface を持つ device に、
 VID:PID ではなく、クラス `fe` で名前 `CH32RV` の interface を持つ device だけに `uaccess` を付ける。DFU run-time のクラスだけでは他社の機器(キーボード・ドック・セキュリティキーなど)にも当たり、その生の USB を渡してしまうので名前まで見る。interface は device の `bind` の event から sysfs にあるので `add` 以外の event で当てる)が要り、開けなければ
 その旨と規則の入れ方を出して RESET の案内に移る。DFU run-time の無いスケッチ(HID シリアルだけのものも)は入れられないので、
-RESET の案内になる(0.52.0 までの HID シリアルの CMD 'B' は、ArduinoCore-CH32RV が DFU runtime に置き換えたので送らない)。
+RESET の案内になる(その位置に機器が居れば、`the application at <位置> has no DFU run-time interface named CH32RV` と理由を先に 1 行出す)(0.52.0 までの HID シリアルの CMD 'B' は、ArduinoCore-CH32RV が DFU runtime に置き換えたので送らない)。
 
 **任意 VID/PID 指定**: bootloader 系は vendor/build ごとに USB VID:PID が異なる(rv003usb/b003fun 系は既定 `0x1209:0xb003` だが、**UIAPduino は `0x1209:0xb803`** = ボードごとに変わる)。minichlink は PID をソースに **ハードコード**しており、UIAPduino に書くには PID を書き換えて **リビルドが必要**だった(参照: <https://qiita.com/tomorrow56/items/6cae8ddc7470cb64ad7d>)。ch32rv は同じ轍を踏まない:
 

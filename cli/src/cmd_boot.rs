@@ -353,6 +353,22 @@ fn open_waiting(
                     "sent the application DFU_DETACH; waiting for its HID bootloader ({id}) ..."
                 );
             } else {
+                // en: An application is at the position but could not be asked: say why, so the
+                // RESET hint that follows is not a mystery ([core]: a sketch with no DFU runtime).
+                // ja: その位置にアプリが居るのに頼めない: 理由を言う(続く RESET の案内が唐突にならない
+                // ように。[core] の指摘: DFU runtime の無いスケッチ)。
+                if let Some(t) = topology
+                    && !ch32rv_usb::replay::active()
+                    && ch32rv_usb::enumerate().is_ok_and(|v| {
+                        let here: Vec<_> = v.iter().filter(|d| d.topology() == t).collect();
+                        !here.is_empty() && !here.iter().any(|d| crate::cmd_isp::is_soft_usb_app(d))
+                    })
+                {
+                    eprintln!(
+                        "the application at {t} has no DFU run-time interface named CH32RV, \
+                         so it cannot be sent to its bootloader"
+                    );
+                }
                 eprintln!(
                     "waiting up to {} s for the HID bootloader ({id}) ...",
                     wait.as_secs()
