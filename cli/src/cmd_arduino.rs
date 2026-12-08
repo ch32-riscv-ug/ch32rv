@@ -619,7 +619,7 @@ fn hid_ports() -> Vec<Value> {
             "address": format!("{}{topology}", crate::cmd_boot::HID_SCHEME),
             "label": label,
             "protocol": "ch32rv-hid",
-            "protocolLabel": "CH32RV software USB (rv003usb HID bootloader)",
+            "protocolLabel": "CH32RV software USB (rv003usb)",
             "hardwareId": topology,
             "properties": {
                 "vid": format!("0x{vid:04x}"),

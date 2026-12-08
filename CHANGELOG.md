@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- (EN) Fix: the IDE port kind of `ch32rv-hid://` read `CH32RV software USB (rv003usb HID bootloader)` also while the sketch (the application) was running there; it is now `CH32RV software USB (rv003usb)`, true in either mode (each port's label still says which). Found by [core] on Windows.
+- (JA) 修正: `ch32rv-hid://` の IDE の口の種類が、スケッチ(アプリ)が動いている間も `CH32RV software USB (rv003usb HID bootloader)` と出ていた。どちらの間にも当てはまる `CH32RV software USB (rv003usb)` にした(どちらかは各 port の label が言う)。[core] が Windows で見つけた。
+
 ## 0.53.0 - 2026-12-08
 
 - (EN) Fix: `monitor --source hid --port ch32rv-hid://<position>` (the address `monitor list` prints) always failed with `no HID device at ...`: the address was looked for as a hidapi path. It now names the HID serial at that USB position, as does `topology:<position>`. The IDE's monitor was not affected.
