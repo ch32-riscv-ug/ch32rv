@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.52.0 - 2026-12-08
+
 - (EN) Dependencies updated: `if-addrs` 0.15 -> 0.16, and the semver-compatible patch releases (`serde_json` 1.0.157, `ctrlc` 3.5.4, `cc` 1.13.0, `memchr` 2.8.4, `fs4` 1.1.1, `anstream` / `anstyle*`, `block-buffer`, `colorchoice`, `find-msvc-tools`). `windows-sys` 0.61 -> 0.101 for ch32rv's own Windows FFI (`ch32rv-usb-wch-win`): built and linted for Windows unchanged, not run on Windows here.
 - (JA) 依存を更新した: `if-addrs` 0.15 → 0.16 と、互換のある patch 版(`serde_json` 1.0.157、`ctrlc` 3.5.4、`cc` 1.13.0、`memchr` 2.8.4、`fs4` 1.1.1、`anstream` / `anstyle*`、`block-buffer`、`colorchoice`、`find-msvc-tools`)。ch32rv 自身の Windows の FFI(`ch32rv-usb-wch-win`)の `windows-sys` を 0.61 → 0.101(コードを変えずに Windows 向けのビルドと clippy が通った。ここでは Windows で走らせていない)。
 - (EN) The device DB knows CH32V006F8U6 (ch32-device-data@200cb9b; the name WeAct's board is sold under, the same device_id 0x00620600 as CH32V006F8U7). A chip with that id now resolves to the family with both as candidates (`--chip CH32V006F8U6` names it), as CH32V006E8R6 / E8R7 do; both have 62 KiB, so writes are as before.
