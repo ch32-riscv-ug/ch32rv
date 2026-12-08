@@ -341,6 +341,12 @@ impl HidBoot {
             return Err(HidBootError::NotFound(vid, pid));
         }
 
+        #[cfg(target_os = "linux")]
+        if let Some(t) = topology
+            && let Some(opened) = Self::open_linux_at(ids, t)
+        {
+            return opened;
+        }
         let api = HidApi::new().map_err(|e| HidBootError::Init(e.to_string()))?;
         // en: The interfaces at `topology`: the OS's own link from a HID interface to its USB
         // device (Linux sysfs, Windows devnode parents; `ch32rv_usb::device_of_hid`), any VID:PID,
@@ -395,19 +401,94 @@ impl HidBoot {
             let device = api
                 .open_path(info.path())
                 .map_err(|e| HidBootError::Transfer(e.to_string()))?;
-            let boot = Self {
-                device: HidBackend::Device(device),
-                vid,
-                pid,
-                short: std::cell::Cell::new(true),
-            };
-            if !boot.settle_report_length()? {
-                boot.commit(&payload(HALT_WAIT, &[], &[])?, false)?;
-            }
-            return Ok(boot);
+            return Self::start(device, vid, pid);
         }
         let (vid, pid) = usb_id.unwrap_or(DEFAULT_HID_IDS[0]);
         Err(HidBootError::NotFound(vid, pid))
+    }
+
+    /// en: Linux, a position named: the USB device there from sysfs, with no HID enumeration (a
+    /// few hundred milliseconds on a bench of HID devices, each time round while a bootloader is
+    /// awaited after DFU_DETACH; its hidraw node was there 0.7 s before it was found). Nothing
+    /// there, or no hidraw node under it yet: not there (`NotAt`). A known bootloader ID with a
+    /// hidraw node: opened by its node. Anything else (an ID only the report descriptor tells):
+    /// `None`, for the enumeration.
+    /// ja: Linux で位置の指定があるとき、HID を列挙せずに sysfs で見る(列挙は 1 回数百 ms。DFU_DETACH
+    /// の後に待つ間、毎回かかり、hidraw ができてから 0.7 s 後に見つけていた)。何も無い・hidraw が
+    /// まだ無ければ NotAt、既知の ID なら hidraw を直接開く。それ以外は列挙に任せる(`None`)。
+    #[cfg(target_os = "linux")]
+    fn open_linux_at(ids: &[(u16, u16)], topology: &str) -> Option<Result<Self, HidBootError>> {
+        let dir = std::path::Path::new("/sys/bus/usb/devices").join(topology);
+        let read = |name: &str| {
+            std::fs::read_to_string(dir.join(name))
+                .ok()
+                .map(|v| v.trim().to_owned())
+        };
+        let not_at = || Some(Err(HidBootError::NotAt(topology.to_owned())));
+        let hex = |name: &str| read(name).and_then(|v| u16::from_str_radix(&v, 16).ok());
+        let (Some(vid), Some(pid)) = (hex("idVendor"), hex("idProduct")) else {
+            return not_at();
+        };
+        // <topology>/<topology>:<cfg>.<itf>/<hid device>/hidraw/hidrawN
+        let node = std::fs::read_dir(&dir)
+            .ok()?
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(&format!("{topology}:"))
+            })
+            .flat_map(|itf| {
+                std::fs::read_dir(itf.path())
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+            })
+            .flat_map(|hid| {
+                std::fs::read_dir(hid.path().join("hidraw"))
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+            })
+            .map(|n| n.file_name().to_string_lossy().into_owned())
+            .find(|n| n.starts_with("hidraw"));
+        let Some(node) = node else {
+            return not_at();
+        };
+        if !ids.contains(&(vid, pid)) {
+            return None;
+        }
+        let path = format!("/dev/{node}");
+        ch32rv_usb::capture::record_hid_device(
+            vid,
+            pid,
+            read("serial").as_deref(),
+            &path,
+            read("product").as_deref(),
+        );
+        let opened = (|| {
+            let api = HidApi::new().map_err(|e| HidBootError::Init(e.to_string()))?;
+            let c = std::ffi::CString::new(path.clone()).map_err(|_| HidBootError::Payload)?;
+            let device = api
+                .open_path(&c)
+                .map_err(|e| HidBootError::Transfer(e.to_string()))?;
+            Self::start(device, vid, pid)
+        })();
+        Some(opened)
+    }
+
+    /// The bootloader opened: told how long a report it takes, and halted waiting (HALT_WAIT).
+    fn start(device: HidDevice, vid: u16, pid: u16) -> Result<Self, HidBootError> {
+        let boot = Self {
+            device: HidBackend::Device(device),
+            vid,
+            pid,
+            short: std::cell::Cell::new(true),
+        };
+        if !boot.settle_report_length()? {
+            boot.commit(&payload(HALT_WAIT, &[], &[])?, false)?;
+        }
+        Ok(boot)
     }
 
     pub fn flash(&self, image: &[u8], run: bool) -> Result<FlashReport, HidBootError> {

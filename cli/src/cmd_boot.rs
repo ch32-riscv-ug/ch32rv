@@ -380,7 +380,14 @@ fn open_waiting(
             }
         }
         countdown.tick();
-        std::thread::sleep(Duration::from_millis(200));
+        // en: Closer while an asked application's bootloader is due (it shows up in under a
+        // second, and on Linux a look at the position is a few sysfs reads).
+        // ja: 頼んだ bootloader を待つ間は細かく(1 秒足らずで出る。Linux では位置を見るのは sysfs だけ)。
+        std::thread::sleep(Duration::from_millis(if asked_at.is_some() {
+            50
+        } else {
+            200
+        }));
     }
 }
 
