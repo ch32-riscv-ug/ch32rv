@@ -332,8 +332,9 @@ impl HidBoot {
                     pid: recorded.pid,
                     short: std::cell::Cell::new(true),
                 };
-                boot.settle_report_length()?;
-                boot.commit(&payload(HALT_WAIT, &[], &[])?, false)?;
+                if !boot.settle_report_length()? {
+                    boot.commit(&payload(HALT_WAIT, &[], &[])?, false)?;
+                }
                 return Ok(boot);
             }
             let (vid, pid) = usb_id.unwrap_or(DEFAULT_HID_IDS[0]);
@@ -400,8 +401,9 @@ impl HidBoot {
                 pid,
                 short: std::cell::Cell::new(true),
             };
-            boot.settle_report_length()?;
-            boot.commit(&payload(HALT_WAIT, &[], &[])?, false)?;
+            if !boot.settle_report_length()? {
+                boot.commit(&payload(HALT_WAIT, &[], &[])?, false)?;
+            }
             return Ok(boot);
         }
         let (vid, pid) = usb_id.unwrap_or(DEFAULT_HID_IDS[0]);
@@ -641,25 +643,50 @@ impl HidBoot {
         Ok(())
     }
 
-    /// en: Whether this bootloader takes a report cut at its end marker: HALT_WAIT sent so, up to
-    /// three times. rv003usb's own (1209:b003, 7f78d7b) does; the UIAPduino's (1209:b803) refused
-    /// every one with EPROTO and is sent whole 128-byte reports, as before. A random miss (about 1
-    /// in 7 on the bench's CH32V006) three times running is rare and only costs the speed.
-    /// ja: 終わりの印で切った報告を受けるか。HALT_WAIT を切って 3 回まで送って決める。rv003usb の
-    /// もの(b003)は受け、UIAPduino のもの(b803)は毎回 EPROTO で断ったので、今までどおり 128 byte。
-    fn settle_report_length(&self) -> Result<(), HidBootError> {
+    /// en: Whether this bootloader takes a report cut at its end marker, found by sending HALT_WAIT
+    /// so (up to three times) and seeing it run; then HALT_WAIT has been done (`true`). rv003usb's
+    /// own (1209:b003, 7f78d7b) does. The UIAPduino's (1209:b803) refused every cut report with
+    /// EPROTO on Linux, and looks for the marker only in the last 4 bytes: Windows' hidapi pads a
+    /// feature report to its full length, so there the SET goes through but nothing runs. It is
+    /// sent whole 128-byte reports, as before. A random miss (about 1 in 7 on the bench's
+    /// CH32V006) three times running is rare and only costs the speed.
+    /// ja: 終わりの印で切った報告を受けるか。HALT_WAIT を切って 3 回まで送り、走ったかで決める(走れば
+    /// HALT_WAIT は済み)。rv003usb のもの(b003)は受ける。UIAPduino のもの(b803)は Linux では毎回
+    /// EPROTO で断り、印も最後の 4 byte しか見ない(Windows の hidapi は 128 byte に詰めて送るので、
+    /// SET は通るが何も走らない)。そちらには今までどおり 128 byte で送る。
+    fn settle_report_length(&self) -> Result<bool, HidBootError> {
         let report = payload(HALT_WAIT, &[], &[])?;
         for _ in 0..3 {
             if self
                 .send_feature_report(&report.bytes[..report.len])
                 .is_ok()
             {
-                return Ok(());
+                if self.answer(20)?.is_some() {
+                    return Ok(true);
+                }
+                break;
             }
             thread::sleep(Duration::from_millis(2));
         }
         self.short.set(false);
-        Ok(())
+        Ok(false)
+    }
+
+    /// en: The bootloader's answer once the command has run (its first word -1), asked up to
+    /// `tries` times; `None` if it never came.
+    /// ja: 命令が走った後の答え(先頭の word が -1)。`tries` 回まで聞く。来なければ `None`。
+    fn answer(&self, tries: usize) -> Result<Option<[u8; REPORT_SIZE]>, HidBootError> {
+        let mut response = [0; REPORT_SIZE];
+        for _ in 0..tries {
+            response.fill(0);
+            response[0] = REPORT_ID;
+            match self.get_feature_report(&mut response) {
+                Ok(n) if n > 1 && response[1] == 0xff => return Ok(Some(response)),
+                Ok(_) => thread::sleep(Duration::from_millis(1)),
+                Err(_) => thread::sleep(Duration::from_millis(5)),
+            }
+        }
+        Ok(None)
     }
 
     fn commit(&self, report: &Report, no_reply: bool) -> Result<[u8; REPORT_SIZE], HidBootError> {
@@ -690,17 +717,7 @@ impl HidBoot {
             return Ok([0; REPORT_SIZE]);
         }
 
-        let mut response = [0; REPORT_SIZE];
-        for _ in 0..=200 {
-            response.fill(0);
-            response[0] = REPORT_ID;
-            match self.get_feature_report(&mut response) {
-                Ok(n) if n > 1 && response[1] == 0xff => return Ok(response),
-                Ok(_) => thread::sleep(Duration::from_millis(1)),
-                Err(_) => thread::sleep(Duration::from_millis(5)),
-            }
-        }
-        Err(HidBootError::Timeout)
+        self.answer(201)?.ok_or(HidBootError::Timeout)
     }
 
     fn send_feature_report(&self, report: &[u8]) -> Result<(), String> {
