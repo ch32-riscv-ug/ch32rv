@@ -167,6 +167,36 @@ const START: &[u8] = &[
     0x06, 0x04, 0xd4, 0xc3, 0xfd, 0x56, 0x14, 0xc1, 0x82, 0x80, 0x01, 0x00,
 ];
 
+/// en: `stubs/crc32.S`: the CRC-32 (IEEE, zlib's) of each of a number of pages, written over its
+/// args, one word a page (assembled as [`LOAD64`], with LLVM 21's clang / ld.lld / llvm-objcopy
+/// from the ArduinoCore-CH32RV toolchain, `-Ttext 0 --image-base 0`; it gives LOAD64's bytes too).
+/// ja: `stubs/crc32.S`。ページごとの CRC-32 を、引数の上に 1 ページ 1 word で書く。
+const CRC32: &[u8] = &[
+    0x41, 0x11, 0x22, 0xc0, 0x26, 0xc2, 0x06, 0xc4, 0x13, 0x07, 0x85, 0x06, 0x0c, 0x43, 0x50, 0x43,
+    0x32, 0xc6, 0x14, 0x47, 0x37, 0x84, 0xb8, 0xed, 0x13, 0x04, 0x04, 0x32, 0xfd, 0x57, 0x32, 0x46,
+    0x2e, 0x96, 0x03, 0xa3, 0x05, 0x00, 0xb3, 0xc7, 0x67, 0x00, 0x93, 0x04, 0x00, 0x02, 0x13, 0xf3,
+    0x17, 0x00, 0x33, 0x03, 0x60, 0x40, 0x33, 0x73, 0x83, 0x00, 0x85, 0x83, 0xb3, 0xc7, 0x67, 0x00,
+    0xfd, 0x14, 0xf5, 0xf4, 0x91, 0x05, 0xe3, 0x9e, 0xc5, 0xfc, 0x93, 0xc7, 0xf7, 0xff, 0x1c, 0xc3,
+    0x11, 0x07, 0xfd, 0x16, 0xe1, 0xf6, 0x02, 0x44, 0x92, 0x44, 0x22, 0x43, 0x41, 0x01, 0xfd, 0x56,
+    0x14, 0xc1, 0x02, 0x83,
+];
+
+/// The pages one [`CRC32`] exchange covers: its CRCs, from its args to the end of the report.
+const CRC_PAGES: usize = (REPORT_SIZE - 4 - CRC32.len()) / 4;
+
+/// en: CRC-32 (IEEE, reflected 0xEDB88320, as zlib's `crc32`), the one [`CRC32`] takes on the part.
+/// ja: 石の上の [`CRC32`] と同じ CRC-32。
+fn crc32(data: &[u8]) -> u32 {
+    let mut crc = u32::MAX;
+    for &b in data {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            crc = (crc >> 1) ^ (0xedb8_8320 & (crc & 1).wrapping_neg());
+        }
+    }
+    !crc
+}
+
 const RUN_APP: &[u8] = &[
     0xb7, 0xf5, 0xff, 0x1f, 0x93, 0x87, 0xc5, 0x77, 0x03, 0xa7, 0x07, 0x00, 0x13, 0x57, 0x07, 0x01,
     0x83, 0x96, 0x07, 0x00, 0x93, 0xc7, 0xc6, 0x77, 0x63, 0x16, 0xf7, 0x00, 0x33, 0x87, 0xb6, 0x00,
@@ -265,6 +295,8 @@ pub struct HidBoot {
     device: HidBackend,
     vid: u16,
     pid: u16,
+    /// Whether this bootloader takes a report cut at its end marker ([`Report`]).
+    short: std::cell::Cell<bool>,
 }
 
 enum HidBackend {
@@ -298,7 +330,9 @@ impl HidBoot {
                     device: HidBackend::Replay,
                     vid: recorded.vid,
                     pid: recorded.pid,
+                    short: std::cell::Cell::new(true),
                 };
+                boot.settle_report_length()?;
                 boot.commit(&payload(HALT_WAIT, &[], &[])?, false)?;
                 return Ok(boot);
             }
@@ -364,7 +398,9 @@ impl HidBoot {
                 device: HidBackend::Device(device),
                 vid,
                 pid,
+                short: std::cell::Cell::new(true),
             };
+            boot.settle_report_length()?;
             boot.commit(&payload(HALT_WAIT, &[], &[])?, false)?;
             return Ok(boot);
         }
@@ -403,12 +439,16 @@ impl HidBoot {
         padded[..image.len()].copy_from_slice(image);
         self.unlock_flash()?;
 
-        // en: Page by page: a page that differs is erased once and written 64 bytes at a time,
-        // then read back whole. On a CH32V00x the page erase takes 256 bytes; erasing before each
-        // 64-byte write (as for the V003's 64-byte pages) took the quarters already written, and
-        // each was checked right after its own write, so the write said "verified" with three
-        // quarters of every page left blank.
-        // ja: ページごと。違えば 1 回だけ消し、64 byte ずつ書いてからページ全体を読み戻す。V00x の
+        // en: Page by page: the part's CRC-32 of each page ([`CRC32`], up to [`CRC_PAGES`] pages an
+        // exchange) against the image's; a page that differs is erased once and written 64 bytes at
+        // a time, then checked by its CRC again. Before, every page was read back whole, 64 bytes an
+        // exchange, before and after (4 exchanges a 256-byte page, most of a rewrite's time). On a
+        // CH32V00x the page erase takes 256 bytes; erasing before each 64-byte write (as for the
+        // V003's 64-byte pages) took the quarters already written, and each was checked right after
+        // its own write, so the write said "verified" with three quarters of every page left blank.
+        // ja: ページごと。石の上で取ったページの CRC-32(1 回で CRC_PAGES ページまで)を image のものと
+        // 比べ、違えば 1 回だけ消して 64 byte ずつ書き、もう一度 CRC で確かめる。以前は前後ともページ
+        // 全体を 64 byte ずつ読み戻していた(256 byte のページで 4 往復。書き直しの時間の大半)。V00x の
         // ページ消去は 256 byte で、64 byte ごとに消していた(V003 の形)ために書いた分が消え、書いた
         // 直後の照合では一致したので、3/4 が空のまま verified と出ていた。
         let mut pages_written = 0;
@@ -416,15 +456,20 @@ impl HidBoot {
         // The quiet wait after each page erase / program, on every part (see FLASH_BUSY_QUIET).
         let quiet = FLASH_BUSY_QUIET;
         let total = padded_len / page;
+        let mut crcs: Vec<u32> = Vec::new();
         for p in 0..total {
             let start = p * page;
             let expected = &padded[start..start + page];
+            let want = crc32(expected);
             let addr = V003_FLASH_BASE + start as u32;
-            if self.read_page(addr, page)? != expected {
-                // en: A page that reads back wrong is erased and written again, twice at most
-                // (a CH32V006 behind rv003usb's bootloader: 2 pages in 9 writes of 11 KB came back
+            if p % CRC_PAGES == 0 {
+                crcs = self.page_crcs(addr, page, CRC_PAGES.min(total - p))?;
+            }
+            if crcs[p % CRC_PAGES] != want {
+                // en: A page that checks wrong is erased and written again, twice at most (a
+                // CH32V006 behind rv003usb's bootloader: 2 pages in 9 writes of 11 KB came back
                 // wrong once, then right).
-                // ja: 読み戻しが違うページは消して書き直す(2 回まで)。
+                // ja: 確かめて違うページは消して書き直す(2 回まで)。
                 let mut ok = false;
                 for attempt in 0..3 {
                     if attempt > 0 {
@@ -434,7 +479,7 @@ impl HidBoot {
                     if expected.iter().any(|&b| b != 0xff) {
                         self.program_page(addr, expected, quiet)?;
                     }
-                    if self.read_page(addr, page)? == expected {
+                    if self.page_crcs(addr, page, 1)?[0] == want {
                         ok = true;
                         break;
                     }
@@ -502,13 +547,23 @@ impl HidBoot {
         V003_TARGET
     }
 
-    /// Read `len` bytes (a multiple of 64) at `addr`.
-    fn read_page(&self, addr: u32, len: usize) -> Result<Vec<u8>, HidBootError> {
-        let mut out = Vec::with_capacity(len);
-        for k in 0..len / SECTOR_SIZE {
-            out.extend(self.read64(addr + (k * SECTOR_SIZE) as u32)?);
-        }
-        Ok(out)
+    /// en: The part's CRC-32 of `pages` (at most [`CRC_PAGES`]) pages of `len` bytes from `addr`.
+    /// ja: `addr` からの `pages` ページ(`len` byte ずつ)の、石の上で取った CRC-32。
+    fn page_crcs(&self, addr: u32, len: usize, pages: usize) -> Result<Vec<u32>, HidBootError> {
+        let args = [addr, len as u32, pages as u32];
+        let response = self.commit(&payload(CRC32, &args, &[])?, false)?;
+        let at = 4 + CRC32.len();
+        Ok((0..pages)
+            .map(|k| {
+                let o = at + 4 * k;
+                u32::from_le_bytes([
+                    response[o],
+                    response[o + 1],
+                    response[o + 2],
+                    response[o + 3],
+                ])
+            })
+            .collect())
     }
 
     /// Fast page erase of the page at `addr`.
@@ -586,19 +641,38 @@ impl HidBoot {
         Ok(())
     }
 
-    fn read64(&self, addr: u32) -> Result<Vec<u8>, HidBootError> {
-        let response = self.commit(&payload(WORD_READ, &[addr, 64], &[])?, false)?;
-        Ok(response[60..124].to_vec())
+    /// en: Whether this bootloader takes a report cut at its end marker: HALT_WAIT sent so, up to
+    /// three times. rv003usb's own (1209:b003, 7f78d7b) does; the UIAPduino's (1209:b803) refused
+    /// every one with EPROTO and is sent whole 128-byte reports, as before. A random miss (about 1
+    /// in 7 on the bench's CH32V006) three times running is rare and only costs the speed.
+    /// ja: 終わりの印で切った報告を受けるか。HALT_WAIT を切って 3 回まで送って決める。rv003usb の
+    /// もの(b003)は受け、UIAPduino のもの(b803)は毎回 EPROTO で断ったので、今までどおり 128 byte。
+    fn settle_report_length(&self) -> Result<(), HidBootError> {
+        let report = payload(HALT_WAIT, &[], &[])?;
+        for _ in 0..3 {
+            if self
+                .send_feature_report(&report.bytes[..report.len])
+                .is_ok()
+            {
+                return Ok(());
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        self.short.set(false);
+        Ok(())
     }
 
-    fn commit(
-        &self,
-        report: &[u8; REPORT_SIZE],
-        no_reply: bool,
-    ) -> Result<[u8; REPORT_SIZE], HidBootError> {
+    fn commit(&self, report: &Report, no_reply: bool) -> Result<[u8; REPORT_SIZE], HidBootError> {
+        let whole;
+        let wire: &[u8] = if self.short.get() {
+            &report.bytes[..report.len]
+        } else {
+            whole = report.whole();
+            &whole
+        };
         let mut last_error = None;
         for _ in 0..=10 {
-            match self.send_feature_report(report) {
+            match self.send_feature_report(wire) {
                 Ok(()) => {
                     last_error = None;
                     break;
@@ -671,7 +745,49 @@ impl HidBoot {
     }
 }
 
-fn payload(stub: &[u8], words: &[u32], data: &[u8]) -> Result<[u8; REPORT_SIZE], HidBootError> {
+/// en: A command report and how much of it goes on the wire: up to and including the end marker
+/// (`0x1234abcd`), which the bootloader looks for in the last 4 bytes of each 8-byte packet and
+/// runs the command on (rv003usb `usb_handle_user_data`), so the zeros after it need not be sent.
+/// A short report is fewer packets for rv003usb's software USB to receive: on a CH32V006 behind
+/// the bench's hubs about a quarter of the 128-byte SET_REPORTs came back EPIPE and were sent again
+/// (Windows: 1 in 784). Windows' hidapi pads a feature report to its full length anyway; the marker
+/// ends it there as before.
+/// ja: 命令の報告と、そのうち送る長さ(終わりの印 `0x1234abcd` まで)。bootloader は 8 byte の
+/// パケットごとに後ろ 4 byte の印を見て命令を走らせるので、その後の 0 は送らなくてよい。
+struct Report {
+    bytes: [u8; REPORT_SIZE],
+    len: usize,
+}
+
+impl Report {
+    /// en: The whole 128-byte report with the marker in its last 4 bytes, the one place the
+    /// UIAPduino's bootloader (1209:b803) looks for it.
+    /// ja: 128 byte 全体で、印を最後の 4 byte に(UIAPduino の bootloader はそこしか見ない)。
+    fn whole(&self) -> [u8; REPORT_SIZE] {
+        let mut b = self.bytes;
+        if self.len < REPORT_SIZE {
+            b[self.len - 4..self.len].fill(0);
+            b[REPORT_SIZE - 4..].copy_from_slice(&0x1234_abcd_u32.to_le_bytes());
+        }
+        b
+    }
+}
+
+impl std::ops::Index<std::ops::Range<usize>> for Report {
+    type Output = [u8];
+    fn index(&self, r: std::ops::Range<usize>) -> &[u8] {
+        &self.bytes[r]
+    }
+}
+
+impl std::ops::Index<usize> for Report {
+    type Output = u8;
+    fn index(&self, i: usize) -> &u8 {
+        &self.bytes[i]
+    }
+}
+
+fn payload(stub: &[u8], words: &[u32], data: &[u8]) -> Result<Report, HidBootError> {
     let used = 4 + stub.len() + words.len() * 4 + data.len();
     if used > REPORT_SIZE - 4 {
         return Err(HidBootError::Payload);
@@ -686,8 +802,13 @@ fn payload(stub: &[u8], words: &[u32], data: &[u8]) -> Result<[u8; REPORT_SIZE],
         cursor += 4;
     }
     report[cursor..cursor + data.len()].copy_from_slice(data);
-    report[REPORT_SIZE - 4..].copy_from_slice(&0x1234_abcd_u32.to_le_bytes());
-    Ok(report)
+    // The marker in the second half of the first 8-byte packet that has room for it.
+    let marker = (used + 3) / 8 * 8 + 4;
+    report[marker..marker + 4].copy_from_slice(&0x1234_abcd_u32.to_le_bytes());
+    Ok(Report {
+        bytes: report,
+        len: marker + 4,
+    })
 }
 
 #[cfg(test)]
@@ -762,6 +883,36 @@ mod tests {
         let start = payload(START, &[V003_FLASH_BASE, FLASH_STATR], &[]).expect("start payload");
         assert_eq!(START[..4], [0x13, 0x07, 0x05, 0x02]); // addi a4, a0, 32
         assert_eq!(&start[32..36], &V003_FLASH_BASE.to_le_bytes());
+    }
+
+    #[test]
+    fn crc32_is_zlibs() {
+        assert_eq!(crc32(b"123456789"), 0xcbf4_3926);
+        assert_eq!(crc32(&[0xff; 256]), 0xfea8_a821); // zlib.crc32(b"\xff" * 256)
+        // The stub's args start right after it, and its CRCs fill the report from there.
+        assert_eq!(4 + CRC32.len(), 104);
+        assert_eq!(CRC_PAGES, 6);
+    }
+
+    #[test]
+    fn report_ends_at_its_marker() {
+        // The marker sits in the second half of the first 8-byte packet with room for it, and the
+        // report goes on the wire up to it: a word read is 64 bytes, LOAD64 all 128.
+        let read = payload(WORD_READ, &[FLASH_STATR, 4], &[]).expect("word read");
+        assert_eq!(read.len, 64);
+        assert_eq!(&read[60..64], &[0xcd, 0xab, 0x34, 0x12]);
+        let write = payload(WORD_WRITE, &[FLASH_CTLR, 4], &[0; 4]).expect("word write");
+        assert_eq!(write.len, 72);
+        assert_eq!(&write[68..72], &[0xcd, 0xab, 0x34, 0x12]);
+        let start = payload(START, &[V003_FLASH_BASE, FLASH_STATR], &[]).expect("start");
+        assert_eq!(start.len, 48);
+        let load = payload(LOAD64, &[V003_FLASH_BASE, FLASH_STATR, 0], &[0; 64]).expect("load64");
+        assert_eq!(load.len, 128);
+        let halt = payload(HALT_WAIT, &[], &[]).expect("halt");
+        assert_eq!(
+            (halt.len, &halt[20..24]),
+            (24, &[0xcd, 0xab, 0x34, 0x12][..])
+        );
     }
 
     #[test]

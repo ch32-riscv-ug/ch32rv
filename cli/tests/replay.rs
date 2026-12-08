@@ -234,6 +234,38 @@ fn hid_boot_flash_replays() {
     );
 }
 
+/// en: rv003usb's own bootloader (1209:b003) on a CH32V006, the image already there: reports cut at
+/// their end marker, and each page told by the part's CRC-32 (`stubs/crc32.S`), none written.
+/// ja: CH32V006 の rv003usb の bootloader で、既に入っている image: 印で切った報告と、石の上の
+/// CRC-32 で全ページ一致(書かない)。
+#[test]
+fn hid_boot_flash_v006_checks_pages_by_crc() {
+    let out = Command::new(bin())
+        .args([
+            "boot",
+            "hid",
+            "flash",
+            &input("softusb-echo-ch32v006.bin"),
+            "--replay",
+            &fixture("hid-flash-v006.ndjson"),
+            "--progress",
+            "none",
+        ])
+        .output()
+        .expect("run ch32rv");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "exit failure; stderr: {stderr}");
+    assert!(
+        stdout.contains("0 page(s) of 256 B changed"),
+        "stdout: {stdout}"
+    );
+    assert!(
+        !stderr.contains("diverged"),
+        "unexpected divergence: {stderr}"
+    );
+}
+
 #[test]
 fn read_replays() {
     let out = Command::new(bin())
