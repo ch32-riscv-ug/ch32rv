@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.53.0 - 2026-12-08
+
 - (EN) Fix: `monitor --source hid --port ch32rv-hid://<position>` (the address `monitor list` prints) always failed with `no HID device at ...`: the address was looked for as a hidapi path. It now names the HID serial at that USB position, as does `topology:<position>`. The IDE's monitor was not affected.
 - (JA) 修正: `monitor --source hid --port ch32rv-hid://<位置>`(`monitor list` の出す住所)が必ず `no HID device at ...` で失敗していた。住所を hidapi のパスとして探していた。今はその USB の位置の HID シリアルを開く(`topology:<位置>` も)。IDE の monitor には影響していなかった。
 - (EN) A sketch on a software USB with a DFU run-time interface named `CH32RV` (ArduinoCore-CH32RV's CH32RVSoftUsbDevice; told by its low speed) is one IDE port, `ch32rv-hid://<position>`, labelled by its product name; it is no longer also listed as `ch32rv-app://`, whose upload sent DFU_DETACH and then waited in vain for the factory ISP (exit 10) while the board's HID bootloader had come up. Uploading through `ch32rv-hid://` (`boot hid flash`) enters the bootloader with DFU_DETACH, so a sketch with no HID serial (a keyboard only) is written with no button; with no DFU run-time interface the RESET hint stays, after a line saying the application at that position has none. `isp flash` given such an application writes through its HID bootloader instead (`boot hid flash`), and other `isp` commands that see a HID bootloader come up after DFU_DETACH stop at once (exit 24) naming `boot hid flash`.
