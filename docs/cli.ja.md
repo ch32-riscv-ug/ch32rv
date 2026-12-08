@@ -501,6 +501,7 @@ ch32rv monitor sdi <on|off>
   interface をカーネルから外して class の制御要求で送る(USB ノードの権限は要る)。終わると戻す: この経路では Ctrl-C /
   SIGTERM もループを終えるだけにして、戻してから exit 0 で終わる(プロセスが殺されると hidraw が無いまま残り、挿し直す
   まで次の monitor が見つけられない)。stdin は device へ。
+  `--port` で機器を決め打ちできる: `ch32rv-hid://<位置>`(`monitor list` と IDE の port の住所)か `topology:<位置>` はその USB の位置の HID シリアル、`VID:PID`、hidapi の示すパス(`/dev/hidraw3` など)。0.52.0 までは `ch32rv-hid://` も hidapi のパスとして探し、必ず見つからなかった([core] の報告。IDE の monitor は位置で開くので出ていた)。
   `CH32RV_HID_STATS` で poll と失敗の数・一番遅かった SET / GET・50 ms 以上かかった回数、`CH32RV_HID_TRACE` で SET / GET ごとの開始時刻(開いてからの ms)・所要時間・フレーム(失敗なら OS のエラーの文)を stderr に出す。実測(2026-12-02、UIAPduino、
   ArduinoCore-CH32RV の SoftUsbEcho、ハブの TT の先): 20000 byte の往復が、USB ノード経由で 8 回とも一致・片方向
   10.2〜15.1 KB/s、hidraw 経由(udev の規則を入れた後)で 5 回とも一致・9.7〜13.8 KB/s(ArduinoCore-CH32RV の pyusb の

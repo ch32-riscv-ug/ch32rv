@@ -33,11 +33,22 @@ pub fn monitor(cli: &Cli, args: &MonitorArgs) -> ExitCode {
         Some(MonitorCmd::Sdi { state }) => return sdi_toggle(cli, *state),
         None => {}
     }
-    // en: The board's own USB, not a probe: --port names the device (VID:PID or a HID path).
-    // ja: probe ではなく board 自身の USB。--port で機器を決め打ち(VID:PID か HID のパス)。
+    // en: The board's own USB, not a probe: --port names the device (its position as the IDE's
+    // port gives it, VID:PID, or a HID path). ja: probe ではなく board 自身の USB。--port で機器を
+    // 決め打ち(IDE の port の位置、VID:PID か HID のパス)。
     if args.source == Some(MonitorSource::Hid) {
         let which = match args.port.as_deref() {
             None => crate::hid_serial::Which::Usage,
+            // en: `ch32rv-hid://<topology>` (`monitor list`'s and the IDE's port) or
+            // `topology:<topology>`: the HID serial at that USB position (before, such an address
+            // was looked for as a hidapi path and never found).
+            // ja: `ch32rv-hid://<位置>`(`monitor list` と IDE の port)か `topology:<位置>`: その位置の
+            // HID シリアル(以前は hidapi のパスとして探し、見つからなかった)。
+            Some(p) if crate::cmd_boot::hid_position(p).is_ok() => crate::hid_serial::Which::At(
+                crate::cmd_boot::hid_position(p)
+                    .unwrap_or_default()
+                    .to_owned(),
+            ),
             // en: VID:PID, else a path as hidapi lists it (/dev/hidraw3, \\?\HID#..., DevSrvsID:...).
             // ja: VID:PID、でなければ hidapi の示すパス。
             Some(p) => match crate::cmd_boot::parse_usb_id(p) {
