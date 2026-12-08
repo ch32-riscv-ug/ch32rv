@@ -675,8 +675,15 @@ BOOT 領域へソフトリセットして、同じ位置に `1209:b803` / `1209:
 たってもアプリが居れば送り直す(合わせて 4 回まで)。3 秒たっても出なければ(bootloader の無い板もある)今までの hint(RESET)を
 出す。アプリの USB ノードを開くので、Linux では udev の規則(`doctor --emit-udev`。DFU run-time interface を持つ device に、
 VID:PID ではなく、クラス `fe` で名前 `CH32RV` の interface を持つ device だけに `uaccess` を付ける。DFU run-time のクラスだけでは他社の機器(キーボード・ドック・セキュリティキーなど)にも当たり、その生の USB を渡してしまうので名前まで見る。interface は device の `bind` の event から sysfs にあるので `add` 以外の event で当てる)が要り、開けなければ
-その旨と規則の入れ方を出して RESET の案内に移る。DFU run-time の無いスケッチ(HID シリアルだけのものも)は入れられないので、
-RESET の案内になる(その位置に機器が居れば、`the application at <位置> has no DFU run-time interface named CH32RV` と理由を先に 1 行出す)(0.52.0 までの HID シリアルの CMD 'B' は、ArduinoCore-CH32RV が DFU runtime に置き換えたので送らない)。
+その旨と規則の入れ方を出して RESET の案内に移る。DFU run-time が無く HID シリアル(usage page 0xFF32 / usage 0x52。ArduinoCore-CH32RV の
+SerialSoftUSB)を持つアプリには、そのシリアルの CMD 'B' のフレーム(CMD、中身 `B`。番号は GET で取ったフレームからの再同期)を
+SET する。SerialSoftUSB は SET の状態段を終えてから bootloader へ再起動し、返事のフレームは無い。rv003usb は SET を取りこぼす
+ことがあるので、SET が失敗すれば 5 回まで送り直し、通れば頼めたとする。1 秒たってもアプリが居れば 1 回だけ頼み直す(合わせて
+2 回。状態段の ACK が host へ届かなかった場合のため。アプリは次の SETUP でも再起動する)。HID シリアルの hidraw は udev の規則
+(報告記述子の usage)で開け、開けなければ USB ノードの HID class の制御要求で送る。順は DFU_DETACH が先で、両方持つスケッチには
+DFU_DETACH だけを送る。どちらも無いスケッチ(キーボードだけで DFU runtime を入れないもの)は入れられないので RESET の案内に
+なる(その位置に機器が居れば、`the application at <位置> has neither a DFU run-time interface named CH32RV nor the HID serial`
+と理由を先に 1 行出す)。
 
 **任意 VID/PID 指定**: bootloader 系は vendor/build ごとに USB VID:PID が異なる(rv003usb/b003fun 系は既定 `0x1209:0xb003` だが、**UIAPduino は `0x1209:0xb803`** = ボードごとに変わる)。minichlink は PID をソースに **ハードコード**しており、UIAPduino に書くには PID を書き換えて **リビルドが必要**だった(参照: <https://qiita.com/tomorrow56/items/6cae8ddc7470cb64ad7d>)。ch32rv は同じ轍を踏まない:
 

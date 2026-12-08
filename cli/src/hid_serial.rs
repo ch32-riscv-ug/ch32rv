@@ -608,11 +608,105 @@ fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
+const BIT_CMD: u8 = 1 << 2;
+
+/// en: The frame that asks the application to enter its bootloader (CMD with payload 'B'),
+/// numbered as a resync from the device frame `f`: S = not its A, A = not its S, so the device
+/// takes it as new whatever it last took.
+/// ja: bootloader へ入れと頼むフレーム(CMD、中身 'B')。番号は `f` からの再同期(S は A の反対、
+/// A は S の反対)なので、device は直前に何を取っていても新しいものとして受ける。
+pub(crate) fn boot_command(f: &DevFrame<'_>) -> [u8; REPORT] {
+    let mut out = [0u8; REPORT];
+    out[0] = BIT_CMD | if f.a { 0 } else { BIT_S } | if f.s { 0 } else { BIT_A };
+    out[1] = 1;
+    out[3] = b'B';
+    let crc = crc16(&out[..62]);
+    out[62..].copy_from_slice(&crc.to_le_bytes());
+    out
+}
+
+/// en: Ask the application with the HID serial (usage page / usage) at `at` - or the only one
+/// when no position is named - to enter its bootloader: GET to learn its numbers, then SET the CMD
+/// 'B' frame (tried again on a failed SET: rv003usb misses some). ArduinoCore-CH32RV's
+/// SerialSoftUSB reboots into its bootloader once the SET's status stage is done and sends no
+/// reply frame. `Ok(false)`: none (or more than one) to ask. Replay never asks.
+/// ja: その位置の(位置が無ければ唯一の)HID シリアルのアプリに bootloader へ入れと頼む。GET で
+/// 番号を知り、CMD 'B' を SET(rv003usb は SET を取りこぼすので、失敗なら送り直す)。SerialSoftUSB
+/// は SET の status stage を終えてから bootloader へ再起動し、返事のフレームは無い。
+pub(crate) fn request_bootloader(at: Option<&str>) -> Result<bool, String> {
+    if ch32rv_usb::replay::active() {
+        return Ok(false);
+    }
+    let which = at.map_or(Which::Usage, |t| Which::At(t.to_owned()));
+    let Some(port) = open(&which)? else {
+        return Ok(false);
+    };
+    exchange(
+        || port.get_sized().ok().and_then(|(_, f)| f),
+        |f| port.set(f),
+    )
+}
+
+/// en: GET until a valid frame, then SET the CMD 'B' frame numbered from it.
+/// ja: 有効なフレームまで GET、それから番号を合わせた CMD 'B' を SET。
+fn exchange(
+    mut get: impl FnMut() -> Option<[u8; REPORT]>,
+    mut set: impl FnMut(&[u8; REPORT]) -> Result<(), String>,
+) -> Result<bool, String> {
+    let cmd = (0..5)
+        .find_map(|_| get().and_then(|g| parse(&g).map(|f| boot_command(&f))))
+        .ok_or_else(|| "the HID serial gave no valid frame".to_owned())?;
+    let mut last = Ok(());
+    for _ in 0..5 {
+        last = set(&cmd);
+        if last.is_ok() {
+            break;
+        }
+    }
+    last.map_err(|e| format!("sending the bootloader request failed: {e}"))?;
+    Ok(true)
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::expect_used)]
 
     use super::*;
+
+    #[test]
+    fn boot_command_resyncs_from_the_device_frame() {
+        for (s, a) in [(false, false), (false, true), (true, false), (true, true)] {
+            let d = dev(s, a, false, false, b"");
+            let f = parse(&d).expect("valid");
+            let c = boot_command(&f);
+            // [core]'s bootcmd.py: byte0 = 0x04 | (!A << 5) | (!S << 4), len 1, 'B'.
+            assert_eq!(c[0], 0x04 | u8::from(!a) << 5 | u8::from(!s) << 4);
+            assert_eq!((c[1], c[2], c[3]), (1, 0, b'B'));
+            assert_eq!(crc16(&c[..62]), u16::from_le_bytes([c[62], c[63]]));
+            assert!(c[4..62].iter().all(|&b| b == 0));
+        }
+    }
+
+    #[test]
+    fn exchange_sets_once_and_retries_a_failed_set() {
+        let d = dev(true, false, false, false, b"");
+        let mut sets = 0;
+        let r = exchange(
+            || Some(d),
+            |c| {
+                sets += 1;
+                assert_eq!(c[3], b'B');
+                if sets < 3 {
+                    Err("EPIPE".into())
+                } else {
+                    Ok(())
+                }
+            },
+        );
+        assert_eq!(r, Ok(true));
+        assert_eq!(sets, 3);
+        assert!(exchange(|| None, |_| Ok(())).is_err());
+    }
 
     fn dev(s: bool, a: bool, d: bool, syn: bool, payload: &[u8]) -> [u8; REPORT] {
         let mut f = [0u8; REPORT];

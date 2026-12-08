@@ -205,11 +205,56 @@ pub(crate) fn hid_position(d: &str) -> Result<&str, (String, String)> {
 /// ja: bootloader を最大 `wait` 待って開く。入るのは手動なので、最初に見つからなかったときに
 /// 入り方を stderr へ 1 回出す(IDE はそれしか見せないので `--progress none` でも出す)。現れた
 /// 直後は OS がノードの権限をまだ付けていないことがあるので、待っていた場合は open の失敗も再試行する。
-/// en: How long a bootloader asked for with DFU_DETACH is waited for at least (it shows up in
-/// 0.4-0.6 s). ja: DFU_DETACH で頼んだ bootloader を待つ最短時間。
+/// en: How long a bootloader asked for (DFU_DETACH / CMD 'B') is waited for at least (it shows
+/// up in 0.3-0.6 s). ja: 頼んだ bootloader を待つ最短時間。
 const SOFTUSB_BOOT_WAIT: Duration = Duration::from_secs(3);
-/// How long the application may stay after a bootloader request before it is asked again.
-const SOFTUSB_ASK_AGAIN: Duration = Duration::from_millis(500);
+
+/// en: How an application was asked for its bootloader. ja: アプリへの頼み方。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Asked {
+    /// DFU_DETACH to its DFU run-time interface named `CH32RV`.
+    Dfu,
+    /// The HID serial's CMD 'B' frame (ArduinoCore-CH32RV's SerialSoftUSB).
+    BootCmd,
+}
+
+impl Asked {
+    /// en: How long the application may stay before it is asked again, and how many requests go
+    /// out in all. DFU_DETACH: 0.5 s, 4 (one lost to an application still coming up after its
+    /// previous restart). CMD 'B': the SET is already tried again when it fails and the
+    /// application reboots once its status stage is done, so one more after 1 s covers a status
+    /// stage whose ACK was lost. ja: 頼み直すまでの時間と合計の回数。
+    fn again(self) -> (Duration, u32) {
+        match self {
+            Asked::Dfu => (Duration::from_millis(500), 4),
+            Asked::BootCmd => (Duration::from_secs(1), 2),
+        }
+    }
+
+    fn what(self) -> &'static str {
+        match self {
+            Asked::Dfu => "DFU_DETACH",
+            Asked::BootCmd => "the HID serial's CMD 'B'",
+        }
+    }
+}
+
+/// en: Ask the software-USB application at `topology` (or the only one) for its bootloader:
+/// DFU_DETACH when it has a DFU run-time interface named `CH32RV`, else the HID serial's CMD
+/// 'B'. `Ok(None)`: no application to ask. ja: その位置のソフトウェア USB のアプリに bootloader
+/// を頼む。DFU run-time があれば DFU_DETACH、無ければ HID シリアルの CMD 'B'。
+fn ask_soft_usb_app(topology: Option<&str>) -> Result<Option<Asked>, String> {
+    let dfu = match detach_soft_usb_app(topology) {
+        Ok(true) => return Ok(Some(Asked::Dfu)),
+        Ok(false) => None,
+        Err(e) => Some(e),
+    };
+    match crate::hid_serial::request_bootloader(topology) {
+        Ok(true) => Ok(Some(Asked::BootCmd)),
+        Ok(false) => dfu.map_or(Ok(None), |e| Err(format!("DFU_DETACH: {e}"))),
+        Err(e) => Err(dfu.map_or(e.clone(), |d| format!("DFU_DETACH: {d}; CMD 'B': {e}"))),
+    }
+}
 
 /// en: Send DFU_DETACH to the one software-USB application (see
 /// [`crate::cmd_isp::is_soft_usb_app`]) at `topology`, or the only one when no position is
@@ -258,7 +303,8 @@ fn open_waiting(
     let mut waiting = false;
     // When the application was asked for its bootloader (and the RESET hint is still to come).
     let mut asked_at: Option<Instant> = None;
-    // The last request and how many went out.
+    // How, the last request and how many went out.
+    let mut how = Asked::Dfu;
     let mut last_ask = Instant::now();
     let mut asks = 0u32;
     let mut countdown = crate::cmd_isp::Countdown::new(deadline);
@@ -284,37 +330,48 @@ fn open_waiting(
         if !retry || ch32rv_usb::replay::active() {
             return Err(err);
         }
-        // en: Not there yet: a software-USB application (a DFU run-time interface named `CH32RV`
-        // at low speed; ArduinoCore-CH32RV's CH32RVSoftUsbDevice) - the one at `topology` when one
-        // is named, as the IDE's `ch32rv-hid://` port does - is sent DFU_DETACH, and its
-        // bootloader shows up at the same position in under a second, also with no --wait.
-        // ja: まだ居ない: ソフトウェア USB のアプリ(位置の指定があればその位置のもの)に DFU_DETACH
-        // を送る(同じ位置に、--wait が無くても 1 秒足らずで bootloader が出る)。
-        let asked = !waiting
-            && matches!(err, HidBootError::NotFound(..) | HidBootError::NotAt(_))
-            && match detach_soft_usb_app(topology) {
-                Ok(sent) => sent,
-                Err(e) => {
-                    eprintln!("could not send the application DFU_DETACH: {e}");
-                    false
+        // en: Not there yet: a software-USB application - the one at `topology` when one is
+        // named, as the IDE's `ch32rv-hid://` port does - is asked for its bootloader (DFU_DETACH
+        // to a DFU run-time interface named `CH32RV` at low speed, ArduinoCore-CH32RV's
+        // CH32RVSoftUsbDevice; else the HID serial's CMD 'B', its SerialSoftUSB), which shows up
+        // at the same position in under a second, also with no --wait.
+        // ja: まだ居ない: ソフトウェア USB のアプリ(位置の指定があればその位置のもの)に bootloader
+        // を頼む(DFU_DETACH、無ければ HID シリアルの CMD 'B')。同じ位置に、--wait が無くても
+        // 1 秒足らずで bootloader が出る。
+        let asked =
+            if !waiting && matches!(err, HidBootError::NotFound(..) | HidBootError::NotAt(_)) {
+                match ask_soft_usb_app(topology) {
+                    Ok(a) => a,
+                    Err(e) => {
+                        eprintln!("could not ask the application for its bootloader: {e}");
+                        None
+                    }
                 }
+            } else {
+                None
             };
-        if asked {
+        if let Some(a) = asked {
+            how = a;
             deadline = deadline.max(Instant::now() + SOFTUSB_BOOT_WAIT);
             countdown = crate::cmd_isp::Countdown::new(deadline);
             asked_at = Some(Instant::now());
             last_ask = Instant::now();
             asks = 1;
         }
-        // en: A request lost on the way (an application still coming up after its previous
-        // restart) looks like one taken: while the application is still there 0.5 s on (its
-        // bootloader shows up 0.4-0.6 s after one taken, and the application is gone at once),
-        // ask again, up to 4 requests in all. Once it has gone, nothing is sent.
-        // ja: 途中で失われた依頼は届いたものと区別できない。0.5 秒たってもアプリが居れば頼み直す
-        // (合わせて 4 回まで)。消えていれば何も送らない。
-        else if asked_at.is_some() && asks < 4 && last_ask.elapsed() >= SOFTUSB_ASK_AGAIN {
+        // en: A request lost on the way looks like one taken: while the application is still
+        // there a while on (its bootloader shows up 0.3-0.6 s after one taken, and the
+        // application is gone at once), ask again the same way (see `Asked::again`). Once it has
+        // gone, nothing is sent.
+        // ja: 途中で失われた依頼は届いたものと区別できない。しばらくたってもアプリが居れば同じ方法で
+        // 頼み直す(`Asked::again`)。消えていれば何も送らない。
+        else if asked_at.is_some() && asks < how.again().1 && last_ask.elapsed() >= how.again().0
+        {
             last_ask = Instant::now();
-            if let Ok(true) = detach_soft_usb_app(topology) {
+            let sent = match how {
+                Asked::Dfu => detach_soft_usb_app(topology),
+                Asked::BootCmd => crate::hid_serial::request_bootloader(topology),
+            };
+            if let Ok(true) = sent {
                 asks += 1;
             }
         }
@@ -348,25 +405,29 @@ fn open_waiting(
             let id = usb_id.map_or("1209:b803 or 1209:b003".to_owned(), |(v, p)| {
                 format!("{v:04x}:{p:04x}")
             });
-            if asked {
+            if let Some(a) = asked {
                 eprintln!(
-                    "sent the application DFU_DETACH; waiting for its HID bootloader ({id}) ..."
+                    "sent the application {}; waiting for its HID bootloader ({id}) ...",
+                    a.what()
                 );
             } else {
                 // en: An application is at the position but could not be asked: say why, so the
-                // RESET hint that follows is not a mystery ([core]: a sketch with no DFU runtime).
+                // RESET hint that follows is not a mystery ([core]: a sketch with neither entry).
                 // ja: その位置にアプリが居るのに頼めない: 理由を言う(続く RESET の案内が唐突にならない
-                // ように。[core] の指摘: DFU runtime の無いスケッチ)。
+                // ように。[core] の指摘: 入り口の無いスケッチ)。
                 if let Some(t) = topology
                     && !ch32rv_usb::replay::active()
                     && ch32rv_usb::enumerate().is_ok_and(|v| {
                         let here: Vec<_> = v.iter().filter(|d| d.topology() == t).collect();
                         !here.is_empty() && !here.iter().any(|d| crate::cmd_isp::is_soft_usb_app(d))
                     })
+                    && !crate::hid_serial::list().iter().any(|f| {
+                        f.kind == crate::hid_serial::Kind::App && f.topology.as_deref() == Some(t)
+                    })
                 {
                     eprintln!(
-                        "the application at {t} has no DFU run-time interface named CH32RV, \
-                         so it cannot be sent to its bootloader"
+                        "the application at {t} has neither a DFU run-time interface named CH32RV \
+                         nor the HID serial, so it cannot be sent to its bootloader"
                     );
                 }
                 eprintln!(
