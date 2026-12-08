@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- (EN) Fix: `isp flash --reset none` did not leave the chip in its bootloader: it sent End with run = 0, after which a CH32X035 (BTVER 2.60) refused the next session with a stall for about 10 s and then started the application by itself (found by [oep]); `isp verify` right after failed. `--reset none` now sends no End: the chip stays in the bootloader (the next `isp verify` matched, the ISP device still there 15 s on) until `isp reset` or the bootloader's own timeout. Checked on a CH32X035F8U6 with its own code flash backup written back.
+- (JA) 修正: `isp flash --reset none` がチップを bootloader に残していなかった。run = 0 の End を送っていて、CH32X035(BTVER 2.60)はその後約 10 秒、次の session を stall で断ってから自分でアプリを起動した([oep] の観測)。直後の `isp verify` は失敗した。今は `--reset none` では End を送らない: `isp reset` か bootloader の時間切れまで bootloader に留まる(続く `isp verify` が一致し、15 秒後も ISP の device が居た)。CH32X035F8U6 で、自分の code flash の控えを書き戻して確かめた。
+
 ## 0.52.0 - 2026-12-08
 
 - (EN) Dependencies updated: `if-addrs` 0.15 -> 0.16, and the semver-compatible patch releases (`serde_json` 1.0.157, `ctrlc` 3.5.4, `cc` 1.13.0, `memchr` 2.8.4, `fs4` 1.1.1, `anstream` / `anstyle*`, `block-buffer`, `colorchoice`, `find-msvc-tools`). `windows-sys` 0.61 -> 0.101 for ch32rv's own Windows FFI (`ch32rv-usb-wch-win`): built and linted for Windows unchanged, not run on Windows here.

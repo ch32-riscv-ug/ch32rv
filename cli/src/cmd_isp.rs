@@ -910,7 +910,13 @@ fn flash(
     let running = reset == IspReset::Run;
     let summary = describe(&o);
     let part = isp_part(cli.chip.as_deref(), o.id);
-    if let Err(e) = o.dev.end(running) {
+    // en: `--reset none` sends no End at all. End with run = 0 does not leave the chip in the
+    // bootloader: a CH32X035 (BTVER 2.60) refused the next session with a stall for about 10 s and
+    // then started the application by itself (found by [oep]; `isp verify` right after failed).
+    // Without End it stays in the bootloader (30 s and more) and the next session goes through.
+    // ja: `--reset none` では End を送らない。run = 0 の End では bootloader に残らず、X035 は約 10 秒
+    // 次の session を stall で断ってから自分でアプリを起動した。End を送らなければ留まり、次の session も通る。
+    if running && let Err(e) = o.dev.end(true) {
         return isp_fail(cli, CMD, e);
     }
     if cli.json {
