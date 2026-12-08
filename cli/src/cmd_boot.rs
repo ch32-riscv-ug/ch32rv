@@ -205,11 +205,49 @@ pub(crate) fn hid_position(d: &str) -> Result<&str, (String, String)> {
 /// ja: bootloader を最大 `wait` 待って開く。入るのは手動なので、最初に見つからなかったときに
 /// 入り方を stderr へ 1 回出す(IDE はそれしか見せないので `--progress none` でも出す)。現れた
 /// 直後は OS がノードの権限をまだ付けていないことがあるので、待っていた場合は open の失敗も再試行する。
-/// en: How long a bootloader asked for over the HID serial is waited for at least (it shows
-/// up in 0.3-0.6 s; a factory bootloader never does). ja: HID のシリアルで頼んだ bootloader を待つ最短時間。
+/// en: How long a bootloader asked for with DFU_DETACH is waited for at least (it shows up in
+/// 0.4-0.6 s). ja: DFU_DETACH で頼んだ bootloader を待つ最短時間。
 const SOFTUSB_BOOT_WAIT: Duration = Duration::from_secs(3);
 /// How long the application may stay after a bootloader request before it is asked again.
 const SOFTUSB_ASK_AGAIN: Duration = Duration::from_millis(500);
+
+/// en: Send DFU_DETACH to the one software-USB application (see
+/// [`crate::cmd_isp::is_soft_usb_app`]) at `topology`, or the only one when no position is
+/// named. `Ok(false)`: none (or more than one) to send it to. A device that drops off before the
+/// status stage still detaches, so only a failure to open it is an error. Replay never sends.
+/// ja: その位置の(位置が無ければ唯一の)ソフトウェア USB のアプリへ DFU_DETACH を送る。居なければ
+/// (2 台以上でも)`Ok(false)`。status stage の前に切れても detach はするので、開けないときだけエラー。
+fn detach_soft_usb_app(topology: Option<&str>) -> Result<bool, String> {
+    if ch32rv_usb::replay::active() {
+        return Ok(false);
+    }
+    let mut apps = ch32rv_usb::enumerate()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|d| {
+            crate::cmd_isp::is_soft_usb_app(d) && topology.is_none_or(|t| d.topology() == t)
+        });
+    let (Some(app), None) = (apps.next(), apps.next()) else {
+        return Ok(false);
+    };
+    let Some(intf) = app.dfu_runtime_interface() else {
+        return Ok(false);
+    };
+    match app.dfu_detach(intf, crate::cmd_isp::DETACH_TIMEOUT_MS) {
+        // en: On Linux the USB node of a sketch's own VID:PID is the user's only through
+        // 60-ch32rv.rules (its DFU run-time interface rule). ja: Linux ではスケッチの VID:PID の
+        // USB ノードは 60-ch32rv.rules(DFU run-time の規則)でだけ使える。
+        Err(e @ ch32rv_usb::UsbError::AccessDenied(_)) if cfg!(target_os = "linux") => Err(
+            format!("{e} (install the udev rules: ch32rv doctor --emit-udev)"),
+        ),
+        Err(
+            e @ (ch32rv_usb::UsbError::Open(_)
+            | ch32rv_usb::UsbError::AccessDenied(_)
+            | ch32rv_usb::UsbError::Busy(_)),
+        ) => Err(e.to_string()),
+        _ => Ok(true),
+    }
+}
 
 fn open_waiting(
     usb_id: Option<(u16, u16)>,
@@ -246,18 +284,18 @@ fn open_waiting(
         if !retry || ch32rv_usb::replay::active() {
             return Err(err);
         }
-        // en: Not there yet: an application with the HID serial (usage page 0xFF32 / usage 0x52;
-        // ArduinoCore-CH32RV's SerialSoftUSB) - the one at `topology` when one is named, as the
-        // IDE's `ch32rv-hid://` port does - is asked once to enter its bootloader, which then
-        // shows up at the same position in under a second, also with no --wait.
-        // ja: まだ居ない: HID のシリアルのアプリ(位置の指定があればその位置のもの)に 1 回だけ
-        // bootloader へ入れと頼む(同じ位置に、--wait が無くても 1 秒足らずで出る)。
+        // en: Not there yet: a software-USB application (a DFU run-time interface named `CH32RV`
+        // at low speed; ArduinoCore-CH32RV's CH32RVSoftUsbDevice) - the one at `topology` when one
+        // is named, as the IDE's `ch32rv-hid://` port does - is sent DFU_DETACH, and its
+        // bootloader shows up at the same position in under a second, also with no --wait.
+        // ja: まだ居ない: ソフトウェア USB のアプリ(位置の指定があればその位置のもの)に DFU_DETACH
+        // を送る(同じ位置に、--wait が無くても 1 秒足らずで bootloader が出る)。
         let asked = !waiting
             && matches!(err, HidBootError::NotFound(..) | HidBootError::NotAt(_))
-            && match crate::hid_serial::request_bootloader(topology) {
+            && match detach_soft_usb_app(topology) {
                 Ok(sent) => sent,
                 Err(e) => {
-                    eprintln!("could not ask the application for its bootloader: {e}");
+                    eprintln!("could not send the application DFU_DETACH: {e}");
                     false
                 }
             };
@@ -268,15 +306,15 @@ fn open_waiting(
             last_ask = Instant::now();
             asks = 1;
         }
-        // en: The application does not ack a CMD frame (its A does not move), so a request lost on
-        // the way looks like one taken: while the application is still there 0.5 s on (its
-        // bootloader shows up 0.3 s after one taken), ask again, up to 4 requests in all. Once it
-        // has gone, `request_bootloader` finds nothing to ask and sends nothing.
-        // ja: アプリは CMD のフレームに ack しない(A が進まない)ので、途中で失われた依頼は届いたものと
-        // 区別できない。0.5 秒たってもアプリが居れば頼み直す(合わせて 4 回まで)。消えていれば何も送らない。
+        // en: A request lost on the way (an application still coming up after its previous
+        // restart) looks like one taken: while the application is still there 0.5 s on (its
+        // bootloader shows up 0.4-0.6 s after one taken, and the application is gone at once),
+        // ask again, up to 4 requests in all. Once it has gone, nothing is sent.
+        // ja: 途中で失われた依頼は届いたものと区別できない。0.5 秒たってもアプリが居れば頼み直す
+        // (合わせて 4 回まで)。消えていれば何も送らない。
         else if asked_at.is_some() && asks < 4 && last_ask.elapsed() >= SOFTUSB_ASK_AGAIN {
             last_ask = Instant::now();
-            if let Ok(true) = crate::hid_serial::request_bootloader(topology) {
+            if let Ok(true) = detach_soft_usb_app(topology) {
                 asks += 1;
             }
         }
@@ -312,7 +350,7 @@ fn open_waiting(
             });
             if asked {
                 eprintln!(
-                    "asked the application (HID serial) to enter its bootloader; waiting for {id} ..."
+                    "sent the application DFU_DETACH; waiting for its HID bootloader ({id}) ..."
                 );
             } else {
                 eprintln!(

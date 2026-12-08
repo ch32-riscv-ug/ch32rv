@@ -174,11 +174,6 @@ enum Port {
 }
 
 impl Port {
-    /// One GET: `Ok(None)` for a report of another length.
-    fn get(&self) -> Result<Option<[u8; REPORT]>, String> {
-        self.get_sized().map(|(_, f)| f)
-    }
-
     /// One GET and the length the OS gave (hidraw / hidapi: with the report-ID byte).
     fn get_sized(&self) -> Result<(usize, Option<[u8; REPORT]>), String> {
         match self {
@@ -613,83 +608,11 @@ fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
-const BIT_CMD: u8 = 1 << 2;
-
-/// en: The frame that asks the application to enter its bootloader (CMD with payload 'B'), numbered
-/// as a resync from the device frame `f`: S = not its A, A = not its S, so the device takes it
-/// as new whatever it last took.
-/// ja: bootloader へ入れと頼むフレーム(CMD、中身 'B')。番号は `f` からの再同期(S は A の反対、
-/// A は S の反対)なので、device は直前に何を取っていても新しいものとして受ける。
-pub(crate) fn boot_command(f: &DevFrame<'_>) -> [u8; REPORT] {
-    let mut out = [0u8; REPORT];
-    out[0] = BIT_CMD | if f.a { 0 } else { BIT_S } | if f.s { 0 } else { BIT_A };
-    out[1] = 1;
-    out[3] = b'B';
-    let crc = crc16(&out[..62]);
-    out[62..].copy_from_slice(&crc.to_le_bytes());
-    out
-}
-
-/// en: Ask the one application with the HID serial (usage page / usage) to enter its
-/// bootloader: GET to learn its numbers, SET the CMD 'B' frame, then one more GET (the application
-/// reboots on it when the SET's status-stage ACK was lost). An application with a bootloader that
-/// knows the RAM mark (ArduinoCore-CH32RV's) shows up as 1209:b803 0.3-0.6 s later; a factory
-/// bootloader does not stay, so the caller keeps its RESET hint. `Ok(false)`: none (or more than
-/// one) to ask. Replay never asks.
-/// ja: HID のシリアルのアプリ(1 台だけ)に bootloader へ入れと頼む。GET で番号を知り、CMD 'B'
-/// を SET、もう 1 回 GET(SET のステータス段の ACK が失われたときはそれで再起動する)。RAM の印を
-/// 知る bootloader なら 0.3〜0.6 秒で 1209:b803 が出る。出荷時の bootloader は留まらない。
-pub(crate) fn request_bootloader(at: Option<&str>) -> Result<bool, String> {
-    if ch32rv_usb::replay::active() {
-        return Ok(false);
-    }
-    let which = at.map_or(Which::Usage, |t| Which::At(t.to_owned()));
-    let Some(port) = open(&which)? else {
-        return Ok(false);
-    };
-    exchange(|| port.get().ok().flatten(), |f| port.set(f))
-}
-
-/// en: GET until a valid frame, SET the CMD 'B' frame numbered from it, one more GET.
-/// ja: 有効なフレームまで GET、それから番号を合わせた CMD 'B' を SET、もう 1 回 GET。
-fn exchange(
-    mut get: impl FnMut() -> Option<[u8; REPORT]>,
-    mut set: impl FnMut(&[u8; REPORT]) -> Result<(), String>,
-) -> Result<bool, String> {
-    let cmd = (0..5)
-        .find_map(|_| get().and_then(|g| parse(&g).map(|f| boot_command(&f))))
-        .ok_or_else(|| "the HID serial gave no valid frame".to_owned())?;
-    let mut last = Ok(());
-    for _ in 0..5 {
-        last = set(&cmd);
-        if last.is_ok() {
-            break;
-        }
-    }
-    last.map_err(|e| format!("sending the bootloader request failed: {e}"))?;
-    let _ = get();
-    Ok(true)
-}
-
 #[cfg(test)]
 mod tests {
     #![allow(clippy::expect_used)]
 
     use super::*;
-
-    #[test]
-    fn boot_command_resyncs_from_the_device_frame() {
-        for (s, a) in [(false, false), (false, true), (true, false), (true, true)] {
-            let d = dev(s, a, false, false, b"");
-            let f = parse(&d).expect("valid");
-            let c = boot_command(&f);
-            // [core]'s bootcmd.py: byte0 = 0x04 | (!A << 5) | (!S << 4), len 1, 'B'.
-            assert_eq!(c[0], 0x04 | u8::from(!a) << 5 | u8::from(!s) << 4);
-            assert_eq!((c[1], c[2], c[3]), (1, 0, b'B'));
-            assert_eq!(crc16(&c[..62]), u16::from_le_bytes([c[62], c[63]]));
-            assert!(c[4..62].iter().all(|&b| b == 0));
-        }
-    }
 
     fn dev(s: bool, a: bool, d: bool, syn: bool, payload: &[u8]) -> [u8; REPORT] {
         let mut f = [0u8; REPORT];

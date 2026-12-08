@@ -589,29 +589,37 @@ fn wchlink_ports() -> Vec<Value> {
         .collect()
 }
 
-/// en: The board's own HID port, by USB position: `ch32rv-hid://<topology>`, protocol
-/// `ch32rv-hid`. While the sketch runs it is the application's HID serial (usage page 0xFF32 /
-/// usage 0x52; label `HID serial <topology>`), while the board is in its bootloader the rv003usb /
-/// UIAPduino HID bootloader (`1209:b803`, `1209:b003`, or one known by its report descriptor;
-/// label `HID bootloader <topology>`). Both come up at the same position, so the port the IDE
-/// selected stays while an upload swaps the one for the other. `properties.mode` is `app` or
-/// `bootloader`; `vid` / `pid` are the device's now (boards.txt's `upload_port.N.vid/pid` name a
-/// board by them). A bootloader is listed from the USB device list too (no hidraw access needed).
-/// ja: board 自身の HID の port を位置で `ch32rv-hid://<topology>` に出す。sketch の間はアプリの
-/// HID シリアル、bootloader の間は HID bootloader(VID:PID の表か報告記述子で)。同じ位置なので、
-/// 書き込みで入れ替わっても IDE の選んだ port は残る。`mode` は `app` / `bootloader`。
+/// en: The board's own port on a software USB, by USB position: `ch32rv-hid://<topology>`,
+/// protocol `ch32rv-hid`. While the sketch runs it is the application - one with a DFU run-time
+/// interface named `CH32RV` at low speed (ArduinoCore-CH32RV's CH32RVSoftUsbDevice; an upload
+/// sends it DFU_DETACH), or one with the HID serial (usage page 0xFF32 / usage 0x52; the
+/// monitor's), labelled by its product name; while the board is in its bootloader the rv003usb / UIAPduino
+/// HID bootloader (`1209:b803`, `1209:b003`, or one known by its report descriptor; label `HID
+/// bootloader <topology>`). Both come up at the same position, so the port the IDE selected stays
+/// while an upload swaps the one for the other. `properties.mode` is `app` or `bootloader`; `vid` /
+/// `pid` are the device's now (boards.txt's `upload_port.N.vid/pid` name a board by them). The
+/// application and a bootloader known by its USB ID are listed from the USB device list (nothing is
+/// opened). ja: ソフトウェア USB の板の port を位置で `ch32rv-hid://<topology>` に出す。sketch の間は
+/// アプリ(low speed で名前 `CH32RV` の DFU run-time を持つもの。書き込みで DFU_DETACH を送る。または
+/// HID シリアルを持つもの)を製品名で、bootloader の間は HID bootloader を出す。同じ位置なので、書き
+/// 込みで入れ替わっても IDE の選んだ port は残る。`mode` は `app` / `bootloader`。
 fn hid_ports() -> Vec<Value> {
     use crate::hid_serial::Kind;
+    let devs = ch32rv_usb::enumerate().unwrap_or_default();
     let port = |topology: &str, kind: Kind, vid: u16, pid: u16| {
+        let product = devs
+            .iter()
+            .find(|d| d.topology() == topology)
+            .and_then(|d| d.product().map(str::to_owned));
         let (label, mode) = match kind {
-            Kind::App => (format!("HID serial {topology}"), "app"),
+            Kind::App => (soft_usb_label(product.as_deref(), topology), "app"),
             Kind::Bootloader => (format!("HID bootloader {topology}"), "bootloader"),
         };
         json!({
             "address": format!("{}{topology}", crate::cmd_boot::HID_SCHEME),
             "label": label,
             "protocol": "ch32rv-hid",
-            "protocolLabel": "USB HID (HID serial / rv003usb bootloader)",
+            "protocolLabel": "CH32RV software USB (rv003usb HID bootloader)",
             "hardwareId": topology,
             "properties": {
                 "vid": format!("0x{vid:04x}"),
@@ -623,12 +631,17 @@ fn hid_ports() -> Vec<Value> {
     };
     let mut seen: Vec<String> = Vec::new();
     let mut out = Vec::new();
-    for d in ch32rv_usb::enumerate().unwrap_or_default() {
-        if ch32rv_boot::DEFAULT_HID_IDS.contains(&(d.vid(), d.pid())) {
-            let t = d.topology();
-            out.push(port(&t, Kind::Bootloader, d.vid(), d.pid()));
-            seen.push(t);
-        }
+    for d in &devs {
+        let kind = if ch32rv_boot::DEFAULT_HID_IDS.contains(&(d.vid(), d.pid())) {
+            Kind::Bootloader
+        } else if crate::cmd_isp::is_soft_usb_app(d) {
+            Kind::App
+        } else {
+            continue;
+        };
+        let t = d.topology();
+        out.push(port(&t, kind, d.vid(), d.pid()));
+        seen.push(t);
     }
     for f in crate::hid_serial::list() {
         let Some(t) = f.topology else { continue };
@@ -638,6 +651,17 @@ fn hid_ports() -> Vec<Value> {
         }
     }
     out
+}
+
+/// en: A software-USB application's label: its product name and its USB position (a sketch with
+/// no serial number has nothing else that tells two boards apart). ja: ソフトウェア USB のアプリの
+/// 表示名。製品名と USB の位置。
+fn soft_usb_label(product: Option<&str>, topology: &str) -> String {
+    format!(
+        "{} (USB {})",
+        product.unwrap_or("CH32RV software USB"),
+        short_position(topology)
+    )
 }
 
 /// en: The factory ISP route's ports. A running CH32RV application (a DFU run-time interface named
@@ -659,15 +683,16 @@ fn isp_route_ports() -> Vec<Value> {
             "topology": d.topology(),
         })
     };
-    let apps: Vec<ch32rv_usb::UsbDeviceInfo> = ch32rv_usb::enumerate()
-        .unwrap_or_default()
-        .into_iter()
-        .filter(crate::cmd_isp::is_ch32rv_app)
-        .collect();
+    // en: A software-USB application is `ch32rv-hid://`'s (see `hid_ports`). ja: ソフトウェア USB の
+    // アプリは `ch32rv-hid://` の側。
+    let is_app = |d: &ch32rv_usb::UsbDeviceInfo| {
+        crate::cmd_isp::is_ch32rv_app(d) && !crate::cmd_isp::is_soft_usb_app(d)
+    };
+    let apps: Vec<ch32rv_usb::UsbDeviceInfo> = devs.iter().filter(|d| is_app(d)).cloned().collect();
     let mut ports = Vec::new();
     for d in &devs {
         let topology = d.topology();
-        if crate::cmd_isp::is_ch32rv_app(d) {
+        if is_app(d) {
             let id = crate::cmd_isp::app_id(d, &apps);
             ports.push(json!({
                 "address": format!("{}{id}", crate::cmd_isp::APP_SCHEME),

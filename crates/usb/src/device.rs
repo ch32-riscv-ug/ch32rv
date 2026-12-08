@@ -269,6 +269,18 @@ impl UsbDeviceInfo {
         }
     }
 
+    /// en: Whether the device runs at low speed (1.5 Mbit/s), as the OS reports it without opening
+    /// the device: a CH32 application on a software USB (rv003usb, ArduinoCore-CH32RV's
+    /// CH32RVSoftUsbDevice) does, the chips' USB peripherals never do. `false` when unknown.
+    /// ja: low speed(1.5 Mbit/s)か(開かずに OS の報告で)。ソフトウェア USB のアプリはそう、
+    /// チップの USB 周辺は決してそうでない。分からなければ `false`。
+    pub fn is_low_speed(&self) -> bool {
+        match &self.inner {
+            Inner::Nusb(d) => d.speed() == Some(nusb::Speed::Low),
+            Inner::Replay(_) => false,
+        }
+    }
+
     /// en: The interface number of a USB DFU 1.1 DFU-mode interface (class `0xfe`, subclass
     /// `0x01`, protocol `0x02`): a device that takes DFU_DNLOAD now. Read without opening it.
     /// ja: DFU 1.1 の DFU mode の interface の番号(DFU_DNLOAD を受ける)。開かずに読む。

@@ -238,6 +238,27 @@ fn open_usb(
         if let Some(d) = found.pop() {
             break d;
         }
+        // en: The application came back as an rv003usb-style HID bootloader (a software USB that
+        // `isp flash` did not see as one): no factory ISP will come; say which command writes it.
+        // ja: アプリが HID bootloader として戻った(ソフトウェア USB): 工場 ISP は来ないので、書ける
+        // コマンドを言って止める。
+        if via_app
+            && let Some(t) = want.as_deref()
+            && hid_bootloader_at(t)
+        {
+            return Err(fail(
+                cli,
+                cmd,
+                ErrorKind::CapabilityUnsupported,
+                format!(
+                    "the application at topology:{t} came back as a HID bootloader, not the factory ISP"
+                ),
+                Some(&format!(
+                    "`boot hid flash --device {}{t}` writes it",
+                    crate::cmd_boot::HID_SCHEME
+                )),
+            ));
+        }
         // en: Asked, but no bootloader came and the application is still there: it did not take
         // the request (an application still coming up after its previous restart, measured once
         // in six uploads 3 s apart on a busy host). Ask once more and wait again.
@@ -864,6 +885,27 @@ fn flash(
     let store = std::fs::read(file)
         .ok()
         .and_then(|b| ch32rv_flash::store_region(&b, CODE_FLASH_START));
+    // en: A software-USB application detaches into its HID bootloader, not the factory ISP (it
+    // was waited for in vain until it timed out): write through that instead, entered the same
+    // way (DFU_DETACH). ja: ソフトウェア USB のアプリは工場 ISP ではなく HID bootloader へ入る
+    // (以前は来ない ISP を時間切れまで待った)ので、そちらで書く(入り方は同じ DFU_DETACH)。
+    if let Some(at) = soft_usb_app_at(args) {
+        if !cli.json {
+            eprintln!(
+                "the application at topology:{at} runs on a software USB: writing through its HID bootloader"
+            );
+        }
+        let device = format!("topology:{at}");
+        return crate::cmd_boot::hid_flash(
+            cli,
+            file,
+            None,
+            args.wait,
+            Some(&device),
+            erase,
+            unprotect,
+        );
+    }
     let o = match open(cli, CMD, args) {
         Ok(o) => o,
         Err(c) => return c,
@@ -1744,7 +1786,7 @@ fn touch_into_bootloader(
 }
 
 /// The `wDetachTimeOut` sent with DFU_DETACH (ms).
-const DETACH_TIMEOUT_MS: u16 = 1000;
+pub(crate) const DETACH_TIMEOUT_MS: u16 = 1000;
 
 /// en: The Arduino convention: open the port at 1200 bps and close it with DTR low; the
 /// application takes that as the request to reboot into its bootloader.
@@ -2081,6 +2123,63 @@ pub(crate) fn is_ch32rv_app(d: &UsbDeviceInfo) -> bool {
         d.interface_names()
             .iter()
             .any(|(i, name)| *i == n && name == APP_ENTRY_NAME)
+    })
+}
+
+/// en: A CH32RV application on a software USB (ArduinoCore-CH32RV's CH32RVSoftUsbDevice): its DFU
+/// run-time interface named `CH32RV`, at low speed. DFU_DETACH brings up its rv003usb-style HID
+/// bootloader at the same position, not the factory ISP, so it is written by `boot hid flash`
+/// and listed as the IDE's `ch32rv-hid://` port. ja: ソフトウェア USB の CH32RV アプリ(名前
+/// `CH32RV` の DFU run-time、low speed)。DFU_DETACH で同じ位置に出るのは工場 ISP ではなく HID
+/// bootloader なので、`boot hid flash` で書き、IDE には `ch32rv-hid://` の port として出す。
+pub(crate) fn is_soft_usb_app(d: &UsbDeviceInfo) -> bool {
+    d.is_low_speed() && is_ch32rv_app(d)
+}
+
+/// en: Where `isp flash` would find a software-USB application to enter (see
+/// [`is_soft_usb_app`]): the one `--device` names, or without it the only CH32RV application
+/// while no ISP device is up. Such a board is written through its HID bootloader instead.
+/// ja: `isp flash` が入れようとするアプリがソフトウェア USB のものなら、その位置。`--device` の
+/// もの、無ければ ISP device が居ないときの唯一の CH32RV アプリ。その板は HID bootloader で書く。
+fn soft_usb_app_at(args: &IspArgs) -> Option<String> {
+    if args.transport != IspTransport::Usb
+        || !matches!(args.entry, IspEntry::Auto | IspEntry::DfuDetach)
+        || ch32rv_usb::replay::active()
+    {
+        return None;
+    }
+    let devs = ch32rv_usb::enumerate().ok()?;
+    let at = match args.device.as_deref() {
+        Some(d) => match position(d) {
+            Some(Ok(t)) => t.to_owned(),
+            Some(Err(())) => return None,
+            None => find_usb_device(d).ok()?.dev.topology(),
+        },
+        None => {
+            let mut apps = devs.iter().filter(|d| is_ch32rv_app(d));
+            let (Some(app), None) = (apps.next(), apps.next()) else {
+                return None;
+            };
+            if ch32rv_isp::list().is_ok_and(|v| !v.is_empty()) {
+                return None;
+            }
+            app.topology()
+        }
+    };
+    devs.iter()
+        .any(|d| d.topology() == at && is_soft_usb_app(d))
+        .then_some(at)
+}
+
+/// en: Whether an rv003usb-style HID bootloader is up at `topology` (by its USB ID, or by its
+/// report descriptor under any other). ja: その位置に HID bootloader が居るか。
+fn hid_bootloader_at(topology: &str) -> bool {
+    ch32rv_usb::enumerate().is_ok_and(|v| {
+        v.iter().any(|d| {
+            d.topology() == topology && ch32rv_boot::DEFAULT_HID_IDS.contains(&(d.vid(), d.pid()))
+        })
+    }) || crate::hid_serial::list().iter().any(|f| {
+        f.kind == crate::hid_serial::Kind::Bootloader && f.topology.as_deref() == Some(topology)
     })
 }
 

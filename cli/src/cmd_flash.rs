@@ -445,7 +445,7 @@ pub fn flash(cli: &Cli, args: &FlashArgs) -> ExitCode {
         if addr.starts_with(crate::cmd_boot::HID_SCHEME) {
             if !cli.json {
                 println!(
-                    "{addr} is an HID bootloader, not a debug probe: writing through it (boot hid flash --device {addr})"
+                    "{addr} is a board on a software USB (HID bootloader), not a debug probe: writing through it (boot hid flash --device {addr})"
                 );
             }
             return crate::cmd_boot::hid_flash(
