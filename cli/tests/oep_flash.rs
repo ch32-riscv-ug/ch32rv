@@ -103,6 +103,10 @@ fn flash_over_tcp() {
 }
 
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "the virtual probe's serial port is a pty (Unix only)"
+)]
 fn flash_over_the_serial_path() {
     // A UART-bridge probe (no OEP USB device of its own, so its serial port is where it is flashed).
     let Some(f) = fake(&["--pty", "--profile", "esp32-v003", "--target-id", V203]) else {
@@ -114,6 +118,10 @@ fn flash_over_the_serial_path() {
 }
 
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "the virtual probe's serial port is a pty (Unix only)"
+)]
 fn every_route_checks_the_unit_id_the_address_names() {
     // via=tty:<path> and via=tcp:<host>:<port> reach the place the address names, and only it
     // (host guide §5.3): a probe of another unit id there is not used.
@@ -163,6 +171,10 @@ fn flash_raw(probe: &str, chip: Option<&str>) -> (bool, serde_json::Value) {
 }
 
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "the virtual probe's serial port is a pty (Unix only)"
+)]
 fn the_one_named_port_is_used() {
     // The probe keeps no wiring (host guide §5.3): one port named by labels (`bench-a.swdio` /
     // `.swclk` on two pins the host picks, core item `channel.{}.label`; the virtual target answers
@@ -187,6 +199,10 @@ fn the_one_named_port_is_used() {
 }
 
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "the virtual probe's serial port is a pty (Unix only)"
+)]
 fn several_ports_unnamed_stop_with_the_list() {
     // Two ports and the address names neither: stop (no attach to search, host guide §5.3).
     let Some(f) = fake(&[
@@ -227,6 +243,10 @@ fn run(args: &[&str]) -> (bool, serde_json::Value) {
 }
 
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "the virtual probe's serial port is a pty (Unix only)"
+)]
 fn verify_read_reset_and_target_info_on_an_oep_probe() {
     // A UART-bridge probe (no OEP USB device of its own, so its serial port is where it is flashed).
     let Some(f) = fake(&["--pty", "--profile", "esp32-v003", "--target-id", V203]) else {
@@ -266,6 +286,10 @@ fn verify_read_reset_and_target_info_on_an_oep_probe() {
 }
 
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "the virtual probe's serial port is a pty (Unix only)"
+)]
 fn a_raw_upload_to_a_probe_not_on_usb_is_not_sent_to_its_oep_address() {
     // A probe on a serial port is sent to its `oep://` address only when it is also on USB as an
     // OEP device (its unit_id is a listed serial, oep-transports §3): the pty fake is not, so the
@@ -287,6 +311,10 @@ fn a_raw_upload_to_a_probe_not_on_usb_is_not_sent_to_its_oep_address() {
 }
 
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "the virtual probe's serial port is a pty (Unix only)"
+)]
 fn pins_given_by_role_flash_a_probe_that_names_no_ports() {
     // No labels: `--pins` names the wire's pins by role, and the probe itself is the address.
     let Some(f) = fake(&["--pty", "--profile", "rp2350-pins", "--target-id", V203]) else {
@@ -317,6 +345,10 @@ fn pins_given_by_role_flash_a_probe_that_names_no_ports() {
 }
 
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "the virtual probe's serial port is a pty (Unix only)"
+)]
 fn a_wire_the_host_picks_pins_for_without_labels_asks_for_them() {
     // A probe whose wire takes its pins from the host (role_channels: hundreds of pairs) and that
     // names no ports: resolving the address must not scan (an rvswd scan may reset a target,

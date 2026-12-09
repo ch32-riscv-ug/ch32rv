@@ -78,6 +78,10 @@ fn halted(p: &mut Probe, conn: u32) -> Result<(), String> {
 }
 
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "the virtual probe's serial port is a pty (Unix only)"
+)]
 fn two_clients_share_one_broker_and_it_ends_with_the_last() {
     let Some((_fake, pty)) = fake_pty() else {
         return;
@@ -139,6 +143,10 @@ fn two_clients_share_one_broker_and_it_ends_with_the_last() {
 }
 
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "the virtual probe's serial port is a pty (Unix only)"
+)]
 fn the_broker_opens_a_new_session_after_the_probe_restarts() {
     // oep-client-python's virtual_bench_serve restarts on a `reboot` line on its stdin (new boot_id, every
     // session forgotten). The broker's next upstream request gets no_session: it passes that on,
@@ -237,6 +245,10 @@ fn the_broker_opens_a_new_session_after_the_probe_restarts() {
 }
 
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "the virtual probe's serial port is a pty (Unix only)"
+)]
 fn a_client_restarts_the_probe_through_the_broker() {
     // oep.probe.restart's restart from a client (host guide §5.2): the broker forwards it under
     // its own session, passes the success answer on, then closes its transport to the probe and
@@ -484,6 +496,10 @@ fn a_probe_another_host_holds_is_waited_for_lock_timeout_then_busy() {
 }
 
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "the virtual probe's serial port is a pty (Unix only)"
+)]
 fn a_broker_of_another_ch32rv_is_waited_for_then_refused_with_its_version_and_pid() {
     // A broker of another ch32rv holds the probe (here: ours, its broker record rewritten to
     // another version): a client waits `--lock-timeout` for it and exits 13 naming it; when it
@@ -675,6 +691,10 @@ fn shares_one_lock(ep: &str) {
 }
 
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "the virtual probe's serial port is a pty (Unix only)"
+)]
 fn the_broker_shares_one_lock_with_its_tools() {
     let Some((_fake, pty)) = fake_pty() else {
         return;
@@ -714,6 +734,10 @@ fn a_wchlink_broker_shares_one_lock_with_its_tools() {
 /// 確かめるのは中継で、偽の probe は CPU を待つ間に送れなかった segment を捨てる(負荷の高い host で
 /// 100 kHz だと 12 回中 4〜8 回、10 kHz では 0 回)。
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "the virtual probe's serial port is a pty (Unix only)"
+)]
 fn a_stream_capture_runs_through_the_broker_while_the_session_is_used() {
     let Some((_fake, pty)) = fake_pty() else {
         return;

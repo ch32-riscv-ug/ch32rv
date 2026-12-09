@@ -431,6 +431,10 @@ fn flash_reissues_a_run_that_did_not_start_and_rewrites_a_bad_page() {
 // ---- the serial path, on the fake's pty ----
 
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "the virtual probe's serial port is a pty (Unix only)"
+)]
 fn a_pty_is_opened_exclusively_and_speaks_cobs() {
     let Some(f) = fake_env(&["--pty", "--noise", "boot text\r\n"], &[]) else {
         return;

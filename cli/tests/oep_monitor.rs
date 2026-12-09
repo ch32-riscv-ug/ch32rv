@@ -78,6 +78,10 @@ impl Monitor {
 }
 
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "the virtual probe's serial port is a pty (Unix only)"
+)]
 fn a_debug_source_streams_the_oep_console_through_the_broker() {
     let Some((_fake, pty)) = fake_pty(&[
         "--target-id",
@@ -157,6 +161,10 @@ fn a_debug_source_streams_the_oep_console_through_the_broker() {
 }
 
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "the virtual probe's serial port is a pty (Unix only)"
+)]
 fn fixture_uart_streams_at_the_monitors_baud() {
     let Some((_fake, pty)) = fake_pty(&[
         "--uart-rx",
@@ -202,6 +210,10 @@ fn fixture_uart_streams_at_the_monitors_baud() {
 }
 
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "the virtual probe's serial port is a pty (Unix only)"
+)]
 fn the_cli_monitor_streams_an_oep_console() {
     let Some((_fake, pty)) = fake_pty(&[
         "--target-id",
@@ -235,6 +247,10 @@ fn the_cli_monitor_streams_an_oep_console() {
 }
 
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "the virtual probe's serial port is a pty (Unix only)"
+)]
 fn uart_on_an_oep_probe_says_so_and_rtt_looks_for_the_block() {
     // "uart" is not an OEP probe's source: capability-unsupported (24) with what to use, not
     // device-not-found from a WCH-Link lookup. rtt is run by ch32rv over the probe's riscv-dm;
@@ -283,6 +299,10 @@ fn describe_offers_source_and_the_uart_line_settings_only() {
 }
 
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "the virtual probe's serial port is a pty (Unix only)"
+)]
 fn the_monitor_attaches_again_after_the_probe_loses_the_line() {
     // P1 (oep-if-debug §2): a probe no longer wakes a live line on its own; it closes the
     // connection and its console stream (mark detail 4). The monitor sees the stream closed when
@@ -336,6 +356,10 @@ fn the_monitor_attaches_again_after_the_probe_loses_the_line() {
 }
 
 #[test]
+#[cfg_attr(
+    windows,
+    ignore = "the virtual probe's serial port is a pty (Unix only)"
+)]
 fn plain_monitor_on_an_oep_probe_reads_the_targets_console() {
     // `ch32rv monitor` with no --source on an OEP probe: the target's console by dmseq (on a
     // WCH-Link the default stays uart).
