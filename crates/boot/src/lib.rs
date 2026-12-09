@@ -222,8 +222,12 @@ pub enum HidBootError {
     Transfer(String),
     #[error("HID stub did not complete")]
     Timeout,
-    #[error("image is {actual} bytes; CH32V003 code flash is {limit} bytes")]
-    ImageTooLarge { actual: usize, limit: usize },
+    #[error("image is {actual} bytes; {part} code flash is {limit} bytes")]
+    ImageTooLarge {
+        actual: usize,
+        limit: usize,
+        part: String,
+    },
     #[error("flash is locked after the unlock sequence (CTLR={0:#010x})")]
     FlashLocked(u32),
     #[error("target is read-protected (OBR={0:#010x})")]
@@ -262,12 +266,15 @@ struct Target {
     page: usize,
     flash: usize,
     part: Option<String>,
+    /// The part, or its candidates ("CH32V006F8U6 / CH32V006F8U7"), for messages.
+    name: Option<String>,
 }
 
 const V003_TARGET: Target = Target {
     page: SECTOR_SIZE,
     flash: V003_FLASH_SIZE,
     part: None,
+    name: None,
 };
 
 /// en: The target for a chip id read from the part (see [`Target`]). A family-level match (the
@@ -275,11 +282,21 @@ const V003_TARGET: Target = Target {
 /// ja: chip id から引く。family までしか決まらなければ family のページと候補の最小の flash。
 fn target_for_chip_id(id: u32) -> Option<Target> {
     let db = ch32rv_target::Db::builtin();
-    let (family, flash, part) = match db.resolve_by_chip_id(id) {
-        ch32rv_target::Resolution::Sku(s) => (s.family.clone(), s.flash_bytes, Some(s.sku.clone())),
+    let (family, flash, part, name) = match db.resolve_by_chip_id(id) {
+        ch32rv_target::Resolution::Sku(s) => (
+            s.family.clone(),
+            s.flash_bytes,
+            Some(s.sku.clone()),
+            s.sku.clone(),
+        ),
         ch32rv_target::Resolution::Family(f, cands) => {
             let flash = cands.iter().map(|c| c.flash_bytes).min()?;
-            (f, flash, None)
+            let name = cands
+                .iter()
+                .map(|c| c.sku.as_str())
+                .collect::<Vec<_>>()
+                .join(" / ");
+            (f, flash, None, name)
         }
         ch32rv_target::Resolution::Unknown => return None,
     };
@@ -288,6 +305,7 @@ fn target_for_chip_id(id: u32) -> Option<Target> {
         page,
         flash: flash as usize,
         part,
+        name: Some(name),
     })
 }
 
@@ -499,6 +517,30 @@ impl HidBoot {
         self.flash_with_progress(image, run, &mut |_, _| {})
     }
 
+    /// en: Leave the bootloader for the application in flash, the request a write ends with. For
+    /// a refusal before anything is written: rv003usb's bootloader stays while a host is there,
+    /// so a board refused would otherwise wait in it until it is unplugged.
+    /// ja: フラッシュ上のアプリを起動する(書き込みの最後と同じ要求)。何も書かずに止めたとき用。
+    /// rv003usb のブートローダーはホストがいる間抜けないので、送らなければ抜き差しまで残る。
+    pub fn run_app(&self) -> Result<(), HidBootError> {
+        self.commit(&payload(RUN_APP, &[], &[])?, true).map(|_| ())
+    }
+
+    /// en: Whether an image of `len` bytes fits the code flash of the part the bootloader runs
+    /// on ([`HidBootError::ImageTooLarge`] if not), before anything is written.
+    /// ja: `len` byte の image が石のコードフラッシュに入るか(書く前に)。
+    pub fn check_size(&self, len: usize) -> Result<(), HidBootError> {
+        let target = self.target();
+        if len > target.flash {
+            return Err(HidBootError::ImageTooLarge {
+                actual: len,
+                limit: target.flash,
+                part: target.name.unwrap_or_else(|| "CH32V003".to_owned()),
+            });
+        }
+        Ok(())
+    }
+
     /// The USB ID of the bootloader opened.
     pub fn usb_id(&self) -> (u16, u16) {
         (self.vid, self.pid)
@@ -513,13 +555,8 @@ impl HidBoot {
         run: bool,
         progress: &mut dyn FnMut(usize, usize),
     ) -> Result<FlashReport, HidBootError> {
+        self.check_size(image.len())?;
         let target = self.target();
-        if image.len() > target.flash {
-            return Err(HidBootError::ImageTooLarge {
-                actual: image.len(),
-                limit: target.flash,
-            });
-        }
         let page = target.page;
         let padded_len = image.len().div_ceil(page) * page;
         let mut padded = vec![0xff; padded_len];

@@ -115,7 +115,17 @@ pub fn hid_flash(
             &bytes,
         )
     {
+        // Nothing written: the application in flash is started again, not left in the bootloader.
+        let m = match boot.run_app() {
+            Ok(()) => format!("{m} (nothing written; the application in flash was started again)"),
+            Err(_) => m,
+        };
         return fail(cli, CMD, ErrorKind::Usage, m, Some(hint));
+    }
+    // Too large for the part: said before "writing ...", and back to the application as above.
+    if let Err(e) = boot.check_size(image.len()) {
+        let _ = boot.run_app();
+        return hid_error(cli, CMD, e);
     }
     // en: What is going on, on stderr whatever --progress says (the IDE runs with none and shows
     // only stderr): the size, every quarter of the sectors, and the start of the application -
