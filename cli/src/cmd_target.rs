@@ -545,8 +545,10 @@ pub(crate) fn writable_flash(
     chip: Option<&str>,
     capacity: Option<u32>,
 ) -> Option<u32> {
-    let total =
-        flashed_part(db, chip_id, chip).and_then(|p| ch32rv_target::code_flash_total(&p.sku));
+    // The part's whole code flash, else its flash_bytes (a part `--chip` narrowed out of IDs
+    // that several parts share: the probe and the ID alone leave `capacity` None there).
+    let total = flashed_part(db, chip_id, chip)
+        .map(|p| ch32rv_target::code_flash_total(&p.sku).unwrap_or(p.flash_bytes));
     match (capacity, total) {
         (Some(c), Some(t)) => Some(c.max(t)),
         (c, t) => c.or(t),
@@ -1720,8 +1722,32 @@ mod tests {
     use super::{
         BLANKET_FACTORY, WatchdogFreeze, iwdg_key_register, option_base, option_bytes_plausible,
         option_method_warning, parse_hex16, reset_flags_register, reset_user_byte, unprotect_image,
-        watchdog_freeze,
+        watchdog_freeze, writable_flash,
     };
+
+    #[test]
+    fn writable_flash_on_parts_that_share_an_id() {
+        // CH32V006K8 / CH32V103R8 share their chip ID with other parts: no single SKU, and no
+        // code_flash_total row. The shared geometry, or the --chip part, still bounds a write
+        // (over OEP it went past the end: V103 wrote its mirror of page 0).
+        let db = ch32rv_target::Db::builtin();
+        for (id, sku, bytes) in [
+            (0x0060_0600, "CH32V006K8U6", 63_488),
+            (0x2500_410f, "CH32V103R8T6", 65_536),
+        ] {
+            let geometry = db.resolve_by_chip_id(id).geometry().map(|(f, _)| f);
+            assert_eq!(
+                writable_flash(&db, id, None, geometry),
+                Some(bytes),
+                "{sku}"
+            );
+            assert_eq!(
+                writable_flash(&db, id, Some(sku), None),
+                Some(bytes),
+                "{sku}"
+            );
+        }
+    }
 
     #[test]
     fn watchdog_freeze_per_family() {

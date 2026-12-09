@@ -1683,10 +1683,13 @@ fn flash_attached(
     // The part's whole code flash when the DB knows it (zero-wait and after), else flash_bytes.
     let flash_bytes = chip_id.and_then(|id| {
         let db = ch32rv_target::Db::builtin();
-        let capacity = match db.resolve_by_chip_id(id) {
-            ch32rv_target::Resolution::Sku(s) => Some(s.flash_bytes),
-            _ => None,
-        };
+        // Parts that share an ID share their geometry (db-gen refuses anything else), as over a
+        // WCH-Link (session.rs flash_capacity): CH32V103R8 / CH32V006K8 resolve to no single SKU.
+        let capacity = db
+            .resolve_by_chip_id(id)
+            .geometry()
+            .map(|(flash, _)| flash)
+            .filter(|f| *f > 0);
         crate::cmd_target::writable_flash(&db, id, cli.chip.as_deref(), capacity)
     });
     if let Some(size) = flash_bytes.filter(|s| *s > 0)
