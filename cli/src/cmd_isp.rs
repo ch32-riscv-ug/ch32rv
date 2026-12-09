@@ -30,7 +30,16 @@ pub fn isp(cli: &Cli, args: &IspArgs) -> ExitCode {
             verify,
             reset,
             unprotect,
-        } => flash(cli, args, file, *erase, *verify, *reset, *unprotect),
+        } => flash(
+            cli,
+            "isp.flash",
+            args,
+            file,
+            *erase,
+            *verify,
+            *reset,
+            *unprotect,
+        ),
         IspCmd::Verify { file } => verify_only(cli, args, file),
         IspCmd::Erase => erase_only(cli, args),
         IspCmd::Reset => reset(cli, args),
@@ -881,6 +890,7 @@ fn progress(cli: &Cli, phase: &'static str, total: usize) -> impl FnMut(usize) {
 #[allow(clippy::too_many_arguments)]
 fn flash(
     cli: &Cli,
+    cmd: &'static str,
     args: &IspArgs,
     file: &std::path::Path,
     erase: EraseMode,
@@ -888,8 +898,7 @@ fn flash(
     reset: IspReset,
     unprotect: bool,
 ) -> ExitCode {
-    const CMD: &str = "isp.flash";
-    let image = match load_image(cli, CMD, file) {
+    let image = match load_image(cli, cmd, file) {
         Ok(i) => i,
         Err(c) => return c,
     };
@@ -907,15 +916,7 @@ fn flash(
             );
         }
         let device = format!("topology:{at}");
-        return crate::cmd_boot::hid_flash(
-            cli,
-            file,
-            None,
-            args.wait,
-            Some(&device),
-            erase,
-            unprotect,
-        );
+        return crate::cmd_boot::hid_flash(cli, cmd, file, None, args.wait, Some(&device), erase);
     }
     // en: The IDE's waiting port with a chip that has no USB peripheral (the DB says): its only USB
     // bootloader is a software-USB HID one (rv003usb, UIAPduino's), so the write waits for that
@@ -931,41 +932,33 @@ fn flash(
                 "{chip} has no USB peripheral: waiting for its software-USB HID bootloader (1209:b803 or 1209:b003) instead of the factory USB ISP"
             );
         }
-        return crate::cmd_boot::hid_flash(
-            cli,
-            file,
-            None,
-            args.wait,
-            Some(device),
-            erase,
-            unprotect,
-        );
+        return crate::cmd_boot::hid_flash(cli, cmd, file, None, args.wait, Some(device), erase);
     }
-    let o = match open(cli, CMD, args) {
+    let o = match open(cli, cmd, args) {
         Ok(o) => o,
         Err(c) => return c,
     };
     say_state(cli, &o);
-    if let Err(c) = check_chip(cli, CMD, o.id) {
+    if let Err(c) = check_chip(cli, cmd, o.id) {
         return c;
     }
-    let mut o = match settle_protection(cli, CMD, args, o, unprotect) {
+    let mut o = match settle_protection(cli, cmd, args, o, unprotect) {
         Ok(o) => o,
         Err(c) => return c,
     };
-    if let Err(c) = check_size(cli, CMD, &o, &image) {
+    if let Err(c) = check_size(cli, cmd, &o, &image) {
         return c;
     }
     let cfg = o.cfg.clone();
     if let Err(e) = o.dev.set_key(&cfg) {
-        return isp_fail(cli, CMD, e);
+        return isp_fail(cli, cmd, e);
     }
     let erased = match isp_erase_plan(erase, image.len(), store, ch32rv_isp::flash_size(o.id)) {
         Ok(p) => p,
         Err(m) => {
             return fail(
                 cli,
-                CMD,
+                cmd,
                 ErrorKind::CapabilityUnsupported,
                 m,
                 Some("use --erase sector or keep-store, or erase first with `isp erase`"),
@@ -975,14 +968,14 @@ fn flash(
     if let Some(n) = erased
         && let Err(e) = o.dev.erase_exact(n)
     {
-        return isp_fail(cli, CMD, e);
+        return isp_fail(cli, cmd, e);
     }
     if let Err(e) = o.dev.program(&image, progress(cli, "program", image.len())) {
-        return isp_fail(cli, CMD, e);
+        return isp_fail(cli, cmd, e);
     }
     let verified = verify == IspVerify::On;
     if verified && let Err(e) = o.dev.verify(&image, progress(cli, "verify", image.len())) {
-        return isp_fail(cli, CMD, e);
+        return isp_fail(cli, cmd, e);
     }
     let running = reset == IspReset::Run;
     let summary = describe(&o);
@@ -994,10 +987,10 @@ fn flash(
     // ja: `--reset none` では End を送らない。run = 0 の End では bootloader に残らず、X035 は約 10 秒
     // 次の session を stall で断ってから自分でアプリを起動した。End を送らなければ留まり、次の session も通る。
     if running && let Err(e) = o.dev.end(true) {
-        return isp_fail(cli, CMD, e);
+        return isp_fail(cli, cmd, e);
     }
     if cli.json {
-        let mut env = ResultEnvelope::success(CMD);
+        let mut env = ResultEnvelope::success(cmd);
         env.result = Some(serde_json::json!({
             "flash": {
                 "bytes": image.len(),
@@ -2165,7 +2158,23 @@ pub(crate) fn flash_through_app(cli: &Cli, f: &crate::args::FlashArgs, port: &st
         wait: 0,
         entry: IspEntry::Auto,
     };
-    isp(cli, &args)
+    // The command run is `flash`: the envelope says so (the route is result.flash.programmer).
+    flash(
+        cli,
+        "flash",
+        &args,
+        &f.file,
+        f.erase,
+        match f.verify {
+            VerifyMode::None => IspVerify::None,
+            _ => IspVerify::On,
+        },
+        match f.reset {
+            ResetPolicy::Run => IspReset::Run,
+            _ => IspReset::None,
+        },
+        f.unprotect,
+    )
 }
 
 pub(crate) fn is_ch32rv_app(d: &UsbDeviceInfo) -> bool {

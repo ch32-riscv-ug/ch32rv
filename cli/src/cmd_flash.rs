@@ -514,12 +514,12 @@ pub fn flash(cli: &Cli, args: &FlashArgs) -> ExitCode {
             }
             return crate::cmd_boot::hid_flash(
                 cli,
+                "flash",
                 &args.file,
                 None,
                 30,
                 Some(addr),
                 args.erase,
-                args.unprotect,
             );
         }
     }

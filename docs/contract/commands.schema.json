@@ -172,7 +172,10 @@
     "flash": {
       "type": "object",
       "required": ["flash"],
-      "properties": {"flash": {"$ref": "#/$defs/flash_result"}}
+      "properties": {
+        "flash": {"$ref": "#/$defs/flash_result"},
+        "device": {"$ref": "#/$defs/isp_device", "description": "書き込み先の住所を ISP の経路で書いたとき(flash.programmer が isp)"}
+      }
     },
     "isp.flash": {
       "type": "object",

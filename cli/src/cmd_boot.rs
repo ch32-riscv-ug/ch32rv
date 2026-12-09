@@ -33,21 +33,22 @@ pub(crate) fn store_untouched(store: Option<ch32rv_flash::StoreRegion>) -> serde
     crate::cmd_flash::store_json(store, "untouched")
 }
 
+/// en: `cmd` is the command the user ran (`boot.hid.flash`, or `isp.flash` / `flash` routed
+/// here): the envelope names it, the route is `result.flash.programmer` ("hid").
+/// ja: `cmd` は利用者が実行したコマンド(経路ではない。経路は programmer)。
 pub fn hid_flash(
     cli: &Cli,
+    cmd: &'static str,
     file: &std::path::Path,
     usb_id: Option<&str>,
     wait_secs: u64,
     device: Option<&str>,
     erase: EraseMode,
-    unprotect: bool,
 ) -> ExitCode {
-    const CMD: &str = "boot.hid.flash";
-    // en: Taken on every write route; the HID bootloader cannot turn read protection off, so a
-    // protected chip is refused with the way that can (see `hid_error`).
-    // ja: どの書き込み経路でも受ける。HID の bootloader は保護を外せないので、保護されていれば断る。
-    let _ = unprotect;
-    if let Some(c) = refuse_erase(cli, CMD, "the HID bootloader", erase) {
+    // en: `--unprotect` is taken on every write route but not passed here: the HID bootloader
+    // cannot turn read protection off, so a protected chip is refused with the way that can (see
+    // `hid_error`). ja: `--unprotect` はどの経路でも受けるがここには渡さない(HID は保護を外せない)。
+    if let Some(c) = refuse_erase(cli, cmd, "the HID bootloader", erase) {
         return c;
     }
     let id = match usb_id.map(parse_usb_id).transpose() {
@@ -55,7 +56,7 @@ pub fn hid_flash(
         Err(message) => {
             return fail(
                 cli,
-                CMD,
+                cmd,
                 ErrorKind::Usage,
                 message,
                 Some("use VID:PID, e.g. 1209:b803"),
@@ -65,7 +66,7 @@ pub fn hid_flash(
     // en: bin, Intel HEX or ELF, as the help says (before, every file was taken as a bin: an
     // ELF or a .hex came out as "too large" or, if small enough, written as it was).
     // ja: bin・Intel HEX・ELF(以前はどれも bin として読み、ELF や .hex をそのまま扱っていた)。
-    let image = match crate::cmd_isp::load_image(cli, CMD, file) {
+    let image = match crate::cmd_isp::load_image(cli, cmd, file) {
         Ok(i) => i,
         Err(code) => return code,
     };
@@ -84,14 +85,14 @@ pub fn hid_flash(
     // 無ければ最初の 1 台。
     // The IDE's waiting port: no position, the user enters the bootloader after pressing Upload.
     let waiting = match device.and_then(crate::cmd_isp::wait_for_boot) {
-        Some(Err(m)) => return fail(cli, CMD, ErrorKind::Usage, m, None),
+        Some(Err(m)) => return fail(cli, cmd, ErrorKind::Usage, m, None),
         Some(Ok(())) => true,
         None => false,
     };
     let topology = match device {
         Some(d) if !waiting => match hid_position(d) {
             Ok(t) => Some(t.to_owned()),
-            Err((m, hint)) => return fail(cli, CMD, ErrorKind::Usage, m, Some(&hint)),
+            Err((m, hint)) => return fail(cli, cmd, ErrorKind::Usage, m, Some(&hint)),
         },
         _ => None,
     };
@@ -101,7 +102,7 @@ pub fn hid_flash(
     }
     let boot = match open_waiting(id, topology.as_deref(), wait) {
         Ok(boot) => boot,
-        Err(e) => return hid_error(cli, CMD, e),
+        Err(e) => return hid_error(cli, cmd, e),
     };
     // en: An ELF linked for more RAM than the part has would be written and then fail at its
     // first instruction (see `check_ram`). The chip id is the one the write reads anyway.
@@ -120,12 +121,12 @@ pub fn hid_flash(
             Ok(()) => format!("{m} (nothing written; the application in flash was started again)"),
             Err(_) => m,
         };
-        return fail(cli, CMD, ErrorKind::Usage, m, Some(hint));
+        return fail(cli, cmd, ErrorKind::Usage, m, Some(hint));
     }
     // Too large for the part: said before "writing ...", and back to the application as above.
     if let Err(e) = boot.check_size(image.len()) {
         let _ = boot.run_app();
-        return hid_error(cli, CMD, e);
+        return hid_error(cli, cmd, e);
     }
     // en: What is going on, on stderr whatever --progress says (the IDE runs with none and shows
     // only stderr): the size, every quarter of the sectors, and the start of the application -
@@ -151,11 +152,11 @@ pub fn hid_flash(
         }
     }) {
         Ok(report) => report,
-        Err(e) => return hid_error(cli, CMD, e),
+        Err(e) => return hid_error(cli, cmd, e),
     };
 
     if cli.json {
-        let mut env = ResultEnvelope::success(CMD);
+        let mut env = ResultEnvelope::success(cmd);
         env.result = Some(serde_json::json!({
             "flash": {
                 "bytes": report.bytes,

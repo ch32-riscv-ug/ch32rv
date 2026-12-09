@@ -380,15 +380,16 @@ fn run_command(cli: &Cli) -> std::process::ExitCode {
             wait,
             device,
             erase,
-            unprotect,
+            // Taken, but the HID bootloader cannot turn protection off (cmd_boot::hid_flash).
+            unprotect: _,
         })) => cmd_boot::hid_flash(
             cli,
+            "boot.hid.flash",
             file,
             usb_id.as_deref(),
             *wait,
             device.as_deref(),
             *erase,
-            *unprotect,
         ),
         Command::Boot(BootCmd::Dfu(DfuCmd::Flash {
             file,

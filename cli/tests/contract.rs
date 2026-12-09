@@ -119,6 +119,23 @@ fn cases() -> Vec<(Vec<String>, &'static str, bool)> {
             "isp.flash",
             true,
         ),
+        // `flash` to a HID bootloader's address: the envelope names the command run (`flash`),
+        // the route is result.flash.programmer ("hid").
+        (
+            s(&[
+                "--json",
+                "--progress",
+                "none",
+                "--replay",
+                &replay("hid-flash-v003.ndjson"),
+                "flash",
+                "--probe",
+                "ch32rv-hid://3-2.4",
+                &input("runtest-ch32v003.bin"),
+            ]),
+            "flash",
+            true,
+        ),
         (
             s(&[
                 "--json",
@@ -332,6 +349,7 @@ fn flash_results_share_one_shape() {
         }
         assert!(f["verified"].is_boolean() || f["verified"].is_null(), "{v}");
         let programmer = match cmd {
+            "flash" if a.iter().any(|x| x.starts_with("ch32rv-hid://")) => "hid",
             "flash" => "stub",
             "boot.hid.flash" => "hid",
             "isp.flash" => "isp",
