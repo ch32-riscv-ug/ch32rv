@@ -302,9 +302,16 @@ fn stream_port(
                 cmd,
                 ErrorKind::DeviceOpenFailed,
                 format!("cannot open the serial port {port_path}: {e}"),
-                Some(
-                    "close whatever else has the port open (a serial monitor, another `ch32rv monitor`), or name another with --port",
-                ),
+                // A port that is not there is a wrong name, not one held by another program.
+                Some(match e.kind() {
+                    serialport::ErrorKind::NoDevice
+                    | serialport::ErrorKind::Io(std::io::ErrorKind::NotFound) => {
+                        "check the port's name; `ch32rv probe list` shows each probe's serial port"
+                    }
+                    _ => {
+                        "close whatever else has the port open (a serial monitor, another `ch32rv monitor`), or name another with --port"
+                    }
+                }),
             );
         }
     };
