@@ -818,7 +818,7 @@ fn no_answer_hint(wire: WireKind, next: Option<&str>) -> String {
 /// en: A failed attach: the target not answering ([`attach_text`]) with what to check, anything
 /// else as [`oep_fail`] says it (same exit kinds). ja: attach の失敗(exit の種類は oep_fail と同じ)。
 fn attach_fail(cli: &Cli, cmd: &str, e: OepError, wire: WireKind, next: Option<&str>) -> ExitCode {
-    if matches!(e, OepError::Failed { .. }) {
+    if matches!(e, OepError::Failed { .. } | OepError::NotHalted(_)) {
         let hint = no_answer_hint(wire, next);
         return fail(
             cli,
@@ -1749,7 +1749,7 @@ fn flash_attached(
         });
     if !skipped
         && args.erase == ch32rv_contract::policy::EraseMode::Chip
-        && let Err((kind, msg)) = crate::cmd_flash::chip_erase_size(
+        && let Err((kind, msg, hint)) = crate::cmd_flash::chip_erase_size(
             &family,
             chip_id.and_then(
                 |id| match ch32rv_target::Db::builtin().resolve_by_chip_id(id) {
@@ -1758,15 +1758,26 @@ fn flash_attached(
                 },
             ),
         )
+        .map_err(|(k, m)| (k, m, None))
         .and_then(|size| {
-            // A CH32H417 whose core 0 fails it gets it again through core 1.
+            // A CH32H417 whose core 0 fails it gets it again through core 1. The error comes
+            // back as text: its hint is taken while it is still typed.
+            let mut hint = None;
             flash_dm_on(&mut t, Some(&family), |dm| {
-                crate::cmd_flash::chip_erase_ops(dm, &family, size)
+                crate::cmd_flash::chip_erase_ops(dm, &family, size).inspect_err(|e| {
+                    hint = crate::cmd_flash::LinkHint::link_hint(e);
+                })
             })
-            .map_err(|e| (ErrorKind::TransferFailed, format!("chip erase failed: {e}")))
+            .map_err(|e| {
+                (
+                    ErrorKind::TransferFailed,
+                    format!("erasing the chip failed: {e}"),
+                    hint,
+                )
+            })
         })
     {
-        return fail(cli, CMD, kind, msg, None);
+        return fail(cli, CMD, kind, msg, hint);
     }
     let report = if skipped {
         ch32rv_flash::loader::LoaderReport::default()

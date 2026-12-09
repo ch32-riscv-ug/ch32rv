@@ -302,7 +302,8 @@ fn halt_after_attach(p: &mut Probe, connection: u32) -> Result<(), OepError> {
         let a = check(p.call(func, dm::op::HALT, body)?)?;
         return match a.first() {
             Some(&s) if s == status::OK => Ok(()),
-            _ => Err(OepError::Malformed("halt after attach failed".into())),
+            Some(&s) => Err(OepError::NotHalted(format!("halt: status 0x{s:02x}"))),
+            None => Err(OepError::Malformed("halt answer is empty".into())),
         };
     }
     // haltreq, wait for allhalted (DMSTATUS bit 9), then drop haltreq (dmactive kept).
@@ -320,7 +321,10 @@ fn halt_after_attach(p: &mut Probe, connection: u32) -> Result<(), OepError> {
     let a = check(p.call(func, dm::op::DMI, pl)?)?;
     match a.get(2) {
         Some(&s) if s == status::OK => Ok(()),
-        _ => Err(OepError::Malformed("halt after attach (dmi) failed".into())),
+        Some(&s) => Err(OepError::NotHalted(format!(
+            "dmi haltreq: status 0x{s:02x}"
+        ))),
+        None => Err(OepError::Malformed("halt (dmi) answer cut short".into())),
     }
 }
 

@@ -383,12 +383,13 @@ pub(crate) fn loader_chip_erase<T: ch32rv_dmi::DtmAccess>(
     dtm: &mut T,
     family: &str,
     flash_size: Option<u32>,
-) -> Result<(), (ErrorKind, String)> {
-    let size = chip_erase_size(family, flash_size)?;
+) -> Result<(), (ErrorKind, String, Option<&'static str>)> {
+    let size = chip_erase_size(family, flash_size).map_err(|(k, m)| (k, m, None))?;
     chip_erase_ops(&mut ch32rv_dmi::DebugModule::new(dtm), family, size).map_err(|e| {
         (
             ErrorKind::TransferFailed,
             format!("erasing the chip failed: {e}"),
+            e.link_hint(),
         )
     })
 }
@@ -448,7 +449,15 @@ pub(crate) fn chip_erase_ops<T: ch32rv_dmi::DtmAccess>(
         } else {
             dm.flash_page_erase(addr, profile.mode)
         };
-        r.map_err(|e| ch32rv_dmi::DmiError::OperationFailed(format!("at 0x{addr:08x}: {e}")))?;
+        // en: Only the target's own failure takes the address; a failed exchange with the probe
+        // (Transport / Timeout) stays what it is, so it keeps its power / wiring hint (LinkHint).
+        // ja: target 自身の失敗にだけ番地を付ける。probe とのやりとりの失敗はそのまま(配線の hint が残る)。
+        r.map_err(|e| match e {
+            ch32rv_dmi::DmiError::OperationFailed(m) => {
+                ch32rv_dmi::DmiError::OperationFailed(format!("at 0x{addr:08x}: {m}"))
+            }
+            e => e,
+        })?;
     }
     Ok(())
 }
@@ -1840,6 +1849,7 @@ fn flash_via_loader(
                 (
                     ErrorKind::TransferFailed,
                     format!("erasing the chip failed: {e}"),
+                    e.link_hint(),
                 )
             })
         } else {
@@ -1849,8 +1859,8 @@ fn flash_via_loader(
                 (flash_size > 0).then_some(flash_size),
             )
         };
-        if let Err((kind, msg)) = erased {
-            return fail(cli, CMD, kind, msg, None);
+        if let Err((kind, msg, hint)) = erased {
+            return fail(cli, CMD, kind, msg, hint);
         }
     }
     let result = {
@@ -2179,10 +2189,15 @@ fn erase_oep(cli: &Cli, args: &crate::args::EraseArgs) -> ExitCode {
                     last = Some((
                         ErrorKind::AttachFailed,
                         format!("could not halt the target: {e}"),
+                        Some(HALT_HINT),
                     ));
                     continue;
                 }
-                match t.with_flash_dm(|dm| chip_erase_ops(dm, family, flash_bytes)) {
+                // The error comes back as text: its hint is taken while it is still typed.
+                let mut hint = None;
+                match t.with_flash_dm(|dm| {
+                    chip_erase_ops(dm, family, flash_bytes).inspect_err(|e| hint = e.link_hint())
+                }) {
                     Ok(()) => {
                         last = None;
                         break;
@@ -2191,12 +2206,13 @@ fn erase_oep(cli: &Cli, args: &crate::args::EraseArgs) -> ExitCode {
                         last = Some((
                             ErrorKind::TransferFailed,
                             format!("erasing the chip failed: {e}"),
+                            hint,
                         ))
                     }
                 }
             }
-            if let Some((kind, msg)) = last {
-                return fail(cli, CMD, kind, msg, None);
+            if let Some((kind, msg, hint)) = last {
+                return fail(cli, CMD, kind, msg, hint);
             }
             if cli.json {
                 let mut env = ResultEnvelope::success(CMD);

@@ -38,6 +38,11 @@ pub enum OepError {
     Failed { outcome: u8, payload: Vec<u8> },
     #[error("the probe's answer is malformed: {0}")]
     Malformed(String),
+    /// en: The attach answered, but the hart did not halt after it: the target's side, not the
+    /// probe's (it read "the probe's answer is malformed" before). ja: attach は答えたが hart が
+    /// 止まらなかった。probe ではなく target の側(以前は malformed と出ていた)。
+    #[error("the target did not halt after the attach ({0})")]
+    NotHalted(String),
     #[error("the probe has no interface `{0}`")]
     NoInterface(String),
     /// en: The wire takes its pins from the host and no labels name them (host guide §5.3).
