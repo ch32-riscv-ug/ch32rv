@@ -135,6 +135,7 @@ dependencies = [
  "ch32rv-oep",
  "ch32rv-target",
  "ch32rv-usb",
+ "ch32rv-usb-wch-win",
  "ch32rv-wchlink",
  "clap",
  "clap_complete",

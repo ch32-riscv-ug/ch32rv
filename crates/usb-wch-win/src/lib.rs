@@ -19,6 +19,10 @@ mod sys;
 
 #[cfg(windows)]
 pub use sys::{Ch375Device, DeviceInterface, list_interfaces};
+#[cfg(windows)]
+mod stdio;
+#[cfg(windows)]
+pub use stdio::without_inherited_std_handles;
 
 use thiserror::Error;
 

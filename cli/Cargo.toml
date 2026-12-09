@@ -35,6 +35,11 @@ socket2 = { workspace = true }
 sha2 = { workspace = true }
 
 # en: TIOCEXCL on the raw tty open (SDI). ja: 素の tty open(SDI)に TIOCEXCL。
+[target.'cfg(windows)'.dependencies]
+# en: Its FFI: a detached broker started without this process's standard handles.
+# ja: その FFI(標準ハンドルを渡さずにブローカーを起動する)。
+ch32rv-usb-wch-win = { workspace = true }
+
 [target.'cfg(unix)'.dependencies]
 rustix = { workspace = true }
 

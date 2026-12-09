@@ -646,17 +646,23 @@ fn spawn_broker(target: &BrokerTarget) -> Result<(), String> {
         // ja: breakaway を許さない job の中では、その flag は ERROR_ACCESS_DENIED。その時は job の中で
         // 起動する(job と一緒に終わるが、このコマンドとは一緒に終わらない)。
         const ERROR_ACCESS_DENIED: i32 = 5;
-        match cmd.spawn() {
+        // Without this process's standard handles: the broker outlives this command, and holding
+        // the caller's stdout pipe made the caller wait for the broker's end (found by [dev-win]).
+        let spawn = |c: &mut std::process::Command| {
+            ch32rv_usb_wch_win::without_inherited_std_handles(|| c.spawn())
+        };
+        let started = match spawn(&mut cmd) {
             Err(e) if e.raw_os_error() == Some(ERROR_ACCESS_DENIED) => {
                 cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+                spawn(&mut cmd)
             }
-            r => {
-                return r
-                    .map(|_| ())
-                    .map_err(|e| format!("could not start the probe's broker: {e}"));
-            }
-        }
+            r => r,
+        };
+        started
+            .map(|_| ())
+            .map_err(|e| format!("could not start the probe's broker: {e}"))
     }
+    #[cfg(not(windows))]
     cmd.spawn()
         .map(|_| ())
         .map_err(|e| format!("could not start the probe's broker: {e}"))
