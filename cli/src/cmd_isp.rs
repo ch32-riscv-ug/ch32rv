@@ -91,10 +91,10 @@ fn open_with(cli: &Cli, cmd: &str, args: &IspArgs, entry: IspEntry) -> Result<Op
                 cmd,
                 ErrorKind::CapabilityUnsupported,
                 format!(
-                    "{chip} has no USB peripheral, so it has no factory USB ISP bootloader to wait for"
+                    "{chip} has no USB peripheral, so it has no factory USB ISP bootloader to wait for; its software-USB HID bootloader (rv003usb, UIAPduino) can only be written"
                 ),
                 Some(
-                    "pick the port of the debug probe the board is wired to (wchlink:// or oep://); a board with a software-USB HID bootloader (rv003usb, UIAPduino) is written by `boot hid flash`",
+                    "`isp flash` on this port writes through the HID bootloader; for anything else pick the port of the debug probe the board is wired to (wchlink:// or oep://)",
                 ),
             ));
         }
@@ -913,6 +913,30 @@ fn flash(
             None,
             args.wait,
             Some(&device),
+            erase,
+            unprotect,
+        );
+    }
+    // en: The IDE's waiting port with a chip that has no USB peripheral (the DB says): its only USB
+    // bootloader is a software-USB HID one (rv003usb, UIAPduino's), so the write waits for that
+    // and goes through it - the port and the chip pick the way, not a per-board upload tool.
+    // ja: 待つポートで USB の周辺の無いチップ(DB による)。USB の bootloader はソフトウェア USB の
+    // HID のものだけなので、それを待って書く(行き先は口と石で決まる。板ごとの道具ではない)。
+    if let Some(device) = args.device.as_deref()
+        && let Some(chip) = cli.chip.as_deref()
+        && waits_for_hid(device, args.transport, chip)
+    {
+        if !cli.json {
+            eprintln!(
+                "{chip} has no USB peripheral: waiting for its software-USB HID bootloader (1209:b803 or 1209:b003) instead of the factory USB ISP"
+            );
+        }
+        return crate::cmd_boot::hid_flash(
+            cli,
+            file,
+            None,
+            args.wait,
+            Some(device),
             erase,
             unprotect,
         );
@@ -1988,6 +2012,15 @@ pub(crate) const WAIT_FOR_BOOT: &str = "WAIT_FOR_BOOT";
 /// How long the waiting port waits for the bootloader, at least (`--wait` may make it longer).
 pub(crate) const BOOT_WAIT: Duration = Duration::from_secs(60);
 
+/// en: Whether `isp flash` to `device` waits for a software-USB HID bootloader instead of the
+/// factory USB ISP: the waiting port over USB, with a chip that has no USB peripheral.
+/// ja: `isp flash` が工場 ISP ではなくソフトウェア USB の HID bootloader を待つか。
+fn waits_for_hid(device: &str, transport: IspTransport, chip: &str) -> bool {
+    matches!(wait_for_boot(device), Some(Ok(())))
+        && transport != IspTransport::Uart
+        && ch32rv_target::Db::builtin().chip_has_usb(chip) == Some(false)
+}
+
 /// en: Whether `d` is the waiting port: `Some(Ok)` for `ch32rv-bootloader://WAIT_FOR_BOOT` (case
 /// aside), `Some(Err)` for anything else after that scheme, `None` for another form.
 /// ja: 待つポートか。`ch32rv-bootloader://` の後ろが WAIT_FOR_BOOT 以外ならエラー。
@@ -2204,6 +2237,29 @@ fn hid_bootloader_at(topology: &str) -> bool {
 mod tests {
     use super::*;
     use ch32rv_flash::StoreRegion;
+
+    #[test]
+    fn the_waiting_port_takes_a_chip_with_no_usb_to_its_hid_bootloader() {
+        let wait = "ch32rv-bootloader://WAIT_FOR_BOOT";
+        for chip in [
+            "CH32V003",
+            "CH32V006",
+            "CH32V006F8U6",
+            "CH32V002",
+            "CH32M007",
+        ] {
+            assert!(waits_for_hid(wait, IspTransport::Usb, chip), "{chip}");
+            assert!(!waits_for_hid(wait, IspTransport::Uart, chip), "{chip}");
+            assert!(
+                !waits_for_hid("ch32rv-isp://3-2.4", IspTransport::Usb, chip),
+                "{chip}"
+            );
+        }
+        // A chip with USB keeps waiting for its factory USB ISP.
+        for chip in ["CH32V203", "CH32X035", "CH32V307"] {
+            assert!(!waits_for_hid(wait, IspTransport::Usb, chip), "{chip}");
+        }
+    }
 
     #[test]
     fn isp_erase_plan_per_mode() {

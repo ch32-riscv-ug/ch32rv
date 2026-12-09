@@ -984,7 +984,23 @@ impl Db {
                 None => {}
             }
         }
-        known.then_some(false)
+        if known {
+            return Some(false);
+        }
+        // en: A SKU the USB table has no row for (CH32V006F8U6 / K8U6 are missing from
+        // ch32-device-data's capabilities): its family's answer, when its other parts agree.
+        // ja: USB の表に行の無い SKU は、family の他の部品が揃って言う答え。
+        let sku = self
+            .skus
+            .iter()
+            .find(|s| s.sku.eq_ignore_ascii_case(name))?;
+        let mut answers = self
+            .skus
+            .iter()
+            .filter(|s| s.family == sku.family)
+            .filter_map(|s| part_has_usb(&s.sku));
+        let first = answers.next()?;
+        answers.all(|a| a == first).then_some(first)
     }
 
     /// en: When `name` is a SKU with a known device id and the chip read (`chip_id`) is another
@@ -1275,6 +1291,9 @@ mod tests {
             ("CH32V003", Some(false)),
             ("CH32V003F4P6", Some(false)),
             ("CH32V006", Some(false)),
+            // No row in the USB table: the family's parts agree (WeAct's V006 board).
+            ("CH32V006F8U6", Some(false)),
+            ("CH32V006K8U6", Some(false)),
             ("CH32X035", Some(true)),
             ("CH32X035G8U6", Some(true)),
             ("CH32M030", Some(true)),

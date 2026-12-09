@@ -222,15 +222,17 @@ fn device_forms_are_checked_before_anything_is_opened() {
 }
 
 /// The IDE's waiting port (`ch32rv-bootloader://WAIT_FOR_BOOT`, docs/freeze-decisions.ja.md §2):
-/// a chip with no USB is refused before any wait, another word after the scheme is a usage
-/// error, and it is a write target - not a probe, and not `boot dfu`'s.
+/// `isp flash` with a chip that has no USB writes through its software-USB HID bootloader
+/// instead, anything else with such a chip is refused before any wait, another word after the
+/// scheme is a usage error, and it is a write target - not a probe, and not `boot dfu`'s.
 #[test]
 fn the_waiting_port_refuses_what_it_cannot_wait_for() {
     let img = image();
     let wait = "ch32rv-bootloader://WAIT_FOR_BOOT";
+    // (`isp flash` itself waits for the HID bootloader: cmd_isp's `waits_for_hid` test.)
     for chip in ["CH32V003", "CH32V006"] {
         refused(
-            &["--chip", chip, "isp", "flash", &img, "--device", wait],
+            &["--chip", chip, "isp", "info", "--device", wait],
             "has no USB peripheral",
         );
     }
