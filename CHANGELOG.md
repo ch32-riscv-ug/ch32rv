@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.56.0 - 2026-12-09
+
 - (EN) JSON: the envelope's `cmd` is the command that was run, also when ch32rv writes through another route: `flash --probe ch32rv-hid://…` / `ch32rv-app://…` and `isp flash` to the waiting port with a chip without USB now say `flash` / `isp.flash`, not `boot.hid.flash` / `isp.flash` (the route is `result.flash.programmer`, `hid` / `isp`). Before, one call gave a different `cmd` for a failure before the hand-over than for the result after it. `flash`'s result may carry `device` when it went through ISP (contract schema).
 - (JA) JSON: envelope の `cmd` は、ch32rv が別の経路で書くときも、実行されたコマンドの名前にした。`flash --probe ch32rv-hid://…` / `ch32rv-app://…` と、USB の無いチップで待つポートへの `isp flash` は、`boot.hid.flash` / `isp.flash` ではなく `flash` / `isp.flash` と言う(経路は `result.flash.programmer` の `hid` / `isp`)。以前は同じ呼び出しでも、回す前の失敗と回した後の結果で `cmd` が違った。`flash` の結果は ISP を通ったとき `device` を持ちうる(契約のスキーマ)。
 - (EN) Fix (Windows): a command that started an OEP probe's broker handed it its own stdout / stderr (CreateProcess passes every inheritable handle, `Stdio::null()` notwithstanding), so a caller reading the command's output to its end (arduino-cli, the IDE's upload and monitor, a script's captured output) waited until the broker lingered out, about 3 s each time, though ch32rv itself had ended. The broker is now started without this process's standard handles. Found by [dev-win] (ch32rv ended at 137 ms, its stdout at 3425 ms).
