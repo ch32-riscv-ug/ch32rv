@@ -45,7 +45,7 @@ const WRITTEN_RESET_HINT: &str =
 /// power to the reset (UIAPduino: the host saw D- drop and the hub cut the port mid-write).
 /// ja: 書く前の reset-halt の後で書き込み / 照合が失敗したときに足す hint(USB の口から給電される
 /// 板は reset で給電を失うことがある)。
-pub(crate) const BEFORE_HALT_HINT: &str = "a board powered through its own USB port (UIAPduino) can lose that power to the reset before writing: try --before halt";
+pub(crate) const BEFORE_HALT_HINT: &str = "if the target's own USB is connected to a host, the reset before writing can cost the board its power (UIAPduino): try --before halt";
 
 /// en: `hint`, with [`BEFORE_HALT_HINT`] after it when the target was reset-halted before writing
 /// and the failure is not a refusal of the target's protection.
@@ -816,8 +816,37 @@ fn flash_once(cli: &Cli, args: &FlashArgs, addr: Option<crate::oep::OepAddr>) ->
         return protected_refusal(cli, CMD, &part);
     }
 
-    if args.programmer == crate::args::ProgrammerChoice::Loader {
-        return flash_via_loader(cli, args, &bytes, session, warnings);
+    // en: `--before`: whether the target's USB is in use by a host decides `auto`; a software
+    // USB's D- is held low from here while it is halted (see usb_host). The reads used the
+    // Link's PROGBUF (the V003 stub erases with it): a fresh attach puts it back.
+    // ja: `--before` を決める(`auto` は USB がホストに使われているか)。ソフト USB の D- はここから
+    // 止まっている間 low に保つ。読み出しで Link の PROGBUF を使ったので attach し直す。
+    let stop = {
+        let family = crate::cmd_target::db_family_of(&mut session);
+        let mut t = ch32rv_dmi::DmTarget::new(session.link());
+        crate::usb_host::decide(&mut t, &family, args.before)
+    };
+    crate::usb_host::note(cli, args.before, &stop);
+    if stop.touched {
+        session.link().detach_chip().ok();
+        let _ = session.link().attach_chip();
+    }
+
+    // en: A target whose USB a host uses is written by ch32rv's RAM loader, not WCH's stub: the
+    // stub reset a CH32X035 at the start of its write (the host saw an unplug the moment the
+    // program phase began, 2026-12-09; the loader kept it enumerated until the reset after
+    // writing). Not when the loader path refuses a flag the stub path takes.
+    // ja: USB をホストが使っている target は WCH の stub でなく ch32rv の RAM loader で書く(stub は
+    // 書き始めに X035 を reset した。loader なら書き終わりの reset まで列挙されたまま)。loader の
+    // 経路が断るフラグがあるときは stub のまま。
+    let for_usb_host = stop.host.is_some()
+        && params_for_family(session.attach.family_byte).is_some()
+        && !args.preverify
+        && loader_refusals(args).is_empty()
+        && ch32rv_flash::loader::plan_for_family(&crate::cmd_target::db_family_of(&mut session))
+            .is_some();
+    if args.programmer == crate::args::ProgrammerChoice::Loader || for_usb_host {
+        return flash_via_loader(cli, args, &bytes, session, warnings, stop);
     }
 
     let family = session.attach.family_byte;
@@ -830,7 +859,7 @@ fn flash_once(cli: &Cli, args: &FlashArgs, addr: Option<crate::oep::OepAddr>) ->
         && ch32rv_flash::loader::plan_for_family(&crate::cmd_target::db_family_of(&mut session))
             .is_some();
     if loader_plan {
-        return flash_via_loader(cli, args, &bytes, session, warnings);
+        return flash_via_loader(cli, args, &bytes, session, warnings, stop);
     }
     let programmer = match params_for_family(family) {
         Some(fp) => Programmer::Stub(Box::new(fp)),
@@ -966,6 +995,11 @@ fn flash_once(cli: &Cli, args: &FlashArgs, addr: Option<crate::oep::OepAddr>) ->
         session.link().detach_chip().ok();
         let _ = session.link().attach_chip();
         if already_matches {
+            if args.reset == ResetPolicy::None
+                && let Some(held) = stop.held
+            {
+                crate::usb_host::release(&mut ch32rv_dmi::DmTarget::new(session.link()), held);
+            }
             return finish_flash(
                 cli,
                 CMD,
@@ -1315,9 +1349,9 @@ fn flash_once(cli: &Cli, args: &FlashArgs, addr: Option<crate::oep::OepAddr>) ->
     // 消去に使う PROGBUF を失うおそれがある。X035 / L103 は確かめるまで入れない。
     // `--before halt`: no reset (the host of a USB board sees one); halted in place instead.
     let reset_halted = matches!(programmer, Programmer::Stub(_))
-        && args.before == crate::args::BeforeMode::ResetHalt
+        && stop.mode == crate::args::BeforeMode::ResetHalt
         && stub_reset_halts(session.attach.family_byte);
-    if matches!(programmer, Programmer::Stub(_)) && args.before == crate::args::BeforeMode::Halt {
+    if matches!(programmer, Programmer::Stub(_)) && stop.mode == crate::args::BeforeMode::Halt {
         let family = crate::cmd_target::db_family_of(&mut session);
         let mut t = ch32rv_dmi::DmTarget::new(session.link());
         if let Err(e) = crate::cmd_target::halt_in_place(&mut t, &family) {
@@ -1532,6 +1566,11 @@ fn flash_once(cli: &Cli, args: &FlashArgs, addr: Option<crate::oep::OepAddr>) ->
         scope: erase.as_str(),
         store: store_method.map(|m| store_json(store, m)),
     };
+    if args.reset == ResetPolicy::None
+        && let Some(held) = stop.held
+    {
+        crate::usb_host::release(&mut ch32rv_dmi::DmTarget::new(session.link()), held);
+    }
     finish_flash(
         cli,
         CMD,
@@ -1795,6 +1834,7 @@ fn flash_via_loader(
     bytes: &[u8],
     mut session: Session,
     warnings: Vec<Warning>,
+    stop: crate::usb_host::Stop,
 ) -> ExitCode {
     const CMD: &str = "flash";
     // en: `--confirm-run` is not refused although nothing checks it here: the Arduino recipes
@@ -1858,7 +1898,7 @@ fn flash_via_loader(
     // link mid-write. The hart is halted where it is instead.
     // ja: H417 では reset-halt しない(リセット直後に止まらず、RAM に写したコードが走ってから止まる。
     // そのコードが PB8 / PB9 を USB にすると書き込みの途中で線が切れる)。今いる所で止める。
-    let halted = if args.before == crate::args::BeforeMode::Halt {
+    let halted = if stop.mode == crate::args::BeforeMode::Halt {
         // `--before halt`: in place, watchdogs frozen, the IWDG reloaded before each run.
         plan.watchdog_kr = crate::cmd_target::iwdg_key_register(&family);
         crate::cmd_target::halt_in_place(&mut ch32rv_dmi::DmTarget::new(session.link()), &family)
@@ -1910,7 +1950,7 @@ fn flash_via_loader(
         Ok(r) => r,
         Err(e) => {
             let kind = loader_error_kind(&e);
-            let reset_halted = args.before == crate::args::BeforeMode::ResetHalt
+            let reset_halted = stop.mode == crate::args::BeforeMode::ResetHalt
                 && !family.eq_ignore_ascii_case("CH32H417");
             return fail(
                 cli,
@@ -1936,7 +1976,12 @@ fn flash_via_loader(
             .dm()
             .reset_halt()
             .map_err(|e| format!("could not reset and halt the target: {e}")),
-        ResetPolicy::None => Ok(()),
+        ResetPolicy::None => {
+            if let Some(held) = stop.held {
+                crate::usb_host::release(&mut ch32rv_dmi::DmTarget::new(session.link()), held);
+            }
+            Ok(())
+        }
     };
     if let Err(e) = reset {
         return fail(

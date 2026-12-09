@@ -38,6 +38,7 @@ mod parse;
 mod progress;
 mod session;
 mod source;
+mod usb_host;
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};

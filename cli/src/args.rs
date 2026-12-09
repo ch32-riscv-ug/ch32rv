@@ -194,12 +194,14 @@ pub struct FlashArgs {
     pub preverify: bool,
     #[arg(long, value_enum, default_value = "run")]
     pub reset: ResetPolicy,
-    /// How the target is stopped before it is written: reset-halt (reset it and halt at the reset
-    /// vector: the peripherals and a running watchdog start over) | halt (halt it where it runs,
-    /// no reset - for a board whose reset its USB host sees, such as a USB device powered by its
-    /// port; the watchdogs are frozen while it is halted and the IWDG is reloaded before each
-    /// loader run). Debug-probe writes only
-    #[arg(long, value_enum, default_value = "reset-halt")]
+    /// How the target is stopped before it is written: auto (halt where it runs when the target's
+    /// own USB is in use by a host - a USB peripheral a host has enumerated, or software USB
+    /// (rv003usb) with a host's keep-alive - else reset-halt) | reset-halt (reset it and halt at
+    /// the reset vector: the peripherals and a running watchdog start over) | halt (halt it where
+    /// it runs, no reset: the watchdogs are frozen while it is halted and the IWDG is reloaded
+    /// before each loader run). halt and auto hold a software USB's D- low while it is halted, so
+    /// the host sees an unplug. Debug-probe writes only
+    #[arg(long, value_enum, default_value = "auto")]
     pub before: BeforeMode,
     /// Confirm the target is actually running after reset (exit 50 on failure)
     #[arg(long, value_enum, num_args = 0..=1, default_missing_value = "pc")]
@@ -225,6 +227,8 @@ pub struct FlashArgs {
 /// How `flash` stops the target before writing (`--before`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum BeforeMode {
+    /// Halt where it runs when the target's USB is in use by a host, else reset-halt.
+    Auto,
     /// Reset, then halt at the reset vector.
     ResetHalt,
     /// Halt where it runs (no reset); watchdogs frozen while halted.

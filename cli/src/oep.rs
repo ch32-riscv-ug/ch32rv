@@ -1718,12 +1718,16 @@ fn flash_attached(
     // ja: 最初の命令の前で止める(watchdog に途中で reset させない)。`--before halt` は reset せずに
     // その場で(USB の板では reset を host が抜き差しと見て、ハブが口の電源を切った)。watchdog は止め、
     // loader の run の前に IWDG を再装填する。
-    let stopped = match args.before {
-        crate::args::BeforeMode::ResetHalt => t.reset(ResetMode::HaltAtReset).map(|_| ()),
+    // `--before auto`: whether the target's USB is in use by a host (usb_host); a software USB's
+    // D- is held low while it is halted. ja: USB がホストに使われているかで決める。
+    let stop = crate::usb_host::decide(&mut t, &family, args.before);
+    crate::usb_host::note(cli, args.before, &stop);
+    let stopped = match stop.mode {
         crate::args::BeforeMode::Halt => {
             plan.watchdog_kr = crate::cmd_target::iwdg_key_register(&family);
             crate::cmd_target::halt_in_place(&mut t, &family)
         }
+        _ => t.reset(ResetMode::HaltAtReset).map(|_| ()),
     };
     if let Err(e) = stopped {
         return fail(
@@ -1788,7 +1792,7 @@ fn flash_attached(
                 let kind = crate::cmd_flash::loader_error_kind(&e);
                 let hint = log_hint.filter(|_| kind != ErrorKind::VerifyMismatch);
                 let hint = crate::cmd_flash::with_before_halt_hint(
-                    args.before == crate::args::BeforeMode::ResetHalt,
+                    stop.mode == crate::args::BeforeMode::ResetHalt,
                     kind,
                     hint.as_deref(),
                 );
@@ -1801,6 +1805,11 @@ fn flash_attached(
     let running = (args.reset == ch32rv_contract::policy::ResetPolicy::Run
         && args.confirm_run.is_some())
     .then_some(true);
+    if args.reset != ch32rv_contract::policy::ResetPolicy::Run
+        && let Some(held) = stop.held
+    {
+        crate::usb_host::release(&mut t, held);
+    }
     if args.reset == ch32rv_contract::policy::ResetPolicy::Run {
         crate::cmd_target::clear_reset_flags(&mut t, &family);
         // `--confirm-run` asks the probe to check that the hart runs (exit 50 when it does not).
