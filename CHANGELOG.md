@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.58.0 - 2026-12-09
+
 - (EN) Fix: `flash` through an OEP probe did not check that the image fits in code flash on parts that share their chip ID with other parts (CH32V103R8, CH32V006K8): a write past the end went ahead. On the V103, the 4 bytes at 0x08010000 went to the mirror of its first page and failed verify. On the V006, they faulted at 0x0800F800. The OEP path now uses the geometry those parts share, as the WCH-Link path did, and the `--chip` part's `flash_bytes` when the DB has no whole-code-flash figure for it. Such a write is now refused before anything is written (`do not fit in the chip's code flash`). Found by [core], who checked the end of code flash on 12 boards.
 - (JA) 修正: OEP probe 経由の `flash` は、chip ID をほかの型番と共有する型番(CH32V103R8、CH32V006K8)で、像が code flash に収まるかを確かめていなかった。そのため末尾を越える書き込みが通っていた。V103 では、0x08010000 への 4 バイトが先頭ページの鏡像に書かれ、照合で失敗した。V006 では 0x0800F800 で fault になった。OEP の経路でも、WCH-Link の経路と同じく、それらの型番に共通の大きさを使うようにした。DB に code flash 全体の大きさが無い型番では、`--chip` の型番の `flash_bytes` を使う。こうした書き込みは、何も書く前に断る(`do not fit in the chip's code flash`)。[core] が 12 枚のボードで code flash の末尾を確かめて見つけた。
 
