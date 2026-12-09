@@ -640,10 +640,26 @@ fn spawn_broker(target: &BrokerTarget) -> Result<(), String> {
         const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
         const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
         cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB);
+        // en: A job that does not allow breakaway (cargo's, an IDE's, a CI runner's or a
+        // service's) refuses that flag with ERROR_ACCESS_DENIED: start it inside the job then (it
+        // ends with the job, not with this command). Found by [dev-win] under `cargo test`.
+        // ja: breakaway を許さない job の中では、その flag は ERROR_ACCESS_DENIED。その時は job の中で
+        // 起動する(job と一緒に終わるが、このコマンドとは一緒に終わらない)。
+        const ERROR_ACCESS_DENIED: i32 = 5;
+        match cmd.spawn() {
+            Err(e) if e.raw_os_error() == Some(ERROR_ACCESS_DENIED) => {
+                cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+            }
+            r => {
+                return r
+                    .map(|_| ())
+                    .map_err(|e| format!("could not start the probe's broker: {e}"));
+            }
+        }
     }
     cmd.spawn()
         .map(|_| ())
-        .map_err(|e| format!("start the broker: {e}"))
+        .map_err(|e| format!("could not start the probe's broker: {e}"))
 }
 
 /// en: Why no link to a broker came: `busy` when the broker found the probe held by another host

@@ -156,8 +156,11 @@ pub fn test_runtime_dir() -> PathBuf {
 /// `c` with this test process's runtime directory (see [`test_runtime_dir`]).
 #[allow(dead_code)]
 pub fn with_runtime(mut c: Command) -> Command {
-    // ch32rv uses `$XDG_RUNTIME_DIR/ch32rv`.
+    // ch32rv uses `$XDG_RUNTIME_DIR/ch32rv`; the OEP brokers' directory is `%LOCALAPPDATA%\oep\brokers`
+    // on Windows, so that is moved too (it was the user's own there, and tests left .lock files).
     c.env("XDG_RUNTIME_DIR", test_runtime_dir());
+    #[cfg(windows)]
+    c.env("LOCALAPPDATA", test_runtime_dir());
     c
 }
 
