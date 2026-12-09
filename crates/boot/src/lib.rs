@@ -212,8 +212,9 @@ const RUN_APP: &[u8] = &[
 pub enum HidBootError {
     #[error("could not list the HID devices: {0}")]
     Init(String),
-    #[error("HID bootloader {0:04x}:{1:04x} was not found")]
-    NotFound(u16, u16),
+    /// The USB IDs looked for, as "1209:b803 or 1209:b003" (it named only the first before).
+    #[error("no HID bootloader ({0}) was found")]
+    NotFound(String),
     #[error("no HID bootloader at USB position {0}")]
     NotAt(String),
     #[error("{0} HID bootloaders are connected and this OS cannot tell them apart by position")]
@@ -311,6 +312,14 @@ fn target_for_chip_id(id: u32) -> Option<Target> {
     })
 }
 
+/// The USB IDs `ids` as "1209:b803 or 1209:b003", for messages.
+fn id_list(ids: &[(u16, u16)]) -> String {
+    ids.iter()
+        .map(|(v, p)| format!("{v:04x}:{p:04x}"))
+        .collect::<Vec<_>>()
+        .join(" or ")
+}
+
 pub struct HidBoot {
     device: HidBackend,
     vid: u16,
@@ -360,8 +369,7 @@ impl HidBoot {
                 }
                 return Ok(boot);
             }
-            let (vid, pid) = usb_id.unwrap_or(DEFAULT_HID_IDS[0]);
-            return Err(HidBootError::NotFound(vid, pid));
+            return Err(HidBootError::NotFound(id_list(ids)));
         }
 
         #[cfg(target_os = "linux")]
@@ -426,8 +434,7 @@ impl HidBoot {
                 .map_err(|e| HidBootError::Transfer(e.to_string()))?;
             return Self::start(device, vid, pid);
         }
-        let (vid, pid) = usb_id.unwrap_or(DEFAULT_HID_IDS[0]);
-        Err(HidBootError::NotFound(vid, pid))
+        Err(HidBootError::NotFound(id_list(ids)))
     }
 
     /// en: Linux, a position named: the USB device there from sysfs, with no HID enumeration (a
@@ -982,6 +989,15 @@ mod tests {
         }
         // Content that needs none keeps the mask 0.
         assert_eq!(chunk_mask(&[0u8; 64]), 0);
+    }
+
+    #[test]
+    fn not_found_names_every_id_looked_for() {
+        let e = HidBootError::NotFound(id_list(&DEFAULT_HID_IDS));
+        assert_eq!(
+            e.to_string(),
+            "no HID bootloader (1209:b803 or 1209:b003) was found"
+        );
     }
 
     #[test]

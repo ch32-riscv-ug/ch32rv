@@ -415,10 +415,8 @@ fn open_waiting(
                     "the application did not bring up its bootloader; waiting up to {} s more",
                     deadline.saturating_duration_since(Instant::now()).as_secs()
                 );
-                eprintln!(
-                    "  hold RESET, plug in USB, and release RESET right away \
-                     (a board with no HID bootloader is written over a debug probe)"
-                );
+                eprintln!("  {HID_ENTRY}");
+                eprintln!("  (a board with no HID bootloader is written over a debug probe)");
             }
         }
         if Instant::now() >= deadline {
@@ -458,10 +456,7 @@ fn open_waiting(
                     "waiting up to {} s for the HID bootloader ({id}) ...",
                     wait.as_secs()
                 );
-                eprintln!(
-                    "  hold RESET, plug in USB, and release RESET right away \
-                     (holding it longer makes the host give up enumerating)"
-                );
+                eprintln!("  {HID_ENTRY}");
             }
         }
         countdown.tick();
@@ -490,6 +485,18 @@ pub(crate) fn parse_usb_id(value: &str) -> Result<(u16, u16), String> {
     Ok((vid, pid))
 }
 
+/// en: How a board's HID bootloader is entered by hand, which depends on the bootloader: the
+/// UIAPduino's (1209:b803) on a short RESET at plug-in, rv003usb's (1209:b003, e.g. WeAct's V006
+/// boards) on the key it reads held at plug-in. It said only the UIAPduino's way before.
+/// ja: HID bootloader への手での入り方。bootloader で違う(UIAPduino は挿すときの短い RESET、
+/// rv003usb は挿すときに押したキー)。以前は UIAPduino のやり方だけ言っていた。
+macro_rules! hid_entry {
+    () => {
+        "UIAPduino (1209:b803): hold RESET, plug in USB, and release RESET right away; an rv003usb board (1209:b003): plug in USB holding the key its bootloader reads (KEY / BOOT); or upload from the running sketch's own port, which asks it"
+    };
+}
+const HID_ENTRY: &str = hid_entry!();
+
 fn hid_error(cli: &Cli, cmd: &str, error: HidBootError) -> ExitCode {
     let kind = match error {
         HidBootError::NotFound(..) | HidBootError::NotAt(_) => ErrorKind::DeviceNotFound,
@@ -503,9 +510,10 @@ fn hid_error(cli: &Cli, cmd: &str, error: HidBootError) -> ExitCode {
         }
     };
     let hint = match error {
-        HidBootError::NotFound(..) | HidBootError::NotAt(_) => Some(
-            "hold RESET, plug in USB, and release RESET right away; --wait <SECS> waits longer (a board with no HID bootloader is written over a debug probe)",
-        ),
+        HidBootError::NotFound(..) | HidBootError::NotAt(_) => Some(concat!(
+            hid_entry!(),
+            "; --wait <SECS> waits longer (a board with no HID bootloader is written over a debug probe)"
+        )),
         // en: The HID bootloader has no way to turn read protection off (--unprotect included):
         // a debug probe does. ja: HID の bootloader には保護を外す手段が無い(--unprotect でも)。
         HidBootError::ReadProtected(_) => Some(
@@ -514,11 +522,15 @@ fn hid_error(cli: &Cli, cmd: &str, error: HidBootError) -> ExitCode {
         HidBootError::Init(_) | HidBootError::Transfer(_) => Some(if cfg!(target_os = "linux") {
             "check permissions: the udev rules from `ch32rv doctor --emit-udev`; if the board was unplugged or reset, enter the bootloader again"
         } else {
-            "if the board was unplugged or reset, enter the bootloader again (hold RESET, plug in USB, release RESET right away)"
+            concat!(
+                "if the board was unplugged or reset, enter the bootloader again: ",
+                hid_entry!()
+            )
         }),
-        HidBootError::Timeout | HidBootError::FlashStatus(_) => Some(
-            "enter the bootloader again and retry: hold RESET, plug in USB, and release RESET right away",
-        ),
+        HidBootError::Timeout | HidBootError::FlashStatus(_) => Some(concat!(
+            "enter the bootloader again and retry: ",
+            hid_entry!()
+        )),
         HidBootError::Ambiguous(_) => Some("connect only the board to be written"),
         _ => None,
     };

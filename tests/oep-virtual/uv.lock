@@ -11,7 +11,7 @@ dependencies = [
 ]
 
 [package.metadata]
-requires-dist = [{ name = "oep-client-python", extras = ["acquire"], specifier = "==0.0.59" }]
+requires-dist = [{ name = "oep-client-python", extras = ["acquire"], specifier = "==0.0.66" }]
 
 [[package]]
 name = "hidapi"
@@ -147,7 +147,7 @@ wheels = [
 
 [[package]]
 name = "oep-client-python"
-version = "0.0.59"
+version = "0.0.66"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "hidapi" },
@@ -155,9 +155,9 @@ dependencies = [
     { name = "pyserial" },
     { name = "pyusb" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/9f/54/9d4090c34a2a77a6a9d15489f6072319de26cbf0bffcb6649d7402302528/oep_client_python-0.0.59.tar.gz", hash = "sha256:52c4e8a1456669546d9d50eed9628519707a5cef4da6f52a2c06a5007902caa6", size = 2288235, upload-time = "2026-11-19T01:17:53.527Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/78/58/b620fd9364bc67d9c8b89a0acdcb5b8ed089b981b1997c728f9f6b2d1ff8/oep_client_python-0.0.66.tar.gz", hash = "sha256:f7cfb9f94619cfb6f1a487c136cbd12b1172e5481f6a93dbbe16cb9bd37717ca", size = 2298223, upload-time = "2026-11-25T09:09:22.929Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/f3/5e/88353c3313e2ab9d2bfd25ea0922db559adbd2ae1e0ae1a97bd6128f2e49/oep_client_python-0.0.59-py3-none-any.whl", hash = "sha256:1ad156b1b60f225b72a54d577327126e8af97803522a2a33232602f7872874f9", size = 977217, upload-time = "2026-11-19T01:17:51.847Z" },
+    { url = "https://files.pythonhosted.org/packages/bf/ac/48fa9e336cb85f9247247535424b4245e1d76d1cd6741da3840fe2a8935f/oep_client_python-0.0.66-py3-none-any.whl", hash = "sha256:2f8732999328784e2f30e3c727275ec54478a02e642eec90415d1ea0530e2320", size = 961052, upload-time = "2026-11-25T09:09:21.242Z" },
 ]
 
 [package.optional-dependencies]

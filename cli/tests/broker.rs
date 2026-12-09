@@ -766,7 +766,7 @@ try:
     n = sum(p.channels[0].n for p in res.parts)
     assert res.complete and res.parts and n > 0, (res.lost, len(res.parts), n)
     assert len(seen) == 3 and seen == sorted(seen), seen
-    again = acquire.capture(hst, acquire.Request([("A", "GPIO10")], 10_000, 0, mode="stream", seconds=0.1,
+    again = acquire.capture(hst, acquire.Request([("A", "GPIO10")], 10_000, 0, mode="stream", duration_s=0.1,
                                                  spool_dir=sys.argv[2]))
     assert again.complete
     print("STREAMED", n)
