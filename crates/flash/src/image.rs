@@ -15,7 +15,7 @@ use thiserror::Error;
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum ImageError {
-    #[error("empty image")]
+    #[error("the image file is empty")]
     Empty,
     #[error("could not determine image format; pass --format")]
     UnknownFormat,
@@ -23,9 +23,9 @@ pub enum ImageError {
     Malformed(&'static str),
     #[error("Intel HEX: bad record at line {line}: {reason}")]
     Hex { line: usize, reason: String },
-    #[error("no loadable flash content found")]
+    #[error("the image has nothing to write to code flash (no loadable content)")]
     NoFlashContent,
-    #[error("segment at {addr:#010x} ({len} bytes) is outside the flash window")]
+    #[error("the image's {len} bytes at {addr:#010x} do not fit in the chip's code flash")]
     OutOfFlash { addr: u32, len: usize },
 }
 

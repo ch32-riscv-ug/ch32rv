@@ -372,20 +372,37 @@ pub enum WchLinkError {
     Usb(#[from] UsbError),
     #[error("not a WCH-Link in RISC-V mode ({0})")]
     NotRiscvMode(String),
-    #[error("probe replied with error (reason {reason:#04x}): {raw:02x?}")]
+    #[error(
+        "the probe reported that it could not carry out the request (WCH-Link reply {})",
+        hex_bytes(raw)
+    )]
     Protocol { reason: u8, raw: Vec<u8> },
-    #[error("unexpected response: {0:02x?}")]
+    #[error("the probe sent a reply ch32rv did not expect (WCH-Link reply {})", hex_bytes(.0))]
     UnexpectedResponse(Vec<u8>),
-    #[error("short write: {written} of {expected} bytes")]
+    #[error("the probe took only {written} of the {expected} bytes sent to it over USB")]
     ShortWrite { written: usize, expected: usize },
-    #[error("payload too long: {0} bytes")]
+    #[error(
+        "internal error: a {0}-byte command payload is longer than a WCH-Link command can carry"
+    )]
     PayloadTooLong(usize),
     /// The probe answered a command it does not implement (`0xff`).
     #[error("the probe does not support {0}")]
     Unsupported(&'static str),
     /// A Debug Module operation through the probe failed (the CH32M030's reset).
-    #[error("debug module: {0}")]
+    #[error("resetting the target through its debug module failed: {0}")]
     Dmi(String),
+}
+
+/// en: `81 55 01 02` style, for messages (an empty reply reads "none").
+/// ja: メッセージ用の 16 進表記(空なら "none")。
+fn hex_bytes(b: &[u8]) -> String {
+    if b.is_empty() {
+        return "none".to_owned();
+    }
+    b.iter()
+        .map(|x| format!("{x:02x}"))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// WCH-Link hardware variant, reported by GetProbeInfo (byte 2 of the payload).
@@ -1009,7 +1026,7 @@ impl WchLink {
     pub fn rst_out(&mut self, asserted: bool) -> Result<(), WchLinkError> {
         let reply = self.command(&Request::rst_out(asserted))?;
         if reply == [0xff] {
-            return Err(WchLinkError::Unsupported("RstOut"));
+            return Err(WchLinkError::Unsupported("driving its RST pin (RstOut)"));
         }
         Ok(())
     }
@@ -1092,7 +1109,9 @@ impl DtmAccess for WchLink {
             match r.status {
                 DmiStatus::Busy => continue,
                 DmiStatus::Failed => {
-                    return Err(DmiError::OperationFailed("dmi read failed".into()));
+                    return Err(DmiError::OperationFailed(
+                        "the probe reported a failed debug-module read".into(),
+                    ));
                 }
                 _ => return Ok(r.data),
             }
@@ -1108,7 +1127,9 @@ impl DtmAccess for WchLink {
             match r.status {
                 DmiStatus::Busy => continue,
                 DmiStatus::Failed => {
-                    return Err(DmiError::OperationFailed("dmi write failed".into()));
+                    return Err(DmiError::OperationFailed(
+                        "the probe reported a failed debug-module write".into(),
+                    ));
                 }
                 _ => {
                     if addr == 0x10 {

@@ -101,6 +101,14 @@ fn the_access_fix_names_this_executable() {
     );
 }
 
+/// en: What to try when the target does not answer on the debug pins: the common causes first
+/// (no power, wiring), then firmware that sleeps or takes the pins, then a protected target.
+/// ja: target がデバッグのピンで答えないときの次の手。多い原因(電源・配線)から。
+pub(crate) const NO_TARGET_HINT: &str = "check that the target is powered and that SWDIO / SWCLK \
+     (SWIO on 1-wire parts) and GND reach it; for firmware that sleeps or takes the debug pins, \
+     retry with --attach-wait 10 and press the target's RESET; for a protected or bricked target \
+     see `ch32rv recover`";
+
 impl SessionError {
     /// Opening the probe's USB device was denied (permissions / driver binding).
     pub(crate) fn access_denied(&self) -> bool {
@@ -126,7 +134,9 @@ impl std::fmt::Display for SessionError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             SessionError::Open(e) | SessionError::ProbeInfo(e) => write!(f, "{e}"),
-            SessionError::NoTarget => f.write_str("no target detected on the debug pins"),
+            SessionError::NoTarget => {
+                f.write_str("the target did not answer the probe on its debug pins")
+            }
             SessionError::Attach(m)
             | SessionError::ChipMismatch(m)
             | SessionError::ChipNotInDb(m)
@@ -142,7 +152,10 @@ impl Session {
             return Ok(());
         }
         if core != 1 || self.attach.family_byte != 0xc6 {
-            return Err("--core 1 requires an attached CH32H417 target".into());
+            return Err(format!(
+                "--core {core} needs a CH32H417 (core 1 is its second core), and the attached target is {}",
+                self.family()
+            ));
         }
         self.link.select_hart(core).map_err(|e| e.to_string())
     }
@@ -782,13 +795,19 @@ const DMCONTROL_HALT: u32 = 0x8000_0001; // haltreq | dmactive
 /// ja: NRST を押さえて接続する。押さえたまま attach して haltreq を立て、離してすぐ attach し直す
 /// (reset の後は AttachChip が要る)。起動直後にデバッグのピンを取る firmware が走る前に止める。
 fn attach_under_reset(link: &mut WchLink) -> Result<AttachInfo, SessionError> {
-    link.rst_out(true)
-        .map_err(|e| SessionError::Attach(format!("RstOut failed: {e}")))?;
+    link.rst_out(true).map_err(|e| {
+        SessionError::Attach(format!(
+            "the probe could not drive its RST line (--connect-under-reset): {e}"
+        ))
+    })?;
     std::thread::sleep(Duration::from_millis(20));
     let _ = link.attach_chip();
     let _ = link.dmi_op(DMCONTROL, DMCONTROL_HALT, 2);
-    link.rst_out(false)
-        .map_err(|e| SessionError::Attach(format!("RstOut failed: {e}")))?;
+    link.rst_out(false).map_err(|e| {
+        SessionError::Attach(format!(
+            "the probe could not drive its RST line (--connect-under-reset): {e}"
+        ))
+    })?;
     let mut last = None;
     for k in 0..12 {
         if k > 0 {
@@ -805,7 +824,9 @@ fn attach_under_reset(link: &mut WchLink) -> Result<AttachInfo, SessionError> {
     }
     Err(match last {
         Some(WchLinkError::Protocol { reason: 0x55, .. }) | None => SessionError::NoTarget,
-        Some(e) => SessionError::Attach(format!("attach under reset failed: {e}")),
+        Some(e) => SessionError::Attach(format!(
+            "the probe could not attach to the target under reset: {e}"
+        )),
     })
 }
 
@@ -837,14 +858,21 @@ fn attach_waiting(
             ) => {
                 return Err(SessionError::NoTarget);
             }
-            Err(e) => return Err(SessionError::Attach(format!("attach failed: {e}"))),
+            Err(e) => {
+                return Err(SessionError::Attach(format!(
+                    "the probe could not attach to the target: {e}"
+                )));
+            }
         }
     }
 }
 
 fn attach_once(link: &mut WchLink, speed: Speed) -> Result<AttachInfo, SessionError> {
-    link.set_speed_default(speed)
-        .map_err(|e| SessionError::Attach(format!("SetSpeed failed: {e}")))?;
+    link.set_speed_default(speed).map_err(|e| {
+        SessionError::Attach(format!(
+            "the probe did not take the debug speed (--speed): {e}"
+        ))
+    })?;
     if CONNECT_UNDER_RESET.load(std::sync::atomic::Ordering::Relaxed) {
         return attach_under_reset(link);
     }
@@ -856,7 +884,7 @@ fn attach_once(link: &mut WchLink, speed: Speed) -> Result<AttachInfo, SessionEr
         WchLinkError::Protocol { reason: 0x55, .. } | WchLinkError::UnexpectedResponse(_) => {
             SessionError::NoTarget
         }
-        other => SessionError::Attach(format!("attach failed: {other}")),
+        other => SessionError::Attach(format!("the probe could not attach to the target: {other}")),
     })
 }
 

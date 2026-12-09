@@ -748,13 +748,96 @@ fn oep_fail(cli: &Cli, cmd: &str, e: OepError) -> ExitCode {
             ErrorKind::DeviceNotFound,
             Some("this port does not answer OEP v1 (not an OEP probe, or its firmware is too old)"),
         ),
+        OepError::Link(ch32rv_oep::link::LinkError::Timeout(_)) => (
+            ErrorKind::TransferFailed,
+            Some(
+                "check that the probe is still connected (USB cable, network); a slow operation can be given longer with --timeout",
+            ),
+        ),
+        OepError::Link(ch32rv_oep::link::LinkError::Io(_)) => (
+            ErrorKind::TransferFailed,
+            Some("check that the probe is still connected (USB cable, network)"),
+        ),
         OepError::Link(_) => (ErrorKind::TransferFailed, None),
-        OepError::NoInterface(_) => (ErrorKind::CapabilityUnsupported, None),
+        OepError::NoInterface(_) => (
+            ErrorKind::CapabilityUnsupported,
+            Some(
+                "this probe (or its firmware) does not offer it; `ch32rv probe info --probe <address>` lists what it does",
+            ),
+        ),
         OepError::PinsNeeded { .. } => (ErrorKind::Usage, None),
+        OepError::SessionEnded => (
+            ErrorKind::TransferFailed,
+            Some("run the command again; if it keeps happening, another host is taking the probe"),
+        ),
+        OepError::Rejected { reason, .. }
+            if [
+                ch32rv_oep::registry::reject_reasons::UNKNOWN_FUNCTION,
+                ch32rv_oep::registry::reject_reasons::UNKNOWN_OPERATION,
+                ch32rv_oep::registry::reject_reasons::UNSUPPORTED,
+            ]
+            .contains(reason) =>
+        {
+            (
+                ErrorKind::TransferFailed,
+                Some("the probe's firmware may not offer this; check for a newer firmware"),
+            )
+        }
         _ => (ErrorKind::TransferFailed, None),
     };
     fail(cli, cmd, kind, e.to_string(), hint)
 }
+
+/// en: What a failed attach says: a completed failed answer (`outcome`) is the target not
+/// answering on its debug line, said as that (the probe's words kept after it); anything else
+/// as the error says it.
+/// ja: attach の失敗の文。完了した失敗(outcome)は target が debug の線で答えなかったもの。
+fn attach_text(e: &OepError) -> String {
+    match e {
+        OepError::Failed { outcome, .. } => {
+            format!("the target did not answer the probe (outcome 0x{outcome:02x})")
+        }
+        e => e.to_string(),
+    }
+}
+
+/// en: What to check when the target did not answer an attach on `wire`, then `next` (what this
+/// command can still try), if any. ja: attach に答えなかった target について確かめること。
+fn no_answer_hint(wire: WireKind, next: Option<&str>) -> String {
+    let lines = match wire {
+        WireKind::Swio => "SWIO and GND",
+        WireKind::Rvswd => "SWDIO, SWCLK and GND",
+    };
+    let check = format!("check that the target is powered and that its {lines} reach the probe");
+    match next {
+        Some(n) => format!("{check}; {n}"),
+        None => check,
+    }
+}
+
+/// en: A failed attach: the target not answering ([`attach_text`]) with what to check, anything
+/// else as [`oep_fail`] says it (same exit kinds). ja: attach の失敗(exit の種類は oep_fail と同じ)。
+fn attach_fail(cli: &Cli, cmd: &str, e: OepError, wire: WireKind, next: Option<&str>) -> ExitCode {
+    if matches!(e, OepError::Failed { .. }) {
+        let hint = no_answer_hint(wire, next);
+        return fail(
+            cli,
+            cmd,
+            ErrorKind::TransferFailed,
+            attach_text(&e),
+            Some(hint.as_str()),
+        );
+    }
+    oep_fail(cli, cmd, e)
+}
+
+/// en: What a command that attaches once can still try for firmware that sleeps or takes the
+/// debug pins. ja: 寝る / debug のピンを取る firmware に、1 回 attach するコマンドが試せること。
+const CATCH_HINT: &str = "firmware that sleeps or takes the debug pins can be caught with --attach-wait 10 (power-cycle or reset the target while it waits) or --connect-under-reset";
+
+/// en: The hint when the port has no NRST line for an attach under reset.
+/// ja: attach under reset に NRST の線が無いときの案内。
+const NRST_HINT: &str = "wire the target's NRST to a probe pin and label it `<port>.nrst` (`oep settings set <probe> core channel.<pin>.label=<port>.nrst`), or give --pins nrst=<pin>";
 
 /// en: A broker that could not be reached, or whose probe another host kept holding through
 /// `--lock-timeout` (exit 13, §3.7). ja: ブローカーに届かない、または `--lock-timeout` の間 probe を
@@ -782,7 +865,9 @@ pub(crate) fn broker_fail(cli: &Cli, cmd: &str, e: crate::broker::ClientLinkErro
             cmd,
             ErrorKind::DeviceOpenFailed,
             e.msg,
-            Some("the probe's broker could not start or be reached"),
+            Some(
+                "the probe's broker could not open the probe or did not start: check that the probe is connected and that no other program has its port open",
+            ),
         )
     }
 }
@@ -1430,7 +1515,7 @@ fn flash_in_session(
                     CMD,
                     ErrorKind::CapabilityUnsupported,
                     m,
-                    Some("oep-spec host-development-guide §8.1 names the lines"),
+                    Some(NRST_HINT),
                 );
             }
         }
@@ -1440,7 +1525,7 @@ fn flash_in_session(
     };
     let at = match first {
         Ok(a) => a,
-        Err(e) if cli.connect_under_reset => return oep_fail(cli, CMD, e),
+        Err(e) if cli.connect_under_reset => return attach_fail(cli, CMD, e, wire, None),
         // en: A target that does not answer (a CH32V205 after its sketch's sleep / watchdog test:
         // transfer-failed, outcome 0x01, until an attach under reset, 2026-11-13) is attached
         // again holding the port's NRST line, when its label names one: the flash resets the part
@@ -1449,7 +1534,15 @@ fn flash_in_session(
         // すぐ自分で reset するので失うものは無い)。
         Err(e) if !probe_side(&e) => {
             let Ok(ch) = nrst_line(p, a) else {
-                return oep_fail(cli, CMD, e);
+                return attach_fail(
+                    cli,
+                    CMD,
+                    e,
+                    wire,
+                    Some(
+                        "for firmware that sleeps or takes the debug pins, wire the target's NRST to the probe and label it `<port>.nrst` (or give --pins nrst=<pin>): the flash then attaches holding it in reset",
+                    ),
+                );
             };
             let mut o = place.options(true, max_speed_hz);
             o.reset = Some((ch, NRST_HOLD_MS));
@@ -1458,18 +1551,30 @@ fn flash_in_session(
                     warnings.push(ch32rv_contract::Warning {
                         code: "attached-under-reset".to_owned(),
                         msg: format!(
-                            "the target did not answer an attach ({e}); attached again holding the port's NRST line"
+                            "{}; attached again holding the port's NRST line",
+                            attach_text(&e)
                         ),
                     });
                     at
                 }
                 Err(e2) => {
+                    let msg = match (&e, &e2) {
+                        (OepError::Failed { .. }, OepError::Failed { outcome, .. }) => format!(
+                            "the target did not answer the probe, not even with its NRST held (outcome 0x{outcome:02x})"
+                        ),
+                        _ => format!(
+                            "{}; attached again holding NRST: {}",
+                            attach_text(&e),
+                            attach_text(&e2)
+                        ),
+                    };
+                    let hint = no_answer_hint(wire, None);
                     return fail(
                         cli,
                         CMD,
                         ErrorKind::TransferFailed,
-                        format!("{e}; attached again under reset: {e2}"),
-                        None,
+                        msg,
+                        Some(hint.as_str()),
                     );
                 }
             }
@@ -2009,7 +2114,7 @@ impl MailboxPeek {
         let place = choose_place(&mut probe, a, chip)?;
         let wire = place.wire;
         let at = attach_at(&mut probe, wire, place.options(false, max_speed_hz))
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| attach_text(&e))?;
         check_family_text(at.wch_chip_id, chip)?;
         let parts = OepDtm::new(&mut probe, at.connection)
             .map_err(|e| e.to_string())?
@@ -2086,7 +2191,7 @@ impl ConsoleSession {
                 crate::cmd_arduino::mlog(format_args!("oep: place chosen"));
                 let wire = place.wire;
                 let at = attach_at(&mut probe, wire, place.options(false, max_speed_hz))
-                    .map_err(|e| e.to_string())?;
+                    .map_err(|e| attach_text(&e))?;
                 check_family_text(at.wch_chip_id, chip)?;
                 let mut t = OepDtm::new(&mut probe, at.connection).map_err(|e| e.to_string())?;
                 let mut warnings = Vec::new();
@@ -2144,7 +2249,7 @@ impl ConsoleSession {
                 let wire = place.wire;
                 crate::cmd_arduino::mlog(format_args!("oep: attaching ({wire:?})"));
                 let at = attach_at(&mut probe, wire, place.options(false, max_speed_hz))
-                    .map_err(|e| e.to_string());
+                    .map_err(|e| attach_text(&e));
                 crate::cmd_arduino::mlog(format_args!(
                     "oep: attach {:?}",
                     at.as_ref().map(|a| (a.connection, a.existing))
@@ -2580,21 +2685,21 @@ pub(crate) fn with_attached_reset(
                         cmd,
                         ErrorKind::CapabilityUnsupported,
                         m,
-                        Some("oep-spec host-development-guide §8.1 names the lines"),
+                        Some(NRST_HINT),
                     );
                 }
             }
         }
-        let at = if under_reset {
-            attach_under_reset_retrying(&mut p, wire, options)
+        let (at, next) = if under_reset {
+            (attach_under_reset_retrying(&mut p, wire, options), None)
         } else if let Some(deadline) = crate::session::attach_wait_deadline() {
-            attach_waiting(&mut p, wire, options, deadline)
+            (attach_waiting(&mut p, wire, options, deadline), None)
         } else {
-            attach_at(&mut p, wire, options)
+            (attach_at(&mut p, wire, options), Some(CATCH_HINT))
         };
         let at = match at {
             Ok(a) => a,
-            Err(e) => return oep_fail(cli, cmd, e),
+            Err(e) => return attach_fail(cli, cmd, e, wire, next),
         };
         let r = match OepDtm::new(&mut p, at.connection) {
             Ok(mut t) => {
@@ -3619,6 +3724,26 @@ pub(crate) fn probe_info(cli: &Cli, a: &OepAddr) -> ExitCode {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_target_that_does_not_answer_is_said_so() {
+        // An unpowered CH32V003 behind an OEP probe (2026-12-09): outcome 0x01 on the attach.
+        let e = ch32rv_oep::session::OepError::Failed {
+            outcome: 0x01,
+            payload: Vec::new(),
+        };
+        assert_eq!(
+            super::attach_text(&e),
+            "the target did not answer the probe (outcome 0x01)"
+        );
+        let hint = super::no_answer_hint(super::WireKind::Swio, None);
+        assert!(
+            hint.contains("powered") && hint.contains("SWIO and GND"),
+            "{hint}"
+        );
+        let other = ch32rv_oep::session::OepError::Malformed("x".to_owned());
+        assert_eq!(super::attach_text(&other), other.to_string());
+    }
+
     #[test]
     fn a_unit_id_matches_a_serial_case_aside() {
         let serials = vec!["30EDA0E31108".to_owned(), "9489dd2ae0953650".to_owned()];

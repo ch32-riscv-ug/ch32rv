@@ -41,6 +41,22 @@ pub(crate) fn wch_devices() -> Result<Vec<Entry>, UsbError> {
         .collect())
 }
 
+/// en: What to try when a command that needs a RISC-V-mode probe found one in another mode.
+/// 4348:55e0 is both a WCH-Link's updater (IAP) and a chip's own USB bootloader (ISP).
+/// ja: RISC-V mode が要るコマンドが別 mode の probe を見つけたときの次の手。4348:55e0 は WCH-Link の
+/// updater(IAP)でもチップ自身の USB bootloader(ISP)でもある。
+pub(crate) fn riscv_mode_hint(mode: ProbeMode) -> Option<&'static str> {
+    match mode {
+        ProbeMode::Dap => Some("switch it with `ch32rv probe mode set riscv` (WCH-LinkE)"),
+        ProbeMode::Iap => Some(
+            "4348:55e0 is a WCH-Link's updater or a chip's own USB bootloader: \
+             `ch32rv probe firmware exit-iap` returns a WCH-LinkE to its firmware, \
+             `ch32rv isp flash` writes a chip in its bootloader",
+        ),
+        _ => None,
+    }
+}
+
 pub(crate) fn mode_str(mode: ProbeMode) -> &'static str {
     match mode {
         ProbeMode::Riscv => "riscv",
@@ -73,8 +89,15 @@ pub(crate) fn select_entry(cli: &Cli, cmd: &str) -> Result<Entry, ExitCode> {
                 cli,
                 cmd,
                 ErrorKind::DeviceNotFound,
-                "no probe matched the selector",
-                Some("run `ch32rv probe list` to see available probes"),
+                match cli.probe.as_deref() {
+                    Some(raw) => format!("no connected probe matches --probe {raw}"),
+                    None => "no WCH-Link is connected".to_owned(),
+                },
+                Some(if cli.probe.is_some() {
+                    "run `ch32rv probe list` to see the connected probes and their addresses"
+                } else {
+                    "check the probe's USB cable; `ch32rv probe list` shows what ch32rv sees"
+                }),
             ));
         }
         Err(ResolveError::Ambiguous(indices)) => {
@@ -99,7 +122,13 @@ pub(crate) fn select_entry(cli: &Cli, cmd: &str) -> Result<Entry, ExitCode> {
                 cli,
                 cmd,
                 ErrorKind::DeviceAmbiguous,
-                format!("{} probes match; specify --probe", candidates.len()),
+                match cli.probe.as_deref() {
+                    Some(raw) => format!("{} probes match --probe {raw}", candidates.len()),
+                    None => format!(
+                        "{} probes are connected and no --probe names one",
+                        candidates.len()
+                    ),
+                },
                 Some(
                     "select one with --probe <address> (a candidate's first field, as `probe list` shows it)",
                 ),
@@ -739,10 +768,10 @@ pub(crate) fn attach(cli: &Cli, cmd: &str) -> Result<Session, ExitCode> {
             cmd,
             ErrorKind::CapabilityUnsupported,
             format!(
-                "probe is in {} mode; attaching to a target requires RISC-V mode",
+                "the probe is in {} mode; attaching to a target requires RISC-V mode",
                 mode_str(entry.mode)
             ),
-            None,
+            riscv_mode_hint(entry.mode),
         ));
     }
     let spec = SPEED_OVERRIDE
@@ -820,17 +849,17 @@ pub(crate) fn session_error(cli: &Cli, cmd: &str, e: SessionError) -> ExitCode {
             cli,
             cmd,
             ErrorKind::TargetNoResponse,
-            "no target detected on the debug pins",
-            Some(
-                "check target wiring/power/BOOT; for a protected or bricked target see `ch32rv recover`",
-            ),
+            SessionError::NoTarget.to_string(),
+            Some(crate::session::NO_TARGET_HINT),
         ),
         SessionError::Attach(msg) => fail(
             cli,
             cmd,
             ErrorKind::AttachFailed,
             msg,
-            Some("check target wiring/power/BOOT, and the debug speed (--speed)"),
+            Some(
+                "check that the target is powered and wired to the probe, or retry at a lower debug speed (--speed low)",
+            ),
         ),
         SessionError::Busy(err) => fail(
             cli,
@@ -1651,8 +1680,11 @@ pub fn mode_set(cli: &Cli, mode: crate::args::ProbeModeSet) -> ExitCode {
                 cli,
                 CMD,
                 ErrorKind::CapabilityUnsupported,
-                "unsupported mode transition",
-                None,
+                format!(
+                    "a probe in {} mode cannot be switched to {target_str} mode",
+                    mode_str(entry.mode)
+                ),
+                Some("ch32rv switches a WCH-LinkE between riscv and dap mode only"),
             );
         }
     }

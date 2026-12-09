@@ -29,9 +29,12 @@ pub enum OepError {
     /// no_session (core §6.2): the session this host had is gone.
     #[error("the probe's session ended: another host took its lock (force), or the lease lapsed")]
     SessionEnded,
-    #[error("the probe rejected the request: reason 0x{reason:02x}")]
+    #[error(
+        "the probe rejected the request ({}, reason 0x{reason:02x})",
+        reject_reason_name(*reason)
+    )]
     Rejected { reason: u8, payload: Vec<u8> },
-    #[error("the request failed on the probe (outcome 0x{outcome:02x})")]
+    #[error("the probe could not carry out the request (outcome 0x{outcome:02x})")]
     Failed { outcome: u8, payload: Vec<u8> },
     #[error("the probe's answer is malformed: {0}")]
     Malformed(String),
@@ -43,6 +46,26 @@ pub enum OepError {
         "name the pins: {wire} allows {pairs} pairs and no labels name them (label the port's lines `<port>.swdio` / `<port>.swclk`, or `<port>.swio`)"
     )]
     PinsNeeded { wire: String, pairs: usize },
+}
+
+/// en: The registry name of a reject reason (core §3), for messages; `unknown` for one it lacks.
+/// ja: 拒否理由の registry の名前(表示用)。
+pub fn reject_reason_name(reason: u8) -> &'static str {
+    use reject_reasons as r;
+    match reason {
+        r::UNKNOWN_FUNCTION => "unknown_function",
+        r::UNKNOWN_OPERATION => "unknown_operation",
+        r::MALFORMED => "malformed",
+        r::UNAVAILABLE => "unavailable",
+        r::WINDOW_EXCEEDED => "window_exceeded",
+        r::NO_SESSION => "no_session",
+        r::LOCKED => "locked",
+        r::SESSION_REQUIRED => "session_required",
+        r::NO_RESOURCE => "no_resource",
+        r::UNSUPPORTED => "unsupported",
+        r::RESULT_LOST => "result_lost",
+        _ => "unknown",
+    }
 }
 
 /// One `list` entry.

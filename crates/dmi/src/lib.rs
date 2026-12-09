@@ -173,15 +173,15 @@ pub enum DmiOp {
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum DmiError {
-    #[error("transport error: {0}")]
+    #[error("communication with the probe failed: {0}")]
     Transport(String),
-    #[error("dmi operation failed (op state: {0})")]
+    #[error("the target failed a debug request: {0}")]
     OperationFailed(String),
     /// A reset finished but the hart is not in the state asked for (not running after a verified
     /// run, not halted at reset).
     #[error("the target did not reach the requested state after reset ({0})")]
     NotReached(String),
-    #[error("timeout")]
+    #[error("timed out waiting for the target's debug module")]
     Timeout,
     #[error("cancelled")]
     Cancelled,

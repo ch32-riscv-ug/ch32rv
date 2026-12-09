@@ -225,7 +225,7 @@ impl std::fmt::Display for Which {
         match self {
             Which::Usage => write!(
                 f,
-                "no HID device with usage page {USAGE_PAGE:#06x} / usage {USAGE:#04x} (or more than one)"
+                "no board with the HID serial is connected, or more than one is (usage page {USAGE_PAGE:#06x} / usage {USAGE:#04x})"
             ),
             Which::UsbId(v, p) => write!(f, "no HID device {v:04x}:{p:04x}"),
             Which::Path(p) => write!(f, "no HID device at {p}"),
@@ -554,7 +554,11 @@ pub(crate) fn run(cli: &Cli, which: Which, deadline: Option<Instant>) -> ExitCod
     const CMD: &str = "monitor";
     let mut link = match Link::open(&which) {
         Ok(Some(d)) => d,
-        Ok(None) => return fail(cli, CMD, ErrorKind::DeviceNotFound, which.to_string(), None),
+        Ok(None) => {
+            let hint = matches!(which, Which::Usage)
+                .then_some("is the sketch running? name one with --port VID:PID or its HID path");
+            return fail(cli, CMD, ErrorKind::DeviceNotFound, which.to_string(), hint);
+        }
         Err(e) => return fail(cli, CMD, ErrorKind::DeviceNotFound, e, None),
     };
     if !cli.json {

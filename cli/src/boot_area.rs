@@ -183,8 +183,8 @@ fn write(
             cli,
             CMD,
             ErrorKind::AttachFailed,
-            format!("halt failed: {e}"),
-            None,
+            format!("could not halt the target: {e}"),
+            Some(crate::cmd_flash::HALT_HINT),
         );
     }
     let page = profile.page_size;
@@ -228,7 +228,7 @@ fn write(
                 cli,
                 CMD,
                 ErrorKind::TransferFailed,
-                format!("BOOT area: {e}"),
+                format!("writing the BOOT area failed: {e}"),
                 Some(
                     "the BOOT area may now hold a part of the image: write it again (the debug probe reaches the chip whatever the BOOT area holds)",
                 ),
@@ -245,7 +245,7 @@ fn write(
                     cli,
                     CMD,
                     ErrorKind::TransferFailed,
-                    format!("read 0x{pg:08x}: {e}"),
+                    format!("reading the BOOT area page at 0x{pg:08x} failed: {e}"),
                     None,
                 );
             }
@@ -272,7 +272,7 @@ fn write(
                 cli,
                 CMD,
                 ErrorKind::TransferFailed,
-                format!("BOOT area page 0x{pg:08x}: {e}"),
+                format!("writing the BOOT area page at 0x{pg:08x} failed: {e}"),
                 Some(
                     "the BOOT area may now hold a part of the image: write it again (the debug probe reaches the chip whatever the BOOT area holds)",
                 ),
@@ -289,7 +289,10 @@ fn write(
                         cli,
                         CMD,
                         ErrorKind::TransferFailed,
-                        format!("verify read 0x{:08x}: {e}", s.addr),
+                        format!(
+                            "reading the BOOT area at 0x{:08x} back to verify it failed: {e}",
+                            s.addr
+                        ),
                         None,
                     );
                 }

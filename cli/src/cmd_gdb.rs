@@ -80,7 +80,10 @@ fn route(cli: &Cli) -> Result<OepAddr, ExitCode> {
                     .iter()
                     .map(|e| {
                         serde_json::json!({
-                            "address": format!("wchlink://{}", e.dev.serial().unwrap_or_default()),
+                            "address": match e.dev.serial() {
+                                Some(sn) => format!("wchlink://{sn}"),
+                                None => format!("wchlink://usb-{}", e.dev.topology()),
+                            },
                         })
                     })
                     .collect();
@@ -106,7 +109,7 @@ fn route(cli: &Cli) -> Result<OepAddr, ExitCode> {
                 "gdb needs a RISC-V-mode probe (this is {})",
                 mode_str(entry.mode)
             ),
-            None,
+            crate::cmd_probe::riscv_mode_hint(entry.mode),
         ));
     }
     Ok(OepAddr::Wch(crate::broker::BrokerTarget::wch(&entry)))
@@ -138,8 +141,10 @@ pub(crate) fn listen(cli: &Cli, args: &GdbArgs) -> Result<Peer, ExitCode> {
             cli,
             CMD,
             ErrorKind::Usage,
-            format!("bind {}: {e}", args.listen),
-            None,
+            format!("cannot listen for GDB on {}: {e}", args.listen),
+            Some(
+                "another GDB server (or an earlier `ch32rv gdb`) may hold the port: stop it, or pick another with --listen",
+            ),
         )
     })?;
     let local = listener
@@ -153,9 +158,15 @@ pub(crate) fn listen(cli: &Cli, args: &GdbArgs) -> Result<Peer, ExitCode> {
         eprintln!("Info : Listening on port {port} for gdb connections");
     }
     eprintln!("gdb: listening on {local} (connect with: target remote {local})");
-    let (stream, peer) = listener
-        .accept()
-        .map_err(|e| fail(cli, CMD, ErrorKind::Usage, format!("accept: {e}"), None))?;
+    let (stream, peer) = listener.accept().map_err(|e| {
+        fail(
+            cli,
+            CMD,
+            ErrorKind::Usage,
+            format!("waiting for the GDB connection failed: {e}"),
+            None,
+        )
+    })?;
     eprintln!("gdb: client connected from {peer}");
     Ok(Peer::Tcp(stream))
 }

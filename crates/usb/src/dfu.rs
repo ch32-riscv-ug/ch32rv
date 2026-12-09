@@ -130,7 +130,7 @@ impl DfuMode {
             .map_err(|e| UsbError::Transfer(e.to_string()))?;
         if s.len() < 6 {
             return Err(UsbError::Transfer(format!(
-                "DFU_GETSTATUS answered {} bytes",
+                "malformed DFU_GETSTATUS reply ({} bytes, expected 6)",
                 s.len()
             )));
         }
@@ -161,7 +161,7 @@ impl DfuMode {
             let s = self.status()?;
             if s.status != 0 {
                 return Err(UsbError::Transfer(format!(
-                    "DFU block {block}: status {} in state {}",
+                    "the device refused block {block} (DFU status {}, state {})",
                     s.status, s.state
                 )));
             }
@@ -183,7 +183,7 @@ impl DfuMode {
         self.out(DFU_DNLOAD, block, &[])?;
         match self.status() {
             Ok(s) if s.status != 0 => Err(UsbError::Transfer(format!(
-                "DFU manifestation: status {} in state {}",
+                "the device reported an error finishing the download (DFU status {}, state {})",
                 s.status, s.state
             ))),
             _ => Ok(()),

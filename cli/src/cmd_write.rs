@@ -12,6 +12,7 @@ use ch32rv_contract::{ErrorKind, ResultEnvelope};
 use ch32rv_flash::Segment;
 
 use crate::args::{Cli, WriteArgs, WriteErase};
+use crate::cmd_flash::LinkHint;
 use crate::cmd_flash::{covered_pages, overlay_page};
 use crate::cmd_probe::{fail, mode_str, select_entry};
 use crate::parse;
@@ -136,8 +137,8 @@ pub fn write(cli: &Cli, args: &WriteArgs) -> ExitCode {
             cli,
             CMD,
             ErrorKind::AttachFailed,
-            format!("halt failed: {e}"),
-            None,
+            format!("could not halt the target: {e}"),
+            Some(crate::cmd_flash::HALT_HINT),
         );
     }
 
@@ -165,8 +166,8 @@ pub fn write(cli: &Cli, args: &WriteArgs) -> ExitCode {
                 cli,
                 CMD,
                 ErrorKind::TransferFailed,
-                format!("verify read failed: {e}"),
-                None,
+                format!("reading back what was written failed: {e}"),
+                e.link_hint(),
             );
         }
     };

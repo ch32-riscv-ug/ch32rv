@@ -216,7 +216,7 @@ fn run_command(cli: &Cli) -> std::process::ExitCode {
             ));
     if !core_supported {
         let what = format!(
-            "--core {}: supported nonzero selection is --core 1 with H417 dbg (without reset) or read",
+            "--core {} is not supported here: only --core 1 (a CH32H417's second core) with `read` or `dbg` (halt without --reset, resume, step, regs, reg, dmi)",
             cli.core
         );
         return cmd_probe::fail(

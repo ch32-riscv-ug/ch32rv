@@ -215,16 +215,16 @@ impl Push {
 
 #[derive(Debug, thiserror::Error)]
 pub enum LinkError {
-    #[error("transport: {0}")]
+    #[error("the link to the probe failed: {0}")]
     Io(#[from] io::Error),
     #[error("no answer from the probe within {0:?}")]
     Timeout(Duration),
-    #[error("the probe does not speak OEP v1: {0}")]
+    #[error("the device did not answer as an OEP v1 probe: {0}")]
     NotOep(String),
     #[error("request of {0} bytes exceeds the probe's max_frame {1}")]
     TooLarge(usize, u16),
     /// A frame broke while an answer was awaited (COBS / CRC): it was that answer, resend at once.
-    #[error("a frame broke on the way")]
+    #[error("an answer from the probe arrived corrupted (COBS / CRC)")]
     Broken,
 }
 

@@ -25,6 +25,57 @@ use crate::cmd_probe::{confirm_destructive, fail, mode_str, select_entry};
 use crate::parse;
 use crate::session::Session;
 
+/// en: The hint for a halt that fails after the attach worked: the target lost power or its
+/// wiring, or its firmware sleeps or took the debug pins.
+/// ja: attach の後の halt が失敗したときの hint。
+pub(crate) const HALT_HINT: &str = "check that the target is still powered and wired to the probe; firmware that sleeps or takes the debug pins can be caught with --connect-under-reset or --attach-wait";
+
+/// en: The hint for an exchange with the probe that failed or timed out part way.
+/// ja: 途中で probe とのやりとりが失敗 / timeout したときの hint。
+pub(crate) const LINK_HINT: &str =
+    "check that the target is still powered and wired to the probe, then try again";
+
+/// en: The hint when the image is in flash but the reset that starts it failed.
+/// ja: 書き込めたが起動の reset が失敗したときの hint。
+const WRITTEN_RESET_HINT: &str =
+    "the image is written; start it with `ch32rv reset` or by resetting the board";
+
+/// en: [`LINK_HINT`] when the error is the probe exchange failing (not the target refusing).
+/// ja: probe とのやりとりの失敗なら [`LINK_HINT`](target が断ったのでなければ)。
+pub(crate) trait LinkHint {
+    fn link_hint(&self) -> Option<&'static str>;
+}
+
+impl LinkHint for ch32rv_dmi::DmiError {
+    fn link_hint(&self) -> Option<&'static str> {
+        matches!(
+            self,
+            ch32rv_dmi::DmiError::Transport(_) | ch32rv_dmi::DmiError::Timeout
+        )
+        .then_some(LINK_HINT)
+    }
+}
+
+impl LinkHint for ch32rv_wchlink::WchLinkError {
+    fn link_hint(&self) -> Option<&'static str> {
+        use ch32rv_wchlink::WchLinkError as W;
+        matches!(
+            self,
+            W::Usb(_) | W::Protocol { .. } | W::UnexpectedResponse(_) | W::ShortWrite { .. }
+        )
+        .then_some(LINK_HINT)
+    }
+}
+
+impl LinkHint for ch32rv_flash::loader::LoaderError {
+    fn link_hint(&self) -> Option<&'static str> {
+        match self {
+            ch32rv_flash::loader::LoaderError::Probe(d) => d.link_hint(),
+            _ => None,
+        }
+    }
+}
+
 /// en: Parse an image, treating a magic-less `.bin`/extensionless file as raw bin under
 /// `--format auto` (ELF/HEX/UF2 are still detected by magic; anything else still errors).
 /// ja: `--format auto` で magic の無い `.bin`/拡張子無しは raw bin 扱いにする。
@@ -334,8 +385,12 @@ pub(crate) fn loader_chip_erase<T: ch32rv_dmi::DtmAccess>(
     flash_size: Option<u32>,
 ) -> Result<(), (ErrorKind, String)> {
     let size = chip_erase_size(family, flash_size)?;
-    chip_erase_ops(&mut ch32rv_dmi::DebugModule::new(dtm), family, size)
-        .map_err(|e| (ErrorKind::TransferFailed, format!("chip erase failed: {e}")))
+    chip_erase_ops(&mut ch32rv_dmi::DebugModule::new(dtm), family, size).map_err(|e| {
+        (
+            ErrorKind::TransferFailed,
+            format!("erasing the chip failed: {e}"),
+        )
+    })
 }
 
 /// en: The checks of [`loader_chip_erase`] before anything is erased: the code flash size its
@@ -842,8 +897,8 @@ fn flash_once(cli: &Cli, args: &FlashArgs, addr: Option<crate::oep::OepAddr>) ->
                     cli,
                     CMD,
                     ErrorKind::AttachFailed,
-                    format!("halt for preverify failed: {e}"),
-                    None,
+                    format!("could not halt the target to compare its flash with the image: {e}"),
+                    Some(HALT_HINT),
                 );
             }
             let mut all = true;
@@ -858,8 +913,11 @@ fn flash_once(cli: &Cli, args: &FlashArgs, addr: Option<crate::oep::OepAddr>) ->
                                 cli,
                                 CMD,
                                 ErrorKind::TransferFailed,
-                                format!("preverify read failed at {:#010x}: {e}", seg.addr),
-                                None,
+                                format!(
+                                    "reading the flash at {:#010x} to compare it with the image failed: {e}",
+                                    seg.addr
+                                ),
+                                e.link_hint(),
                             );
                         }
                     },
@@ -992,8 +1050,8 @@ fn flash_once(cli: &Cli, args: &FlashArgs, addr: Option<crate::oep::OepAddr>) ->
                     cli,
                     CMD,
                     ErrorKind::TransferFailed,
-                    format!("erase failed: {e}"),
-                    None,
+                    format!("erasing the chip failed: {e}"),
+                    e.link_hint(),
                 );
             }
         }
@@ -1010,8 +1068,8 @@ fn flash_once(cli: &Cli, args: &FlashArgs, addr: Option<crate::oep::OepAddr>) ->
                     cli,
                     CMD,
                     ErrorKind::AttachFailed,
-                    format!("halt for the STORE backup failed: {e}"),
-                    None,
+                    format!("could not halt the target to back up the STORE: {e}"),
+                    Some(HALT_HINT),
                 );
             }
             let len = r.hi - r.lo;
@@ -1024,8 +1082,11 @@ fn flash_once(cli: &Cli, args: &FlashArgs, addr: Option<crate::oep::OepAddr>) ->
                             cli,
                             CMD,
                             ErrorKind::TransferFailed,
-                            format!("STORE backup read at 0x{:08x} failed: {e}", r.lo),
-                            None,
+                            format!(
+                                "reading the STORE at 0x{:08x} for its backup failed: {e}",
+                                r.lo
+                            ),
+                            e.link_hint(),
                         );
                     }
                 },
@@ -1062,7 +1123,7 @@ fn flash_once(cli: &Cli, args: &FlashArgs, addr: Option<crate::oep::OepAddr>) ->
                     cli,
                     CMD,
                     ErrorKind::TransferFailed,
-                    format!("erase failed: {e}"),
+                    format!("erasing the chip failed: {e}"),
                     hint.as_deref(),
                 );
             }
@@ -1119,8 +1180,8 @@ fn flash_once(cli: &Cli, args: &FlashArgs, addr: Option<crate::oep::OepAddr>) ->
                         cli,
                         CMD,
                         ErrorKind::AttachFailed,
-                        format!("halt for sector erase failed: {e}"),
-                        None,
+                        format!("could not halt the target to erase its flash: {e}"),
+                        Some(HALT_HINT),
                     );
                 }
                 // restore-unwritten: capture each page's current content (before it is erased)
@@ -1168,8 +1229,8 @@ fn flash_once(cli: &Cli, args: &FlashArgs, addr: Option<crate::oep::OepAddr>) ->
                                 cli,
                                 CMD,
                                 ErrorKind::TransferFailed,
-                                format!("sector erase failed at 0x{pg:08x}: {e}"),
-                                None,
+                                format!("erasing the flash page at 0x{pg:08x} failed: {e}"),
+                                e.link_hint(),
                             );
                         }
                         sink.event(&Event::Progress {
@@ -1228,7 +1289,7 @@ fn flash_once(cli: &Cli, args: &FlashArgs, addr: Option<crate::oep::OepAddr>) ->
                 cli,
                 CMD,
                 ErrorKind::AttachFailed,
-                format!("halt before programming failed: {e}"),
+                format!("could not halt the target before writing its flash: {e}"),
                 store_hint.as_deref(),
             );
         }
@@ -1240,7 +1301,7 @@ fn flash_once(cli: &Cli, args: &FlashArgs, addr: Option<crate::oep::OepAddr>) ->
             cli,
             CMD,
             ErrorKind::AttachFailed,
-            format!("reset-halt before programming failed: {e}"),
+            format!("could not reset and halt the target before writing its flash: {e}"),
             store_hint.as_deref(),
         );
     }
@@ -1265,8 +1326,8 @@ fn flash_once(cli: &Cli, args: &FlashArgs, addr: Option<crate::oep::OepAddr>) ->
                         cli,
                         CMD,
                         ErrorKind::TransferFailed,
-                        format!("program failed at {:#010x}: {e}", seg.addr),
-                        store_hint.as_deref(),
+                        format!("writing the flash at {:#010x} failed: {e}", seg.addr),
+                        store_hint.as_deref().or(e.link_hint()),
                     );
                 }
                 base += seg_len;
@@ -1282,8 +1343,8 @@ fn flash_once(cli: &Cli, args: &FlashArgs, addr: Option<crate::oep::OepAddr>) ->
                     cli,
                     CMD,
                     ErrorKind::AttachFailed,
-                    format!("halt for controller programming failed: {e}"),
-                    None,
+                    format!("could not halt the target to write its flash: {e}"),
+                    Some(HALT_HINT),
                 );
             }
             let page = profile.page_size;
@@ -1300,8 +1361,8 @@ fn flash_once(cli: &Cli, args: &FlashArgs, addr: Option<crate::oep::OepAddr>) ->
                             cli,
                             CMD,
                             ErrorKind::TransferFailed,
-                            format!("program failed at page {pg:#010x}: {e}"),
-                            None,
+                            format!("writing the flash page at {pg:#010x} failed: {e}"),
+                            e.link_hint(),
                         );
                     }
                     done = (done + u64::from(page)).min(program_total);
@@ -1330,7 +1391,7 @@ fn flash_once(cli: &Cli, args: &FlashArgs, addr: Option<crate::oep::OepAddr>) ->
                 cli,
                 CMD,
                 ErrorKind::AttachFailed,
-                format!("reset-halt for the STORE write-back failed: {e}"),
+                format!("could not reset and halt the target to write the STORE back: {e}"),
                 store_hint.as_deref(),
             );
         }
@@ -1348,7 +1409,7 @@ fn flash_once(cli: &Cli, args: &FlashArgs, addr: Option<crate::oep::OepAddr>) ->
                 CMD,
                 loader_error_kind(&e),
                 format!("writing the STORE back at {:#010x} failed: {e}", r.lo),
-                store_hint.as_deref(),
+                store_hint.as_deref().or(e.link_hint()),
             );
         }
     }
@@ -1376,7 +1437,7 @@ fn flash_once(cli: &Cli, args: &FlashArgs, addr: Option<crate::oep::OepAddr>) ->
                 cli,
                 CMD,
                 ErrorKind::AttachFailed,
-                format!("halt for verify failed: {e}"),
+                format!("could not halt the target to verify its flash: {e}"),
                 store_hint.as_deref(),
             );
         }
@@ -1390,7 +1451,7 @@ fn flash_once(cli: &Cli, args: &FlashArgs, addr: Option<crate::oep::OepAddr>) ->
                         cli,
                         CMD,
                         ErrorKind::TransferFailed,
-                        format!("readback failed: {e}"),
+                        format!("reading the flash back to verify it failed: {e}"),
                         store_hint.as_deref(),
                     );
                 }
@@ -1501,7 +1562,13 @@ fn finish_flash(
     match reset {
         ResetPolicy::Run => {
             if let Err(msg) = soft_reset_and_run(&mut session) {
-                return fail(cli, cmd, ErrorKind::TransferFailed, msg, None);
+                return fail(
+                    cli,
+                    cmd,
+                    ErrorKind::TransferFailed,
+                    msg,
+                    Some(WRITTEN_RESET_HINT),
+                );
             }
             if let Some(mode) = confirm {
                 std::thread::sleep(Duration::from_millis(200));
@@ -1757,8 +1824,8 @@ fn flash_via_loader(
             cli,
             CMD,
             ErrorKind::TransferFailed,
-            format!("reset-halt: {e}"),
-            None,
+            format!("could not halt the target before writing its flash: {e}"),
+            Some(HALT_HINT),
         );
     }
     let started = std::time::Instant::now();
@@ -1769,10 +1836,12 @@ fn flash_via_loader(
         let erased = if ch32rv_flash::erase_plan::mass_erase_mode(&family).is_none()
             && ch32rv_flash::flash_controller_profile_for(&family).is_some()
         {
-            session
-                .link()
-                .erase_flash()
-                .map_err(|e| (ErrorKind::TransferFailed, format!("chip erase failed: {e}")))
+            session.link().erase_flash().map_err(|e| {
+                (
+                    ErrorKind::TransferFailed,
+                    format!("erasing the chip failed: {e}"),
+                )
+            })
         } else {
             loader_chip_erase(
                 session.link(),
@@ -1790,7 +1859,15 @@ fn flash_via_loader(
     };
     let report = match result {
         Ok(r) => r,
-        Err(e) => return fail(cli, CMD, loader_error_kind(&e), e.to_string(), None),
+        Err(e) => {
+            return fail(
+                cli,
+                CMD,
+                loader_error_kind(&e),
+                e.to_string(),
+                e.link_hint(),
+            );
+        }
     };
     let secs = started.elapsed().as_secs_f64();
     let reset = match args.reset {
@@ -1806,11 +1883,17 @@ fn flash_via_loader(
         ResetPolicy::Halt => session
             .dm()
             .reset_halt()
-            .map_err(|e| format!("reset-halt failed: {e}")),
+            .map_err(|e| format!("could not reset and halt the target: {e}")),
         ResetPolicy::None => Ok(()),
     };
     if let Err(e) = reset {
-        return fail(cli, CMD, ErrorKind::TransferFailed, e, None);
+        return fail(
+            cli,
+            CMD,
+            ErrorKind::TransferFailed,
+            e,
+            Some(WRITTEN_RESET_HINT),
+        );
     }
     // The Link's soft reset gives no word on whether the program runs.
     let running: Option<bool> = None;
@@ -1866,18 +1949,18 @@ pub(crate) fn soft_reset_and_run(session: &mut Session) -> Result<(), String> {
 /// ja: raw link 版(SDI 転送と直接の gdb は Session を持たない)。reset → 確認 → 止まっていれば resume。
 pub(crate) fn soft_reset_and_run_link(link: &mut ch32rv_wchlink::WchLink) -> Result<(), String> {
     link.soft_reset()
-        .map_err(|e| format!("reset failed: {e}"))?;
+        .map_err(|e| format!("could not reset the target: {e}"))?;
     // Give the hart a moment to come out of reset before judging its state.
     std::thread::sleep(Duration::from_millis(20));
     let mut dm = ch32rv_dmi::DebugModule::new(link);
     dm.ack_have_reset()
-        .map_err(|e| format!("reset acknowledge failed: {e}"))?;
+        .map_err(|e| format!("the target did not acknowledge its reset: {e}"))?;
     match dm.is_running() {
         Ok(true) => Ok(()),
         // Halted on reset (or the DM could not tell): a resume request is what releases it.
         Ok(false) | Err(_) => dm
             .resume()
-            .map_err(|e| format!("resume after reset failed: {e}")),
+            .map_err(|e| format!("could not start the program after the reset: {e}")),
     }
 }
 
@@ -2023,8 +2106,8 @@ pub fn erase(cli: &Cli, args: &crate::args::EraseArgs) -> ExitCode {
             cli,
             CMD,
             ErrorKind::TransferFailed,
-            format!("erase failed: {e}"),
-            None,
+            format!("erasing the chip failed: {e}"),
+            e.link_hint(),
         );
     }
     if cli.json {
@@ -2093,7 +2176,10 @@ fn erase_oep(cli: &Cli, args: &crate::args::EraseArgs) -> ExitCode {
             let mut last = None;
             for _ in 0..3 {
                 if let Err(e) = t.halt() {
-                    last = Some((ErrorKind::AttachFailed, format!("halt failed: {e}")));
+                    last = Some((
+                        ErrorKind::AttachFailed,
+                        format!("could not halt the target: {e}"),
+                    ));
                     continue;
                 }
                 match t.with_flash_dm(|dm| chip_erase_ops(dm, family, flash_bytes)) {
@@ -2102,7 +2188,10 @@ fn erase_oep(cli: &Cli, args: &crate::args::EraseArgs) -> ExitCode {
                         break;
                     }
                     Err(e) => {
-                        last = Some((ErrorKind::TransferFailed, format!("chip erase failed: {e}")))
+                        last = Some((
+                            ErrorKind::TransferFailed,
+                            format!("erasing the chip failed: {e}"),
+                        ))
                     }
                 }
             }
@@ -2181,8 +2270,8 @@ fn erase_oep(cli: &Cli, args: &crate::args::EraseArgs) -> ExitCode {
                 cli,
                 CMD,
                 ErrorKind::AttachFailed,
-                format!("halt failed: {e}"),
-                None,
+                format!("could not halt the target: {e}"),
+                Some(HALT_HINT),
             );
         }
         // en: A page erase that fails is tried again after halting anew (an erase is idempotent):
@@ -2210,7 +2299,7 @@ fn erase_oep(cli: &Cli, args: &crate::args::EraseArgs) -> ExitCode {
                     cli,
                     CMD,
                     ErrorKind::TransferFailed,
-                    format!("page erase failed at 0x{addr:08x}: {e}"),
+                    format!("erasing the flash page at 0x{addr:08x} failed: {e}"),
                     None,
                 );
             }
@@ -2326,8 +2415,8 @@ fn erase_range(cli: &Cli, args: &crate::args::EraseArgs) -> ExitCode {
             cli,
             CMD,
             ErrorKind::AttachFailed,
-            format!("halt failed: {e}"),
-            None,
+            format!("could not halt the target: {e}"),
+            Some(HALT_HINT),
         );
     }
     let mode = profile.mode;
@@ -2339,8 +2428,8 @@ fn erase_range(cli: &Cli, args: &crate::args::EraseArgs) -> ExitCode {
                 cli,
                 CMD,
                 ErrorKind::TransferFailed,
-                format!("page erase failed at 0x{addr:08x}: {e}"),
-                None,
+                format!("erasing the flash page at 0x{addr:08x} failed: {e}"),
+                e.link_hint(),
             );
         }
     }
@@ -2391,8 +2480,8 @@ pub fn reset(cli: &Cli, args: &crate::args::ResetArgs) -> ExitCode {
                 cli,
                 CMD,
                 ErrorKind::TransferFailed,
-                format!("reset failed: {e}"),
-                None,
+                format!("could not reset the target: {e}"),
+                e.link_hint(),
             );
         }
         let mut dm = session.dm();
@@ -2401,8 +2490,8 @@ pub fn reset(cli: &Cli, args: &crate::args::ResetArgs) -> ExitCode {
                 cli,
                 CMD,
                 ErrorKind::AttachFailed,
-                format!("halt after reset failed: {e}"),
-                None,
+                format!("could not halt the target after resetting it: {e}"),
+                Some(HALT_HINT),
             );
         }
     } else if let Err(msg) = soft_reset_and_run(&mut session) {
@@ -2501,8 +2590,8 @@ pub fn verify(cli: &Cli, args: &crate::args::VerifyArgs) -> ExitCode {
             cli,
             CMD,
             ErrorKind::AttachFailed,
-            format!("halt failed: {e}"),
-            None,
+            format!("could not halt the target: {e}"),
+            Some(HALT_HINT),
         );
     }
     for seg in &image.segments {
@@ -2536,8 +2625,8 @@ pub fn verify(cli: &Cli, args: &crate::args::VerifyArgs) -> ExitCode {
                     cli,
                     CMD,
                     ErrorKind::TransferFailed,
-                    format!("readback failed: {e}"),
-                    None,
+                    format!("reading the flash back to verify it failed: {e}"),
+                    e.link_hint(),
                 );
             }
         }
@@ -2862,8 +2951,8 @@ pub(crate) fn recover_unprotect(cli: &Cli) -> ExitCode {
                 cli,
                 CMD,
                 ErrorKind::AttachFailed,
-                format!("halt failed: {e}"),
-                None,
+                format!("could not halt the target: {e}"),
+                Some(HALT_HINT),
             );
         }
         let preserved = {
@@ -3005,8 +3094,8 @@ fn recover_unbrick(cli: &Cli) -> ExitCode {
                 cli,
                 CMD,
                 ErrorKind::AttachFailed,
-                format!("halt failed: {e}"),
-                None,
+                format!("could not halt the target: {e}"),
+                Some(HALT_HINT),
             );
         }
         // Option byte 0 (RDPR) at the family's option base; 0xA5 = read protection disabled.
@@ -3053,7 +3142,7 @@ fn recover_unbrick(cli: &Cli) -> ExitCode {
                 cli,
                 CMD,
                 ErrorKind::TransferFailed,
-                format!("chip erase failed: {e}"),
+                format!("erasing the chip failed: {e}"),
                 None,
             );
         }

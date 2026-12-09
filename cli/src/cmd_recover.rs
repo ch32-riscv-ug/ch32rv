@@ -204,10 +204,10 @@ fn diagnose(cli: &Cli) -> Result<Diagnosis, ExitCode> {
             CMD,
             ErrorKind::CapabilityUnsupported,
             format!(
-                "probe is in {} mode; recovering a target needs RISC-V mode",
+                "the probe is in {} mode; recovering a target needs RISC-V mode",
                 mode_str(entry.mode)
             ),
-            Some("switch it with `ch32rv probe mode set riscv`"),
+            crate::cmd_probe::riscv_mode_hint(entry.mode),
         ));
     }
     let mut warnings = Vec::new();

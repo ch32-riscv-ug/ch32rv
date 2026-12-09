@@ -176,13 +176,15 @@ pub fn plan_for_family(family: &str) -> Option<LoaderPlan> {
 
 #[derive(Debug, thiserror::Error)]
 pub enum LoaderError {
-    #[error("probe: {0}")]
+    #[error(transparent)]
     Probe(#[from] DmiError),
     #[error("the FLASH controller stayed locked after the unlock keys (CTLR 0x{0:08x})")]
     StillLocked(u32),
-    #[error("the loader did not read back as written after 3 tries")]
+    #[error(
+        "the flash loader written to the target's RAM did not read back as written after 3 tries"
+    )]
     LoaderGarbled,
-    #[error("{} page(s) still differ after rewriting, first at 0x{first:08x}", .count)]
+    #[error("{} page(s) still differ from the image after rewriting, first at 0x{first:08x}", .count)]
     Verify { first: u32, count: usize },
     #[error("the controller reported a write-protect error at 0x{addr:08x} (STATR 0x{statr:08x})")]
     WriteProtected { addr: u32, statr: u32 },

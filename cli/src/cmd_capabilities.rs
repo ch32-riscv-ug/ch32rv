@@ -57,10 +57,10 @@ pub fn capabilities(cli: &Cli) -> ExitCode {
             CMD,
             ErrorKind::CapabilityUnsupported,
             format!(
-                "probe is in {} mode; the RISC-V capability matrix needs RISC-V mode",
+                "the probe is in {} mode; the RISC-V capability matrix needs RISC-V mode",
                 mode_str(entry.mode)
             ),
-            None,
+            crate::cmd_probe::riscv_mode_hint(entry.mode),
         );
     }
     // `--chip` plans statically (probe info + named chip, no target needed); otherwise attach and

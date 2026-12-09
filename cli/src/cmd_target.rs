@@ -36,10 +36,10 @@ pub fn info(cli: &Cli) -> ExitCode {
             CMD,
             ErrorKind::CapabilityUnsupported,
             format!(
-                "probe is in {} mode; attaching to a target requires RISC-V mode",
+                "the probe is in {} mode; attaching to a target requires RISC-V mode",
                 mode_str(entry.mode)
             ),
-            Some("switch to RISC-V mode with `ch32rv probe mode set riscv` (WCH-LinkE only)"),
+            crate::cmd_probe::riscv_mode_hint(entry.mode),
         );
     }
     let (speed, mut warnings) = match parse::speed(&cli.speed) {
@@ -952,7 +952,7 @@ fn read_option_bytes_at(
                 cli,
                 cmd,
                 ErrorKind::TransferFailed,
-                "reading option bytes came back short",
+                "the option-byte read came back short (fewer than 16 bytes)",
                 None,
             ),
             Err(e) => fail(
@@ -1012,9 +1012,11 @@ fn program_option(cli: &Cli, cmd: &str, new: &[u8; 16]) -> ExitCode {
                     cmd,
                     ErrorKind::TransferFailed,
                     format!(
-                        "programming option bytes failed: {e} - the target may be left with erased (read-protected) option bytes; recover with `ch32rv recover`"
+                        "programming the option bytes failed: {e}; the target may be left with erased (read-protected) option bytes"
                     ),
-                    None,
+                    Some(
+                        "run `ch32rv recover` to diagnose the target (it changes nothing without --method)",
+                    ),
                 );
             }
             before
@@ -1070,7 +1072,7 @@ fn program_option(cli: &Cli, cmd: &str, new: &[u8; 16]) -> ExitCode {
                             cli,
                             cmd,
                             ErrorKind::TransferFailed,
-                            format!("verify read failed: {e}"),
+                            format!("reading the option bytes back after the write failed: {e}"),
                             None,
                         );
                     }
@@ -1453,7 +1455,7 @@ pub fn list(cli: &Cli, identify: Option<crate::args::IdentifyScope>) -> ExitCode
                     // The table keeps it short; the whole message is in the JSON.
                     chip[0] = if e.starts_with("name the pins") {
                         "(no pins labelled)".to_owned()
-                    } else if e.contains("the request failed on the probe") {
+                    } else if e.contains("did not answer the probe") {
                         "(no answer)".to_owned()
                     } else {
                         format!("({})", e.chars().take(40).collect::<String>())

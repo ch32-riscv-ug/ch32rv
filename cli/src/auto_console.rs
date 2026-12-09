@@ -367,7 +367,7 @@ impl Auto {
             None,
             &mut warnings,
         )
-        .map_err(|e| format!("attach: {}", e.with_fix()))?;
+        .map_err(|e| e.with_fix())?;
         // en: A word attach left in DATA0 would keep an SDI_Printf target waiting and make a dmdata
         // target read input nobody typed; 0 is silence to all three framings. A frame the running
         // sketch has posted is left for the reader: cleared, a dmseq frame came out again with a
@@ -377,7 +377,7 @@ impl Auto {
         let (d0, d1) = session
             .dm()
             .mailbox_words()
-            .map_err(|e| format!("mailbox: {e}"))?;
+            .map_err(|e| format!("reading the target's debug mailbox failed: {e}"))?;
         if matches!(
             ch32rv_dmi::mailbox_shape(d0, d1),
             ch32rv_dmi::MailboxShape::Other
@@ -385,7 +385,7 @@ impl Auto {
             session
                 .dm()
                 .dmdata_clear()
-                .map_err(|e| format!("mailbox: {e}"))?;
+                .map_err(|e| format!("reading the target's debug mailbox failed: {e}"))?;
         }
         // en: Reset only when the attach overwrote a register the running sketch cannot survive
         // (CH32V103 s1, CH32V205 / M030 s0, CH32H417 a0): opening a monitor should not restart the
@@ -725,11 +725,10 @@ impl Wch {
         // ja: どんな reset でも `anyhavereset` が立つ。console を決め直し、送っていない入力を捨てる。
         if self.reset_checked.elapsed() >= RESET_CHECK {
             self.reset_checked = Instant::now();
-            let status = self
-                .session
-                .dm()
-                .dmstatus()
-                .map_err(|e| format!("dmstatus: {e}"))?;
+            let status =
+                self.session.dm().dmstatus().map_err(|e| {
+                    format!("reading the target's debug status (DMSTATUS) failed: {e}")
+                })?;
             // en: WCH's Debug Module does not latch `anyhavereset` for a sketch's own restart
             // (CH32RV.restart(), measured on a CH32V307: DMSTATUS 0x00030c82 -> 0x00000c82), but
             // the reset clears `allresumeack`, which a resume request sets again: armed that way,
@@ -753,7 +752,7 @@ impl Wch {
                     .session
                     .dm()
                     .mailbox_words()
-                    .map_err(|e| format!("mailbox: {e}"))?;
+                    .map_err(|e| format!("reading the target's debug mailbox failed: {e}"))?;
                 let source = match self.vote.feed(d0, d1) {
                     Verdict::Found(src) => Some(src),
                     Verdict::Clear => {
@@ -768,8 +767,14 @@ impl Wch {
                     self.mail = Some(if source == MonitorSource::Dmdata {
                         DmiSource::Dmdata
                     } else {
-                        DmiSource::open(&mut self.session, source, &mut Vec::new())
-                            .map_err(|e| format!("open {}: {e}", source.as_str()))?
+                        DmiSource::open(&mut self.session, source, &mut Vec::new()).map_err(
+                            |e| {
+                                format!(
+                                    "opening the target's {} console failed: {e}",
+                                    source.as_str()
+                                )
+                            },
+                        )?
                     });
                 }
             }

@@ -53,15 +53,19 @@ const BOOTLOADER_SIZES: [usize; 2] = [0x2000, 0x0c00];
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum IapError {
-    #[error("not an IAP-mode device: {0} (expected 4348:55e0)")]
+    #[error(
+        "the device is not a WCH-Link in IAP (firmware update) mode (USB id {0}, expected 4348:55e0)"
+    )]
     NotIapMode(String),
     #[error(transparent)]
     Usb(#[from] UsbError),
-    #[error("short write: {written} of {expected} bytes")]
+    #[error("the probe took only {written} of the {expected} bytes sent to it over USB")]
     ShortWrite { written: usize, expected: usize },
-    #[error("unexpected reply at offset {offset:#x}: {reply:02x?} (expected 00 00)")]
+    #[error(
+        "the probe did not acknowledge the firmware data at offset {offset:#x} (reply {reply:02x?}, expected 00 00)"
+    )]
     UnexpectedReply { offset: usize, reply: Vec<u8> },
-    #[error("image is empty")]
+    #[error("the firmware image is empty")]
     EmptyImage,
 }
 

@@ -1043,19 +1043,23 @@ fn transport(e: OepError) -> DmiError {
 }
 
 fn failed(what: &str, s: u8) -> DmiError {
-    let name = match s {
-        x if x == status::WAIT => "wait",
-        x if x == status::LINE => "line",
-        x if x == status::FAULT => "fault",
-        x if x == status::TIMEOUT => "timeout",
-        x if x == status::STATE => "state",
-        _ => "unknown status",
+    // en: What happened first, the op and the probe's status after it (for bug reports).
+    // ja: 何が起きたかを先に、op と probe の status は括弧の中に。
+    let (said, name) = match s {
+        x if x == status::WAIT => ("the debug module stayed busy", "wait"),
+        x if x == status::LINE => ("no answer on the debug line", "line"),
+        x if x == status::FAULT => ("the access faulted", "fault"),
+        x if x == status::TIMEOUT => ("it did not finish in time", "timeout"),
+        x if x == status::STATE => ("the hart was not in the state it needs", "state"),
+        _ => ("an unknown status", "status"),
     };
-    DmiError::OperationFailed(format!("{what}: {name} (0x{s:02x})"))
+    DmiError::OperationFailed(format!("{said} ({what}: {name} 0x{s:02x})"))
 }
 
 fn short(what: &str) -> DmiError {
-    DmiError::Transport(format!("{what}: answer shorter than its fixed part"))
+    DmiError::Transport(format!(
+        "the probe's {what} answer is shorter than its fixed part"
+    ))
 }
 
 fn le16(b: &[u8], at: usize) -> u16 {

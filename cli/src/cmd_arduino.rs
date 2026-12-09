@@ -1164,7 +1164,9 @@ struct Resolved {
 fn resolve_address(address: &str) -> Result<Resolved, String> {
     // en: Enumerated only for the addresses that name a WCH-Link (an enumeration waits on any USB
     // device the kernel is still probing). ja: WCH-Link を指すアドレスでだけ列挙する。
-    let entries = || crate::cmd_probe::wch_devices().map_err(|e| format!("USB enumeration: {e}"));
+    let entries = || {
+        crate::cmd_probe::wch_devices().map_err(|e| format!("could not list the USB devices: {e}"))
+    };
     if let Some(id) = address.strip_prefix("wchlink://") {
         let entry = entries()?
             .into_iter()
@@ -1426,7 +1428,7 @@ impl Backend {
                 let mut port = serialport::new(path, s.baud)
                     .timeout(TICK)
                     .open()
-                    .map_err(|e| format!("open {path}: {e}"))?;
+                    .map_err(|e| format!("cannot open the serial port {path}: {e}"))?;
                 let _ = port.write_data_terminal_ready(s.dtr);
                 let _ = port.write_request_to_send(s.rts);
                 Ok(Backend::Uart { port, applied: s })
@@ -1478,7 +1480,7 @@ impl Backend {
             let mut port = serialport::new(path, s.baud)
                 .timeout(Duration::from_millis(1))
                 .open()
-                .map_err(|e| format!("open {path}: {e}"))?;
+                .map_err(|e| format!("cannot open the serial port {path}: {e}"))?;
             let _ = port.write_data_terminal_ready(s.dtr);
             let _ = port.write_request_to_send(s.rts);
             Ok(port)

@@ -17,6 +17,7 @@ use ch32rv_dmi::RegName;
 use ch32rv_flash::params_for_family;
 
 use crate::args::{Cli, ExitOn, RunArgs};
+use crate::cmd_flash::LinkHint;
 use crate::cmd_probe::{fail, select_entry};
 use crate::parse;
 use crate::session::Session;
@@ -162,8 +163,8 @@ pub fn run(cli: &Cli, args: &RunArgs) -> ExitCode {
                     cli,
                     CMD,
                     ErrorKind::TransferFailed,
-                    format!("erase before programming failed: {e}"),
-                    None,
+                    format!("erasing the flash before writing it failed: {e}"),
+                    e.link_hint(),
                 );
             }
             // One contiguous region, as the stub path requires - see `Image::program_span`: only the
@@ -175,8 +176,8 @@ pub fn run(cli: &Cli, args: &RunArgs) -> ExitCode {
                         cli,
                         CMD,
                         ErrorKind::TransferFailed,
-                        format!("program failed at {:#010x}: {e}", seg.addr),
-                        None,
+                        format!("writing the flash at {:#010x} failed: {e}", seg.addr),
+                        e.link_hint(),
                     );
                 }
             }
@@ -199,7 +200,13 @@ pub fn run(cli: &Cli, args: &RunArgs) -> ExitCode {
                 session.dm().reset_halt()
             };
             if let Err(e) = halted {
-                return fail(cli, CMD, ErrorKind::TransferFailed, e.to_string(), None);
+                return fail(
+                    cli,
+                    CMD,
+                    ErrorKind::TransferFailed,
+                    format!("could not halt the target before writing its flash: {e}"),
+                    Some(crate::cmd_flash::HALT_HINT),
+                );
             }
             let mut target = ch32rv_dmi::DmTarget::new(session.link());
             if let Err(e) =
@@ -210,7 +217,7 @@ pub fn run(cli: &Cli, args: &RunArgs) -> ExitCode {
                     CMD,
                     crate::cmd_flash::loader_error_kind(&e),
                     e.to_string(),
-                    None,
+                    e.link_hint(),
                 );
             }
         }

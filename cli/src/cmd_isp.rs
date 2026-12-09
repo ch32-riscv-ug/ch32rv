@@ -450,11 +450,22 @@ fn isp_fail(cli: &Cli, cmd: &str, e: IspError) -> ExitCode {
             (ErrorKind::DeviceOpenFailed, Some(OPEN_HINT))
         }
         IspError::Serial(_) => (ErrorKind::DeviceOpenFailed, None),
-        IspError::Usb(_)
-        | IspError::ShortWrite { .. }
-        | IspError::UnexpectedReply { .. }
-        | IspError::SerialTimeout
-        | IspError::Checksum { .. } => (ErrorKind::TransferFailed, None),
+        IspError::Usb(ch32rv_usb::UsbError::Busy(_)) => (
+            ErrorKind::TransferFailed,
+            Some("another program (WCHISPTool, another ch32rv) may have the bootloader open"),
+        ),
+        IspError::Usb(_) | IspError::ShortWrite { .. } | IspError::UnexpectedReply { .. } => (
+            ErrorKind::TransferFailed,
+            Some(
+                "the chip may have left its bootloader (it starts the application again after a while unattended) or the connection dropped: put it in its bootloader again and retry",
+            ),
+        ),
+        IspError::SerialTimeout | IspError::Checksum { .. } => (
+            ErrorKind::TransferFailed,
+            Some(
+                "check the wiring to the chip's bootloader USART (TX/RX crossed, common GND), --baud, and that the chip is in its bootloader",
+            ),
+        ),
         IspError::NotFactoryIsp(_) => (
             ErrorKind::CapabilityUnsupported,
             Some("a WCH-Link in IAP mode uses the same USB ID: see `ch32rv probe firmware`"),
@@ -679,7 +690,7 @@ pub(crate) fn load_image(
             cli,
             cmd,
             ErrorKind::Usage,
-            format!("read {}: {e}", file.display()),
+            format!("cannot read {}: {e}", file.display()),
             None,
         )
     })?;
@@ -1131,6 +1142,10 @@ fn reset(cli: &Cli, args: &IspArgs) -> ExitCode {
     }
 }
 
+/// en: What to check when the debug probe could not put the chip in its bootloader.
+/// ja: debug probe で bootloader に入れられなかったときに確かめること。
+const PROBE_ENTRY_HINT: &str = "check that the board is powered and the probe is wired to it (SWDIO / GND), or put the chip in its bootloader by hand";
+
 /// How long a chip put in its bootloader over the debug wire takes to enumerate, at most.
 const ENTER_WAIT: Duration = Duration::from_secs(5);
 /// How long a just-enumerated bootloader's permission / busy refusal is waited out.
@@ -1241,8 +1256,8 @@ fn enter_via_probe(cli: &Cli, cmd: &str) -> Result<(), ExitCode> {
                 cli,
                 cmd,
                 ErrorKind::TransferFailed,
-                format!("entering the bootloader: {e}"),
-                None,
+                format!("could not put the chip in its bootloader over the debug probe: {e}"),
+                Some(PROBE_ENTRY_HINT),
             );
         }
         ExitCode::SUCCESS
@@ -1281,8 +1296,8 @@ fn enter_via_wchlink(cli: &Cli, cmd: &str) -> Result<(), ExitCode> {
                 cli,
                 cmd,
                 ErrorKind::TransferFailed,
-                format!("entering the bootloader: {e}"),
-                None,
+                format!("could not put the chip in its bootloader over the debug probe: {e}"),
+                Some(PROBE_ENTRY_HINT),
             )
         })
     };
@@ -1318,8 +1333,8 @@ fn enter_via_wchlink(cli: &Cli, cmd: &str) -> Result<(), ExitCode> {
             cli,
             cmd,
             ErrorKind::TransferFailed,
-            format!("entering the bootloader: {m}"),
-            None,
+            format!("could not put the chip in its bootloader over the debug probe: {m}"),
+            Some(PROBE_ENTRY_HINT),
         )
     })?;
     if !cli.json {
@@ -1774,8 +1789,10 @@ fn touch_into_bootloader(
                 cli,
                 cmd,
                 ErrorKind::DeviceOpenFailed,
-                format!("1200 bps touch on {port}: {e}"),
-                None,
+                format!("could not open {port} for the 1200 bps touch: {e}"),
+                Some(
+                    "is it the running application's serial port? else put the chip in its bootloader by hand (BOOT)",
+                ),
             ));
         }
     }

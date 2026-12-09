@@ -32,8 +32,11 @@ fn prepare(
             cli,
             cmd,
             ErrorKind::CapabilityUnsupported,
-            "attaching to a target requires a probe in RISC-V mode",
-            None,
+            format!(
+                "the probe is in {} mode; attaching to a target requires RISC-V mode",
+                crate::cmd_probe::mode_str(entry.mode)
+            ),
+            crate::cmd_probe::riscv_mode_hint(entry.mode),
         ));
     }
     let (speed, w) =
@@ -830,7 +833,9 @@ pub fn dmi(cli: &Cli, sub: &DmiCmd) -> ExitCode {
                         cli,
                         CMD,
                         ErrorKind::Usage,
-                        "bad DM address or value".to_owned(),
+                        format!(
+                            "bad DM address {addr:?} (0x00..0x7f) or value {value:?} (0x.. or decimal)"
+                        ),
                         None,
                     );
                 };

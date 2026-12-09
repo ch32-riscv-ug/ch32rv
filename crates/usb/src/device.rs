@@ -33,11 +33,11 @@ pub enum UsbError {
     Busy(String),
     #[error("failed to open device: {0}")]
     Open(String),
-    #[error("bulk endpoint {0:#04x} not available")]
+    #[error("the USB device has no usable bulk endpoint {0:#04x}")]
     Endpoint(u8),
-    #[error("transfer timed out")]
+    #[error("USB transfer timed out")]
     Timeout,
-    #[error("transfer error: {0}")]
+    #[error("USB transfer failed: {0}")]
     Transfer(String),
 }
 

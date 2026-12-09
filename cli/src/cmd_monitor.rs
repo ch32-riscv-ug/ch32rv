@@ -301,8 +301,10 @@ fn stream_port(
                 cli,
                 cmd,
                 ErrorKind::DeviceOpenFailed,
-                format!("open {port_path}: {e}"),
-                None,
+                format!("cannot open the serial port {port_path}: {e}"),
+                Some(
+                    "close whatever else has the port open (a serial monitor, another `ch32rv monitor`), or name another with --port",
+                ),
             );
         }
     };
@@ -321,7 +323,7 @@ fn stream_port(
                     cli,
                     cmd,
                     ErrorKind::TransferFailed,
-                    format!("write {port_path}: {e}"),
+                    format!("writing to the serial port {port_path} failed: {e}"),
                     None,
                 );
             }
@@ -337,7 +339,7 @@ fn stream_port(
                     cli,
                     cmd,
                     ErrorKind::TransferFailed,
-                    format!("read {port_path}: {e}"),
+                    format!("reading the serial port {port_path} failed: {e}"),
                     None,
                 );
             }
@@ -436,7 +438,7 @@ fn run_dmi(cli: &Cli, source: MonitorSource) -> ExitCode {
                 source.as_str(),
                 mode_str(entry.mode)
             ),
-            None,
+            crate::cmd_probe::riscv_mode_hint(entry.mode),
         );
     }
     let (speed, mut warnings) = match parse::speed(&cli.speed) {
@@ -519,7 +521,7 @@ fn run_oep(cli: &Cli, args: &MonitorArgs, a: &crate::oep::OepAddr) -> ExitCode {
                 cli,
                 CMD,
                 ErrorKind::CapabilityUnsupported,
-                "uart is not served through a broker",
+                "--source uart is not served through the probe's broker",
                 None,
             );
         }
@@ -603,7 +605,7 @@ pub(crate) fn open_error(cli: &Cli, cmd: &str, e: OpenError) -> ExitCode {
             cli,
             cmd,
             source::dmi_error_kind(&e),
-            format!("open source: {e}"),
+            format!("the console source did not open on the target: {e}"),
             None,
         ),
     }

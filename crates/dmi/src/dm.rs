@@ -482,7 +482,10 @@ impl<'a, T: DtmAccess> DebugModule<'a, T> {
         let cmderr = (cs & ABSTRACTCS_CMDERR_MASK) >> ABSTRACTCS_CMDERR_SHIFT;
         if cmderr != 0 {
             self.clear_cmderr()?;
-            return Err(DmiError::OperationFailed(format!("cmderr {cmderr}")));
+            return Err(DmiError::OperationFailed(format!(
+                "{} (cmderr {cmderr})",
+                cmderr_meaning(cmderr)
+            )));
         }
         Ok(())
     }
@@ -1258,7 +1261,9 @@ impl<'a, T: DtmAccess> DebugModule<'a, T> {
     pub fn flash_page_erase(&mut self, addr: u32, mode: FlashProgMode) -> Result<(), DmiError> {
         self.flash_unlock()?;
         if self.read_mem32(FLASH_STATR)? & FLASH_BUSY != 0 {
-            return Err(DmiError::OperationFailed("flash busy".to_owned()));
+            return Err(DmiError::OperationFailed(
+                "the FLASH controller is still busy with an earlier operation".to_owned(),
+            ));
         }
         let ctlr = self.read_mem32(FLASH_CTLR)?;
         let erase_bit = if matches!(
@@ -1295,7 +1300,7 @@ impl<'a, T: DtmAccess> DebugModule<'a, T> {
         self.flash_lock()?;
         if statr & FLASH_WPRERR != 0 {
             return Err(DmiError::OperationFailed(
-                "flash write-protected".to_owned(),
+                "the FLASH controller reported a write-protect error".to_owned(),
             ));
         }
         Ok(())
@@ -1319,7 +1324,9 @@ impl<'a, T: DtmAccess> DebugModule<'a, T> {
         const BER: u32 = 1 << 18;
         self.flash_unlock()?;
         if self.read_mem32(FLASH_STATR)? & FLASH_BUSY != 0 {
-            return Err(DmiError::OperationFailed("flash busy".to_owned()));
+            return Err(DmiError::OperationFailed(
+                "the FLASH controller is still busy with an earlier operation".to_owned(),
+            ));
         }
         let stale = self.read_mem32(FLASH_STATR)?;
         if stale & (FLASH_WPRERR | FLASH_EOP) != 0 {
@@ -1343,7 +1350,7 @@ impl<'a, T: DtmAccess> DebugModule<'a, T> {
         self.flash_lock()?;
         if statr & FLASH_WPRERR != 0 {
             return Err(DmiError::OperationFailed(
-                "flash write-protected".to_owned(),
+                "the FLASH controller reported a write-protect error".to_owned(),
             ));
         }
         Ok(())
@@ -1371,7 +1378,9 @@ impl<'a, T: DtmAccess> DebugModule<'a, T> {
         const OPTER: u32 = 1 << 5;
         self.flash_unlock()?;
         if self.read_mem32(FLASH_STATR)? & FLASH_BUSY != 0 {
-            return Err(DmiError::OperationFailed("flash busy".to_owned()));
+            return Err(DmiError::OperationFailed(
+                "the FLASH controller is still busy with an earlier operation".to_owned(),
+            ));
         }
         let stale = self.read_mem32(FLASH_STATR)?;
         if stale & (FLASH_WPRERR | FLASH_EOP) != 0 {
@@ -1402,7 +1411,7 @@ impl<'a, T: DtmAccess> DebugModule<'a, T> {
         self.flash_lock()?;
         if statr & FLASH_WPRERR != 0 {
             return Err(DmiError::OperationFailed(
-                "flash write-protected".to_owned(),
+                "the FLASH controller reported a write-protect error".to_owned(),
             ));
         }
         Ok(())
@@ -1448,7 +1457,9 @@ impl<'a, T: DtmAccess> DebugModule<'a, T> {
         }
         self.flash_unlock()?;
         if self.read_mem32(FLASH_STATR)? & FLASH_BUSY != 0 {
-            return Err(DmiError::OperationFailed("flash busy".to_owned()));
+            return Err(DmiError::OperationFailed(
+                "the FLASH controller is still busy with an earlier operation".to_owned(),
+            ));
         }
         if mode == FlashProgMode::V103 {
             // Standard programming via 16-bit halfword stores. Set PG once for the whole page,
@@ -1530,7 +1541,7 @@ impl<'a, T: DtmAccess> DebugModule<'a, T> {
         self.flash_lock()?;
         if statr & FLASH_WPRERR != 0 {
             return Err(DmiError::OperationFailed(
-                "flash write-protected".to_owned(),
+                "the FLASH controller reported a write-protect error".to_owned(),
             ));
         }
         Ok(())
@@ -1551,7 +1562,9 @@ impl<'a, T: DtmAccess> DebugModule<'a, T> {
         }
         self.flash_unlock()?;
         if self.read_mem32(FLASH_STATR)? & FLASH_BUSY != 0 {
-            return Err(DmiError::OperationFailed("flash busy".to_owned()));
+            return Err(DmiError::OperationFailed(
+                "the FLASH controller is still busy with an earlier operation".to_owned(),
+            ));
         }
         self.write_mem32(FLASH_CTLR, FLASH_FTPG)?;
         self.write_mem32(FLASH_CTLR, FLASH_FTPG | FLASH_BUFRST)?;
@@ -1577,7 +1590,7 @@ impl<'a, T: DtmAccess> DebugModule<'a, T> {
         self.flash_lock()?;
         if statr & FLASH_WPRERR != 0 {
             return Err(DmiError::OperationFailed(
-                "flash write-protected".to_owned(),
+                "the FLASH controller reported a write-protect error".to_owned(),
             ));
         }
         Ok(())
@@ -1750,6 +1763,19 @@ const FLASH_EOP: u32 = 1 << 5;
 /// the first word - seen on a CH32V103 (V3A), whose DM reads it back as 0.
 /// ja: `abstractauto.autoexecdata[0]` が書いたとおり読めるか(WARL)。持たない DM は書き込みを
 /// 無視し、ブロックの読み書きが 1 語目しか届かない(CH32V103 で 0 と読めた)。
+/// en: What an abstract command's `cmderr` (debug spec 0.13 §3.12.6) means, for the message.
+/// ja: abstract command の `cmderr` の意味(メッセージ用)。
+fn cmderr_meaning(cmderr: u32) -> &'static str {
+    match cmderr {
+        1 => "the debug module was still busy with the previous command",
+        2 => "the debug module does not support that command",
+        3 => "the command raised an exception on the target (the address may not be accessible)",
+        4 => "the core was not in the state the command needs (halted or running)",
+        5 => "a bus error on the target",
+        _ => "the debug module reported an error",
+    }
+}
+
 fn autoexec_taken(v: Option<u32>) -> Result<(), DmiError> {
     match v {
         Some(v) if v & 1 != 0 => Ok(()),

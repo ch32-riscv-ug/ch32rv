@@ -59,13 +59,18 @@ pub enum IspError {
     Usb(#[from] UsbError),
     #[error("serial port: {0}")]
     Serial(String),
-    #[error("serial port: no reply within the timeout")]
+    #[error("no reply from the bootloader on the serial port within the timeout")]
     SerialTimeout,
-    #[error("bad UART frame checksum (computed 0x{ours:02x}, got 0x{theirs:02x})")]
+    #[error(
+        "garbled reply from the bootloader on the serial port (checksum computed 0x{ours:02x}, got 0x{theirs:02x})"
+    )]
     Checksum { ours: u8, theirs: u8 },
-    #[error("short write: {written} of {expected} byte(s)")]
+    #[error("the bootloader took only {written} of {expected} byte(s) of a request (short write)")]
     ShortWrite { written: usize, expected: usize },
-    #[error("unexpected reply to 0x{cmd:02x}: {reply:02x?}")]
+    #[error(
+        "the bootloader gave an unexpected reply to {} (0x{cmd:02x}: {reply:02x?})",
+        cmd_name(*cmd)
+    )]
     UnexpectedReply { cmd: u8, reply: Vec<u8> },
     #[error("not a factory ISP bootloader (Identify answered {0:02x?})")]
     NotFactoryIsp(Vec<u8>),
@@ -73,14 +78,34 @@ pub enum IspError {
         "the bootloader's key check does not match ours (sent 0x{ours:02x}, got 0x{theirs:02x})"
     )]
     KeyMismatch { ours: u8, theirs: u8 },
-    #[error("0x{cmd:02x} failed with status 0x{status:02x}")]
+    #[error(
+        "the bootloader refused {} (0x{cmd:02x}, status 0x{status:02x})",
+        cmd_name(*cmd)
+    )]
     Status { cmd: u8, status: u8 },
-    #[error("verify mismatch in the chunk at offset 0x{0:06x}")]
+    #[error(
+        "verify failed: the chip's flash differs from the image in the chunk at offset 0x{0:06x}"
+    )]
     VerifyMismatch(u32),
     #[error("image is {actual} bytes; the chip's code flash is {limit} bytes")]
     ImageTooLarge { actual: usize, limit: usize },
     #[error("no key yet: read the config (UID) before programming")]
     NoKey,
+}
+
+/// en: A request's name in an error message. ja: エラー文での request の名前。
+fn cmd_name(cmd: u8) -> &'static str {
+    match cmd {
+        CMD_IDENTIFY => "the identify request",
+        CMD_END => "the request to leave the bootloader",
+        CMD_KEY => "the session key",
+        CMD_ERASE => "the erase",
+        CMD_PROGRAM => "a program (write) request",
+        CMD_VERIFY => "a verify request",
+        CMD_READ_CONFIG => "the option-byte read",
+        CMD_WRITE_CONFIG => "the option-byte write",
+        _ => "a request",
+    }
 }
 
 /// What Identify answers: the chip within its series and the series itself.

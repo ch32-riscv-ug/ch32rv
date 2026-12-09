@@ -511,6 +511,15 @@ fn hid_error(cli: &Cli, cmd: &str, error: HidBootError) -> ExitCode {
         HidBootError::ReadProtected(_) => Some(
             "the HID bootloader cannot turn read protection off (--unprotect cannot either): over a debug probe, `ch32rv recover --method unprotect` (erases code flash)",
         ),
+        HidBootError::Init(_) | HidBootError::Transfer(_) => Some(if cfg!(target_os = "linux") {
+            "check permissions: the udev rules from `ch32rv doctor --emit-udev`; if the board was unplugged or reset, enter the bootloader again"
+        } else {
+            "if the board was unplugged or reset, enter the bootloader again (hold RESET, plug in USB, release RESET right away)"
+        }),
+        HidBootError::Timeout | HidBootError::FlashStatus(_) => Some(
+            "enter the bootloader again and retry: hold RESET, plug in USB, and release RESET right away",
+        ),
+        HidBootError::Ambiguous(_) => Some("connect only the board to be written"),
         _ => None,
     };
     fail(cli, cmd, kind, error.to_string(), hint)
@@ -700,19 +709,21 @@ pub fn dfu_flash(
     };
     let fail_t = |m: String| fail(cli, CMD, ErrorKind::TransferFailed, m, None);
     if let Err(e) = dfu.reset_state() {
-        return fail_t(format!("DFU: {e}"));
+        return fail_t(format!(
+            "preparing the DFU device for the download failed: {e}"
+        ));
     }
     let started = Instant::now();
     let size = usize::from(dfu.transfer_size);
     let mut block: u16 = 0;
     for chunk in flat.chunks(size) {
         if let Err(e) = dfu.download(block, chunk) {
-            return fail_t(format!("DFU download at block {block}: {e}"));
+            return fail_t(format!("the DFU download stopped at block {block}: {e}"));
         }
         block = block.wrapping_add(1);
     }
     if let Err(e) = dfu.finish(block) {
-        return fail_t(format!("DFU: {e}"));
+        return fail_t(format!("finishing the DFU download failed: {e}"));
     }
     let secs = started.elapsed().as_secs_f64();
     if cli.json {

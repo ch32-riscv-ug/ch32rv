@@ -210,7 +210,7 @@ const RUN_APP: &[u8] = &[
 
 #[derive(Debug, Error)]
 pub enum HidBootError {
-    #[error("HID initialization failed: {0}")]
+    #[error("could not list the HID devices: {0}")]
     Init(String),
     #[error("HID bootloader {0:04x}:{1:04x} was not found")]
     NotFound(u16, u16),
@@ -218,9 +218,9 @@ pub enum HidBootError {
     NotAt(String),
     #[error("{0} HID bootloaders are connected and this OS cannot tell them apart by position")]
     Ambiguous(usize),
-    #[error("HID transfer failed: {0}")]
+    #[error("talking to the HID bootloader failed: {0}")]
     Transfer(String),
-    #[error("HID stub did not complete")]
+    #[error("the HID bootloader stopped answering (a command it was sent did not finish)")]
     Timeout,
     #[error("image is {actual} bytes; {part} code flash is {limit} bytes")]
     ImageTooLarge {
@@ -228,15 +228,17 @@ pub enum HidBootError {
         limit: usize,
         part: String,
     },
-    #[error("flash is locked after the unlock sequence (CTLR={0:#010x})")]
+    #[error("the chip's flash stayed locked after the unlock sequence (FLASH_CTLR={0:#010x})")]
     FlashLocked(u32),
-    #[error("target is read-protected (OBR={0:#010x})")]
+    #[error(
+        "the chip is read-protected, so the HID bootloader cannot write it (FLASH_OBR={0:#010x})"
+    )]
     ReadProtected(u32),
-    #[error("flash operation failed (STATR={0:#010x})")]
+    #[error("the chip reported a flash erase / write error (FLASH_STATR={0:#010x})")]
     FlashStatus(u32),
-    #[error("read-back mismatch at {0:#010x}")]
+    #[error("verify failed: the page at {0:#010x} still differs from the image after three writes")]
     Verify(u32),
-    #[error("invalid HID scratchpad payload")]
+    #[error("internal error: a HID bootloader request was malformed (a bug in ch32rv)")]
     Payload,
 }
 
