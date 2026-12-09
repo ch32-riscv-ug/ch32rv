@@ -1787,6 +1787,11 @@ fn flash_attached(
             Err(e) => {
                 let kind = crate::cmd_flash::loader_error_kind(&e);
                 let hint = log_hint.filter(|_| kind != ErrorKind::VerifyMismatch);
+                let hint = crate::cmd_flash::with_before_halt_hint(
+                    args.before == crate::args::BeforeMode::ResetHalt,
+                    kind,
+                    hint.as_deref(),
+                );
                 return fail(cli, CMD, kind, e.to_string(), hint.as_deref());
             }
         }

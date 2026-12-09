@@ -40,6 +40,30 @@ pub(crate) const LINK_HINT: &str =
 const WRITTEN_RESET_HINT: &str =
     "the image is written; start it with `ch32rv reset` or by resetting the board";
 
+/// en: Added to the hint of a write or verify that failed after the reset-halt before writing
+/// (`--before reset-halt`, the default): a board powered through its own USB port can lose that
+/// power to the reset (UIAPduino: the host saw D- drop and the hub cut the port mid-write).
+/// ja: 書く前の reset-halt の後で書き込み / 照合が失敗したときに足す hint(USB の口から給電される
+/// 板は reset で給電を失うことがある)。
+pub(crate) const BEFORE_HALT_HINT: &str = "a board powered through its own USB port (UIAPduino) can lose that power to the reset before writing: try --before halt";
+
+/// en: `hint`, with [`BEFORE_HALT_HINT`] after it when the target was reset-halted before writing
+/// and the failure is not a refusal of the target's protection.
+/// ja: 書く前に reset-halt していて、保護による拒否でなければ [`BEFORE_HALT_HINT`] を足す。
+pub(crate) fn with_before_halt_hint(
+    reset_halted: bool,
+    kind: ErrorKind,
+    hint: Option<&str>,
+) -> Option<String> {
+    if !reset_halted || kind == ErrorKind::TargetProtected {
+        return hint.map(str::to_owned);
+    }
+    Some(match hint {
+        Some(h) => format!("{h}; {BEFORE_HALT_HINT}"),
+        None => BEFORE_HALT_HINT.to_owned(),
+    })
+}
+
 /// en: [`LINK_HINT`] when the error is the probe exchange failing (not the target refusing).
 /// ja: probe とのやりとりの失敗なら [`LINK_HINT`](target が断ったのでなければ)。
 pub(crate) trait LinkHint {
@@ -1290,6 +1314,9 @@ fn flash_once(cli: &Cli, args: &FlashArgs, addr: Option<crate::oep::OepAddr>) ->
     // V103 / V20x / V30x だけ。V003 は system reset で DM もリセットされ(dmactive が落ちる)、stub が
     // 消去に使う PROGBUF を失うおそれがある。X035 / L103 は確かめるまで入れない。
     // `--before halt`: no reset (the host of a USB board sees one); halted in place instead.
+    let reset_halted = matches!(programmer, Programmer::Stub(_))
+        && args.before == crate::args::BeforeMode::ResetHalt
+        && stub_reset_halts(session.attach.family_byte);
     if matches!(programmer, Programmer::Stub(_)) && args.before == crate::args::BeforeMode::Halt {
         let family = crate::cmd_target::db_family_of(&mut session);
         let mut t = ch32rv_dmi::DmTarget::new(session.link());
@@ -1302,10 +1329,7 @@ fn flash_once(cli: &Cli, args: &FlashArgs, addr: Option<crate::oep::OepAddr>) ->
                 store_hint.as_deref(),
             );
         }
-    } else if matches!(programmer, Programmer::Stub(_))
-        && stub_reset_halts(session.attach.family_byte)
-        && let Err(e) = session.dm().reset_halt()
-    {
+    } else if reset_halted && let Err(e) = session.dm().reset_halt() {
         return fail(
             cli,
             CMD,
@@ -1336,7 +1360,12 @@ fn flash_once(cli: &Cli, args: &FlashArgs, addr: Option<crate::oep::OepAddr>) ->
                         CMD,
                         ErrorKind::TransferFailed,
                         format!("writing the flash at {:#010x} failed: {e}", seg.addr),
-                        store_hint.as_deref().or(e.link_hint()),
+                        with_before_halt_hint(
+                            reset_halted,
+                            ErrorKind::TransferFailed,
+                            store_hint.as_deref().or(e.link_hint()),
+                        )
+                        .as_deref(),
                     );
                 }
                 base += seg_len;
@@ -1461,7 +1490,12 @@ fn flash_once(cli: &Cli, args: &FlashArgs, addr: Option<crate::oep::OepAddr>) ->
                         CMD,
                         ErrorKind::TransferFailed,
                         format!("reading the flash back to verify it failed: {e}"),
-                        store_hint.as_deref(),
+                        with_before_halt_hint(
+                            reset_halted,
+                            ErrorKind::TransferFailed,
+                            store_hint.as_deref(),
+                        )
+                        .as_deref(),
                     );
                 }
             };
@@ -1476,7 +1510,12 @@ fn flash_once(cli: &Cli, args: &FlashArgs, addr: Option<crate::oep::OepAddr>) ->
                     CMD,
                     ErrorKind::VerifyMismatch,
                     format!("verify mismatch at {:#010x}", addr as usize + at),
-                    store_hint.as_deref(),
+                    with_before_halt_hint(
+                        reset_halted,
+                        ErrorKind::VerifyMismatch,
+                        store_hint.as_deref(),
+                    )
+                    .as_deref(),
                 );
             }
         }
@@ -1870,12 +1909,15 @@ fn flash_via_loader(
     let report = match result {
         Ok(r) => r,
         Err(e) => {
+            let kind = loader_error_kind(&e);
+            let reset_halted = args.before == crate::args::BeforeMode::ResetHalt
+                && !family.eq_ignore_ascii_case("CH32H417");
             return fail(
                 cli,
                 CMD,
-                loader_error_kind(&e),
+                kind,
                 e.to_string(),
-                e.link_hint(),
+                with_before_halt_hint(reset_halted, kind, e.link_hint()).as_deref(),
             );
         }
     };
@@ -3396,6 +3438,27 @@ pub(crate) fn loader_error_kind(e: &ch32rv_flash::loader::LoaderError) -> ErrorK
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_write_after_a_reset_halt_suggests_before_halt() {
+        use super::{BEFORE_HALT_HINT, LINK_HINT, with_before_halt_hint as h};
+        use ch32rv_contract::ErrorKind as K;
+        assert_eq!(
+            h(false, K::TransferFailed, Some(LINK_HINT)).as_deref(),
+            Some(LINK_HINT)
+        );
+        assert_eq!(h(false, K::VerifyMismatch, None), None);
+        assert_eq!(
+            h(true, K::VerifyMismatch, None).as_deref(),
+            Some(BEFORE_HALT_HINT)
+        );
+        assert_eq!(
+            h(true, K::TransferFailed, Some(LINK_HINT)),
+            Some(format!("{LINK_HINT}; {BEFORE_HALT_HINT}"))
+        );
+        // A protected target refuses whatever the reset did.
+        assert_eq!(h(true, K::TargetProtected, None), None);
+    }
+
     #[test]
     fn a_pc_runs_the_image_where_the_part_puts_it() {
         use super::pc_runs_the_image as runs;
