@@ -136,6 +136,14 @@ pub fn run(cli: &Cli, args: &RunArgs) -> ExitCode {
         {
             return fail(cli, CMD, ErrorKind::Usage, e.to_string(), None);
         }
+        if let Err((m, hint)) = crate::cmd_target::check_ram(
+            session.db(),
+            session.attach.chip_id,
+            cli.chip.as_deref(),
+            &bytes,
+        ) {
+            return fail(cli, CMD, ErrorKind::Usage, m, Some(hint));
+        }
         if let Some(fp) = fp {
             // en: Erase before programming, as `flash` does. The stub path is a full-region programmer
             // that expects erased flash: writing into programmed flash without an erase is refused by

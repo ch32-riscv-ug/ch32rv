@@ -553,6 +553,59 @@ pub(crate) fn writable_flash(
     }
 }
 
+/// en: Stop an image linked for more RAM than the attached part can have: the section that ends
+/// highest in RAM (`.stack` at the top on ArduinoCore-CH32RV, NOLOAD) against the part's limit
+/// ([`ch32rv_target::Resolution::ram_limit`]: the largest a RAM / flash split can give). Such an
+/// image is written fine and dies at its first instruction. Only when certain: a bin / hex / UF2
+/// (no sections), an unknown part, or a family whose RAM the DB does not describe pass.
+/// `Err((message, hint))`.
+/// ja: 付いている型番が持てる RAM より大きくリンクされた像を止める(書き込めても最初の命令で
+/// 落ちる)。確かなときだけ: bin / hex / UF2、不明な型番、RAM を DB が描いていない family は通す。
+pub(crate) fn check_ram(
+    db: &ch32rv_target::Db,
+    chip_id: u32,
+    chip: Option<&str>,
+    bytes: &[u8],
+) -> Result<(), (String, &'static str)> {
+    let Some(used) = ch32rv_flash::ram_use(bytes) else {
+        return Ok(());
+    };
+    let part = db.resolve_with_chip(chip_id, chip);
+    let Some(limit) = part.ram_limit() else {
+        return Ok(());
+    };
+    if used.end <= ch32rv_flash::RAM_START.saturating_add(limit) {
+        return Ok(());
+    }
+    let what = match &part {
+        ch32rv_target::Resolution::Sku(s) => s.sku.clone(),
+        ch32rv_target::Resolution::Family(_, c) => c
+            .iter()
+            .map(|s| s.sku.as_str())
+            .collect::<Vec<_>>()
+            .join(" / "),
+        ch32rv_target::Resolution::Unknown => return Ok(()),
+    };
+    Err((
+        format!(
+            "this image is linked for {} of RAM ({} ends at {:#010x}), but this chip ({what}) has at most {}: it would fail at its first instruction",
+            kib(used.bytes()),
+            used.section,
+            used.end,
+            kib(limit)
+        ),
+        "build it for this chip's Part Number (or check --chip)",
+    ))
+}
+
+fn kib(bytes: u32) -> String {
+    if bytes.is_multiple_of(1024) {
+        format!("{} KiB", bytes / 1024)
+    } else {
+        format!("{bytes} bytes")
+    }
+}
+
 pub(crate) fn flashed_part(
     db: &ch32rv_target::Db,
     chip_id: u32,
@@ -1569,6 +1622,94 @@ fn identify_at(exe: &std::path::Path, selector: &str) -> Result<serde_json::Valu
         }
     }
     Ok(t)
+}
+
+#[cfg(test)]
+mod ram_tests {
+    #![allow(clippy::unwrap_used)]
+    use super::check_ram;
+
+    /// A section-table-only ELF32 LE: (name, sh_type, addr, size), each with SHF_ALLOC.
+    fn elf(sections: &[(&str, u32, u32, u32)]) -> Vec<u8> {
+        let mut strtab = vec![0u8];
+        let mut names = Vec::new();
+        for (n, ..) in sections {
+            names.push(strtab.len() as u32);
+            strtab.extend_from_slice(n.as_bytes());
+            strtab.push(0);
+        }
+        let strtab_name = strtab.len() as u32;
+        strtab.extend_from_slice(b".shstrtab\0");
+        let mut b = vec![0u8; 52];
+        b[..6].copy_from_slice(b"\x7fELF\x01\x01");
+        let strtab_off = b.len() as u32;
+        b.extend_from_slice(&strtab);
+        let shoff = b.len() as u32;
+        let mut sh = |v: [u32; 10]| v.iter().for_each(|x| b.extend_from_slice(&x.to_le_bytes()));
+        sh([0; 10]);
+        for (i, (_, ty, addr, size)) in sections.iter().enumerate() {
+            sh([names[i], *ty, 2, *addr, 0, *size, 0, 0, 4, 0]);
+        }
+        sh([
+            strtab_name,
+            3,
+            0,
+            0,
+            strtab_off,
+            strtab.len() as u32,
+            0,
+            0,
+            1,
+            0,
+        ]);
+        let n = sections.len() as u16 + 2;
+        b[0x20..0x24].copy_from_slice(&shoff.to_le_bytes());
+        b[0x2e..0x30].copy_from_slice(&40u16.to_le_bytes());
+        b[0x30..0x32].copy_from_slice(&n.to_le_bytes());
+        b[0x32..0x34].copy_from_slice(&(n - 1).to_le_bytes());
+        b
+    }
+
+    /// ArduinoCore-CH32RV's layout: .data / .bss low, the NOLOAD .stack ending at the top of RAM.
+    fn sketch(ram: u32) -> Vec<u8> {
+        elf(&[
+            (".data", 1, 0x2000_0330, 0x48),
+            (".bss", 8, 0x2000_0378, 0xdc),
+            (".stack", 8, 0x2000_0000 + ram - 0x200, 0x200),
+        ])
+    }
+
+    #[test]
+    fn an_image_linked_for_more_ram_than_the_chip_has_is_stopped() {
+        let db = ch32rv_target::Db::builtin();
+        // Built for the 62K / 8K V006 parts, on a CH32V006F4U6 (4 KiB).
+        let (m, _) = check_ram(&db, 0x0064_0600, None, &sketch(8 * 1024)).unwrap_err();
+        assert!(
+            m.contains("8 KiB") && m.contains("CH32V006F4U6") && m.contains("4 KiB"),
+            "{m}"
+        );
+        assert!(m.contains(".stack ends at 0x20002000"), "{m}");
+        // The same image on a CH32V006F8U6 (8 KiB; its id is shared with F8U7): fine.
+        assert!(check_ram(&db, 0x0062_0600, None, &sketch(8 * 1024)).is_ok());
+        // A V003 image (2 KiB) on a V003: fine; a V006 image on a V003: stopped.
+        assert!(check_ram(&db, 0x0030_0500, None, &sketch(2 * 1024)).is_ok());
+        assert!(check_ram(&db, 0x0030_0500, None, &sketch(8 * 1024)).is_err());
+    }
+
+    #[test]
+    fn only_when_certain() {
+        let db = ch32rv_target::Db::builtin();
+        // A RAM split by option byte: up to its largest choice (V307VC: 192 KiB).
+        assert!(check_ram(&db, 0x3070_0508, None, &sketch(128 * 1024)).is_ok());
+        assert!(check_ram(&db, 0x3070_0508, None, &sketch(192 * 1024)).is_ok());
+        assert!(check_ram(&db, 0x3070_0508, None, &sketch(256 * 1024)).is_err());
+        // A family the DB does not describe the RAM of (V317), and an unknown chip: not checked.
+        assert!(check_ram(&db, 0x3170_b508, None, &sketch(256 * 1024)).is_ok());
+        assert!(check_ram(&db, 0x1234_5678, None, &sketch(256 * 1024)).is_ok());
+        // No RAM section (or not an ELF at all): nothing to check.
+        assert!(check_ram(&db, 0x0064_0600, None, &[0u8; 64]).is_ok());
+        assert!(check_ram(&db, 0x0064_0600, None, &elf(&[(".text", 1, 0, 0x100)])).is_ok());
+    }
 }
 
 #[cfg(test)]

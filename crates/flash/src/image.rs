@@ -358,6 +358,75 @@ pub fn far_store_region(bytes: &[u8], code_flash_start: u32) -> Option<StoreRegi
     )
 }
 
+/// Start of the RAM window on every CH32 RISC-V part.
+pub const RAM_START: u32 = 0x2000_0000;
+/// One past the RAM window an ELF section is looked at in (0x2000_0000..0x3000_0000).
+const RAM_WINDOW_END: u32 = 0x3000_0000;
+
+/// en: How far up RAM an ELF image is linked: the section that ends highest in the RAM window,
+/// and that end. ja: ELF の像が RAM のどこまでをリンクしているか(いちばん上で終わる section)。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RamUse {
+    /// The section's name (`.stack`, `.bss`, ...).
+    pub section: String,
+    /// One past its last byte.
+    pub end: u32,
+}
+
+impl RamUse {
+    /// Bytes from [`RAM_START`] to [`RamUse::end`].
+    pub fn bytes(&self) -> u32 {
+        self.end.saturating_sub(RAM_START)
+    }
+}
+
+/// en: The RAM an ELF image is linked for: of the sections that take memory (`SHF_ALLOC`, NOLOAD /
+/// `SHT_NOBITS` ones too - a core puts its stack at the top of RAM that way) and lie in the RAM
+/// window, the one that ends highest. `None` for a bin / hex / UF2 (no section table) and for an
+/// ELF with no such section.
+/// ja: ELF の像がリンクしている RAM。メモリを取る section(NOLOAD も。スタックを RAM の末尾に
+/// 置く core がある)のうち RAM の窓にあって、いちばん上で終わるもの。bin / hex / UF2 は `None`。
+pub fn ram_use(bytes: &[u8]) -> Option<RamUse> {
+    if !bytes.starts_with(b"\x7fELF") || bytes.get(4) != Some(&1) || bytes.get(5) != Some(&1) {
+        return None;
+    }
+    let shoff = u32le(bytes, 0x20)? as usize;
+    let shentsize = u16le(bytes, 0x2e)? as usize;
+    let shnum = u16le(bytes, 0x30)? as usize;
+    let shstrndx = u16le(bytes, 0x32)? as usize;
+    if shentsize < 40 || shoff == 0 {
+        return None;
+    }
+    let sh = |i: usize| -> Option<usize> { shoff.checked_add(i.checked_mul(shentsize)?) };
+    let strtab_off = u32le(bytes, sh(shstrndx)? + 16)? as usize;
+    let name_of = |off: usize| -> String {
+        bytes
+            .get(off..)
+            .and_then(|t| t.iter().position(|&b| b == 0).map(|n| &t[..n]))
+            .map(|n| String::from_utf8_lossy(n).into_owned())
+            .unwrap_or_default()
+    };
+    const SHF_ALLOC: u32 = 0x2;
+    let mut best: Option<RamUse> = None;
+    for i in 0..shnum {
+        let h = sh(i)?;
+        let flags = u32le(bytes, h + 8)?;
+        let addr = u32le(bytes, h + 12)?;
+        let size = u32le(bytes, h + 20)?;
+        if flags & SHF_ALLOC == 0 || size == 0 || !(RAM_START..RAM_WINDOW_END).contains(&addr) {
+            continue;
+        }
+        let end = addr.saturating_add(size);
+        if best.as_ref().is_none_or(|b| end > b.end) {
+            best = Some(RamUse {
+                section: name_of(strtab_off.saturating_add(u32le(bytes, h)? as usize)),
+                end,
+            });
+        }
+    }
+    best
+}
+
 /// A region named by a section, else by its start / end symbols.
 fn named_region(
     bytes: &[u8],
@@ -821,23 +890,58 @@ mod tests {
         let shstr_off = body.len() as u32;
         body.extend_from_slice(&shstr);
         let shoff = body.len() as u32;
-        let mut sh = |name: u32, ty: u32, addr: u32, off: u32, size: u32, link: u32| {
-            for v in [name, ty, 0, addr, off, size, link, 0, 0, 0] {
+        // SHF_ALLOC on all but `.debug*` / `.comment`, as a linker leaves them.
+        let mut sh = |name: u32, ty: u32, flags: u32, addr: u32, off: u32, size: u32, link: u32| {
+            for v in [name, ty, flags, addr, off, size, link, 0, 0, 0] {
                 body.extend_from_slice(&v.to_le_bytes());
             }
         };
-        sh(0, 0, 0, 0, 0, 0);
-        for (i, (_, ty, addr, size, link, data)) in sections.iter().enumerate() {
+        sh(0, 0, 0, 0, 0, 0, 0);
+        for (i, (name, ty, addr, size, link, data)) in sections.iter().enumerate() {
             let size = if *ty == 8 { *size } else { data.len() as u32 };
-            sh(names[i], *ty, *addr, offs[i], size, *link);
+            let alloc = *ty != 2
+                && *ty != 3
+                && !name.starts_with(".debug")
+                && !name.starts_with(".comment");
+            sh(
+                names[i],
+                *ty,
+                if alloc { 2 } else { 0 },
+                *addr,
+                offs[i],
+                size,
+                *link,
+            );
         }
-        sh(shstr_name, 3, 0, shstr_off, shstr.len() as u32, 0);
+        sh(shstr_name, 3, 0, 0, shstr_off, shstr.len() as u32, 0);
         let n = sections.len() as u16 + 2;
         body[0x20..0x24].copy_from_slice(&shoff.to_le_bytes());
         body[0x2e..0x30].copy_from_slice(&40u16.to_le_bytes());
         body[0x30..0x32].copy_from_slice(&n.to_le_bytes());
         body[0x32..0x34].copy_from_slice(&(n - 1).to_le_bytes());
         body
+    }
+
+    #[test]
+    fn ram_use_is_the_highest_section_in_ram() {
+        // An ArduinoCore-CH32RV-like layout: .data / .bss low, the NOLOAD stack at the top.
+        let elf = tiny_elf(&[
+            (".text", 1, 0, 0, 0, vec![0x13; 8]),
+            (".data", 1, 0x2000_0000, 0, 0, vec![0; 16]),
+            (".bss", 8, 0x2000_0010, 0x100, 0, vec![]),
+            (".stack", 8, 0x2000_1f00, 0x100, 0, vec![]),
+            (".debug_info", 1, 0x2000_8000, 0, 0, vec![0; 4]),
+        ]);
+        let use_ = ram_use(&elf).expect("in RAM");
+        assert_eq!(use_.section, ".stack");
+        assert_eq!(use_.end, 0x2000_2000);
+        assert_eq!(use_.bytes(), 8 * 1024);
+        // Nothing in RAM, and a bin, have no RAM use.
+        assert_eq!(
+            ram_use(&tiny_elf(&[(".text", 1, 0, 0, 0, vec![1; 4])])),
+            None
+        );
+        assert_eq!(ram_use(&[0u8; 64]), None);
     }
 
     #[test]

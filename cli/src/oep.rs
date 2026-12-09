@@ -1595,6 +1595,16 @@ fn flash_attached(
             Some("wrong --chip or --at?"),
         );
     }
+    if let Some(id) = chip_id
+        && let Err((m, hint)) = crate::cmd_target::check_ram(
+            &ch32rv_target::Db::builtin(),
+            id,
+            cli.chip.as_deref(),
+            bytes,
+        )
+    {
+        return fail(cli, CMD, ErrorKind::Usage, m, Some(hint));
+    }
     // en: Halt before the first instruction, so a running watchdog cannot reset the part
     // mid-write - or, `--before halt`, where it runs: no reset, which a USB host sees on a board
     // that is a USB device (UIAPduino: its D- dropped, the hub took it for an unplug, retried the

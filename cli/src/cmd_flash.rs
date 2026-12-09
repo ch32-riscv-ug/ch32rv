@@ -801,6 +801,14 @@ fn flash_once(cli: &Cli, args: &FlashArgs, addr: Option<crate::oep::OepAddr>) ->
             Some("wrong --chip or --offset?"),
         );
     }
+    if let Err((m, hint)) = crate::cmd_target::check_ram(
+        session.db(),
+        session.attach.chip_id,
+        cli.chip.as_deref(),
+        &bytes,
+    ) {
+        return fail(cli, CMD, ErrorKind::Usage, m, Some(hint));
+    }
     let total = image.total_len() as u64;
     // The STORE (ELF `.ch32rv_store`) `--erase keep-store` keeps, and the name its host backup
     // takes (the chip's UID, else the probe's serial).
@@ -1719,6 +1727,14 @@ fn flash_via_loader(
         && let Err(e) = image.check_within_flash(CODE_FLASH_START, flash_size)
     {
         return fail(cli, CMD, ErrorKind::Usage, e.to_string(), None);
+    }
+    if let Err((m, hint)) = crate::cmd_target::check_ram(
+        session.db(),
+        session.attach.chip_id,
+        cli.chip.as_deref(),
+        bytes,
+    ) {
+        return fail(cli, CMD, ErrorKind::Usage, m, Some(hint));
     }
     // Halt before the first instruction, so a running watchdog cannot reset the part mid-write.
     // en: Not on a CH32H417: its reset-halt does not stop at the reset vector (the boot copies

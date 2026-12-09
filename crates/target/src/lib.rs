@@ -759,7 +759,53 @@ impl Db {
     }
 }
 
+impl SkuRecord {
+    /// en: The most RAM (bytes from 0x2000_0000) an image may be linked for on this part: the
+    /// largest the part can be set to, where an option byte trades RAM against zero-wait flash.
+    /// `None`: not known for certain, so nothing is checked - a family whose RAM split or layout
+    /// the DB does not describe (CH32V317, CH32X315 / X305, the multi-region CH32H417), or a part
+    /// with no SRAM size. Sources: the EVT `Link.ld` of each series.
+    /// - CH32V303 / V305 / V307 with 256 KiB flash (V307VC / WC / RC, V305CC, V303VC / RC):
+    ///   FLASH-128K + RAM-192K is one of the choices; the 128 KiB ones have 32 KiB, no choice.
+    /// - CH32V203RB / V208 (64 / 48 / 32 KiB) and CH32V407 / V467 (136 / 200 KiB): the DB's
+    ///   `sram_bytes` is already the largest.
+    ///
+    /// ja: この型番で、像がリンクしてよい RAM の最大(0x2000_0000 から)。オプションバイトで RAM と
+    /// zero-wait flash を分ける型番はその最大。確かでなければ `None`(確かめない)。
+    pub fn ram_limit(&self) -> Option<u32> {
+        let series = self.series.to_ascii_uppercase();
+        let family = self.family.to_ascii_uppercase();
+        if family == "CH32H417" || family == "CH32X315" || series == "CH32V317" {
+            return None;
+        }
+        if self.sram_bytes == 0 {
+            return None;
+        }
+        if matches!(series.as_str(), "CH32V303" | "CH32V305" | "CH32V307")
+            && self.flash_bytes >= 256 * 1024
+        {
+            return Some(192 * 1024);
+        }
+        Some(self.sram_bytes)
+    }
+}
+
 impl Resolution<'_> {
+    /// en: The RAM limit (see [`SkuRecord::ram_limit`]) that holds for every candidate: the
+    /// largest of theirs, or `None` when the part is unknown or any candidate has none.
+    /// ja: どの候補でも成り立つ RAM の上限(候補の最大)。不明か、上限の無い候補があれば `None`。
+    pub fn ram_limit(&self) -> Option<u32> {
+        match self {
+            Resolution::Sku(s) => s.ram_limit(),
+            Resolution::Family(_, c) if !c.is_empty() => c
+                .iter()
+                .map(|s| s.ram_limit())
+                .collect::<Option<Vec<u32>>>()
+                .and_then(|v| v.into_iter().max()),
+            _ => None,
+        }
+    }
+
     /// en: Flash and SRAM bytes of the matched part: one SKU's, or those every candidate sharing
     /// the id has (a temperature grade, CH32V006K8U6/U7). None when unknown or when they differ.
     /// ja: 一致した型番の flash と SRAM のバイト数。ID を共有する候補が皆同じならその値。
@@ -1084,6 +1130,29 @@ mod tests {
         // Not split by the datasheet: the window stays flash_bytes.
         assert_eq!(code_flash_total("CH32V203CCT6"), None);
         assert_eq!(code_flash_total("CH32V003F4P6"), None);
+    }
+
+    #[test]
+    fn ram_limit_is_the_largest_the_part_can_be_set_to() {
+        let db = Db::builtin();
+        let part = |sku: &str| {
+            db.skus()
+                .iter()
+                .find(|s| s.sku.eq_ignore_ascii_case(sku))
+                .expect("in the DB")
+        };
+        // Fixed RAM: the DB's size.
+        assert_eq!(part("CH32V003F4P6").ram_limit(), Some(2 * 1024));
+        assert_eq!(part("CH32V006F8U6").ram_limit(), Some(8 * 1024));
+        assert_eq!(part("CH32V203C8T6").ram_limit(), Some(20 * 1024));
+        // RAM split by an option byte: its largest choice.
+        assert_eq!(part("CH32V307VCT6").ram_limit(), Some(192 * 1024));
+        assert_eq!(part("CH32V203RBT6").ram_limit(), Some(64 * 1024));
+        assert_eq!(part("CH32V407VET6").ram_limit(), Some(200 * 1024));
+        // Not known for certain: nothing checked.
+        assert_eq!(part("CH32V317VCT6").ram_limit(), None);
+        assert_eq!(part("CH32X315CCU6").ram_limit(), None);
+        assert_eq!(part("CH32H417QEU6").ram_limit(), None);
     }
 
     #[test]

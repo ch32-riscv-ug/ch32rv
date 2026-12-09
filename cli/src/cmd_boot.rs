@@ -103,6 +103,20 @@ pub fn hid_flash(
         Ok(boot) => boot,
         Err(e) => return hid_error(cli, CMD, e),
     };
+    // en: An ELF linked for more RAM than the part has would be written and then fail at its
+    // first instruction (see `check_ram`). The chip id is the one the write reads anyway.
+    // ja: 石の RAM より大きくリンクされた ELF は止める。chip id は書き込みでどのみち読むもの。
+    if let Some(chip_id) = boot.chip_id()
+        && let Ok(bytes) = std::fs::read(file)
+        && let Err((m, hint)) = crate::cmd_target::check_ram(
+            &ch32rv_target::Db::builtin(),
+            chip_id,
+            cli.chip.as_deref(),
+            &bytes,
+        )
+    {
+        return fail(cli, CMD, ErrorKind::Usage, m, Some(hint));
+    }
     // en: What is going on, on stderr whatever --progress says (the IDE runs with none and shows
     // only stderr): the size, every quarter of the sectors, and the start of the application -
     // "bootloader found" alone did not say a write was under way (14 KiB takes a few seconds).

@@ -297,6 +297,8 @@ pub struct HidBoot {
     pid: u16,
     /// Whether this bootloader takes a report cut at its end marker ([`Report`]).
     short: std::cell::Cell<bool>,
+    /// The chip id read through the bootloader, once ([`Self::chip_id`]).
+    chip: std::cell::OnceCell<Option<u32>>,
 }
 
 enum HidBackend {
@@ -331,6 +333,7 @@ impl HidBoot {
                     vid: recorded.vid,
                     pid: recorded.pid,
                     short: std::cell::Cell::new(true),
+                    chip: std::cell::OnceCell::new(),
                 };
                 if !boot.settle_report_length()? {
                     boot.commit(&payload(HALT_WAIT, &[], &[])?, false)?;
@@ -484,6 +487,7 @@ impl HidBoot {
             vid,
             pid,
             short: std::cell::Cell::new(true),
+            chip: std::cell::OnceCell::new(),
         };
         if !boot.settle_report_length()? {
             boot.commit(&payload(HALT_WAIT, &[], &[])?, false)?;
@@ -616,18 +620,26 @@ impl HidBoot {
 
     /// The part the bootloader runs on (see [`Target`]); a V003 when it does not resolve.
     fn target(&self) -> Target {
-        // V003: 0x1FFFF7C4; the CH32V00x and later: 0x1FFFF704 (0x1FFFF7C4 reads blank there).
-        for at in [0x1FFF_F7C4, 0x1FFF_F704] {
-            if let Ok(id) = self.read_word(at)
-                && id != 0
-                && id != 0xFFFF_FFFF
-                && id != 0xE339_E339
-                && let Some(t) = target_for_chip_id(id)
-            {
-                return t;
-            }
-        }
-        V003_TARGET
+        self.chip_id()
+            .and_then(target_for_chip_id)
+            .unwrap_or(V003_TARGET)
+    }
+
+    /// en: The chip id of the part the bootloader runs on, read once through it: the first of
+    /// 0x1FFFF7C4 (CH32V003) and 0x1FFFF704 (the CH32V00x and later; 0x1FFFF7C4 reads blank
+    /// there) that names a part in the device DB. `None` when neither does.
+    /// ja: bootloader の載る石の chip id(1 回だけ読む)。DB の型番を指す最初のもの。
+    pub fn chip_id(&self) -> Option<u32> {
+        *self.chip.get_or_init(|| {
+            [0x1FFF_F7C4, 0x1FFF_F704].into_iter().find_map(|at| {
+                self.read_word(at).ok().filter(|&id| {
+                    id != 0
+                        && id != 0xFFFF_FFFF
+                        && id != 0xE339_E339
+                        && target_for_chip_id(id).is_some()
+                })
+            })
+        })
     }
 
     /// en: The part's CRC-32 of `pages` (at most [`CRC_PAGES`]) pages of `len` bytes from `addr`.
