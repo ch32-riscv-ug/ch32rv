@@ -373,7 +373,9 @@ mod tests {
 
     #[test]
     fn every_boot_area_lies_in_the_system_span() {
-        for f in ["CH32V003", "CH32V006", "CH32X035", "CH32L103", "CH32V103"] {
+        for f in [
+            "CH32V003", "CH32V006", "CH32X035", "CH32L103", "CH32V205", "CH32V103",
+        ] {
             let areas = ch32rv_flash::boot_areas(f);
             assert!(!areas.is_empty(), "{f}");
             for a in areas {
@@ -384,7 +386,7 @@ mod tests {
             }
         }
         for f in [
-            "CH32V20x", "CH32V205", "CH32V307", "CH32V407", "CH32X315", "CH32H417", "CH32M030",
+            "CH32V20x", "CH32V307", "CH32V407", "CH32X315", "CH32H417", "CH32M030",
         ] {
             assert!(ch32rv_flash::boot_areas(f).is_empty(), "{f}");
         }

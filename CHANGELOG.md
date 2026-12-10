@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- (EN) `flash` writes the BOOT area of a CH32V205: 3,328 B at 0x1FFF0000, the same shape as CH32V00x / X035 / L103 (RM: "3328-byte SystemFLASH"). It had been left out after tries at 0x1FFF8000, which was the wrong address. Bench (CH32V205RCT6 through an OEP probe): a 256-byte page at 0x1FFF0800 written and read back, then the area written back from its backup (all 0xFF), in 0.34 s and 0.80 s. Not tried over a WCH-Link (no V205 on one). Found by [core], who erased and wrote that page from a sketch.
+- (JA) `flash` が CH32V205 の BOOT 領域に書けるようになった。0x1FFF0000 の 3,328 B で、CH32V00x / X035 / L103 と同じ形(RM: 「3328-byte SystemFLASH」)。以前は 0x1FFF8000 で試して外していたが、それは誤った番地だった。bench(OEP probe の CH32V205RCT6)で、0x1FFF0800 の 256 B の page を書いて読み戻し、そのあと控え(全部 0xFF)で領域を書き戻した(0.34 秒と 0.80 秒)。WCH-Link では試していない(つながる V205 が無い)。[core] がスケッチからその page を消して書けることを見つけた。
+
 ## 0.59.0 - 2026-12-10
 
 - (EN) Fix: `flash` to a CH32H417 through an OEP probe timed out (`run: timeout 0x04`) when its code flash was empty, e.g. after `target protect off` or `erase --all`. With no program in flash, core 1 (V5F) runs the erased flash, and core 0's RAM loader never came back after its first erase: core 0 took a load access fault at 0x20000000. ch32rv now halts core 1 before the write when it runs. After the write, `--reset run` resets both cores; any other `--reset` resumes core 1. `-v` notes it. Bench (H417QEU6, empty flash): failed every time before; written and verified three times in a row (1.1 s each). Found by [core].

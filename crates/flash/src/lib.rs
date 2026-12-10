@@ -162,14 +162,16 @@ impl BootArea {
 
 /// en: The BOOT area of a DB family that ch32rv writes through the Debug Module (wch-protocols
 /// protocols/custom-bootloader.ja.md §2a, from each RM's flash memory organization): CH32V003 (and
-/// CH641) 1,920 B at 0x1FFFF000; CH32V00x, CH32X035 and CH32L103 3,328 B at 0x1FFF0000; CH32V103 in
-/// two parts around its option bytes (2 KiB at 0x1FFFF000, 1,792 B at 0x1FFFF900). Each was written
-/// and read back on the bench (2026-12-01). Empty for the rest: on CH32V20x, V307, V407, X315 and
-/// H417 the page erase with FLASH_BOOT_MODEKEYR unlocked leaves the 28 KiB BOOT area as it was and
-/// the fast program then never finishes (WRBSY); a CH32V205 does not even read at 0x1FFF8000; a
+/// CH641) 1,920 B at 0x1FFFF000; CH32V00x, CH32X035, CH32L103 and CH32V205 3,328 B at 0x1FFF0000
+/// (V205: RM "3328-byte SystemFLASH", readable at 0x1FFF0000; 0.30-era tries at 0x1FFF8000 were the
+/// wrong address); CH32V103 in two parts around its option bytes (2 KiB at 0x1FFFF000, 1,792 B at
+/// 0x1FFFF900). Each was written and read back on the bench (2026-12-01; V205 2026-12-10). Empty for
+/// the rest: on CH32V20x, V307, V407, X315 and H417 the page erase with FLASH_BOOT_MODEKEYR unlocked
+/// leaves the 28 KiB BOOT area as it was and the fast program then never finishes (WRBSY); a
 /// CH32M030 has none.
-/// ja: DM で書ける family の BOOT 領域(1 つか、V103 は 2 つ)。V20x・V307・V407・X315・H417 は消去が
-/// 効かず書き込みが終わらない。V205 は 0x1FFF8000 を読めない。M030 には無い。それらは空。
+/// ja: DM で書ける family の BOOT 領域(1 つか、V103 は 2 つ)。V205 は 0x1FFF0000 の 3,328 B
+/// (以前は 0x1FFF8000 という誤った番地で試していた)。V20x・V307・V407・X315・H417 は消去が効かず
+/// 書き込みが終わらない。M030 には無い。それらは空。
 pub fn boot_areas(family: &str) -> &'static [BootArea] {
     const fn a(base: u32, size: u32) -> BootArea {
         BootArea { base, size }
@@ -179,7 +181,7 @@ pub fn boot_areas(family: &str) -> &'static [BootArea] {
     const V103: [BootArea; 2] = [a(0x1FFF_F000, 2048), a(0x1FFF_F900, 1792)];
     match family {
         "CH32V003" => &V003,
-        "CH32V006" | "CH32X035" | "CH32L103" => &SMALL,
+        "CH32V006" | "CH32X035" | "CH32L103" | "CH32V205" => &SMALL,
         "CH32V103" => &V103,
         _ => &[],
     }
