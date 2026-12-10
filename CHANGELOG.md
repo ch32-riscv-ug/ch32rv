@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.59.0 - 2026-12-10
+
 - (EN) Fix: `flash` to a CH32H417 through an OEP probe timed out (`run: timeout 0x04`) when its code flash was empty, e.g. after `target protect off` or `erase --all`. With no program in flash, core 1 (V5F) runs the erased flash, and core 0's RAM loader never came back after its first erase: core 0 took a load access fault at 0x20000000. ch32rv now halts core 1 before the write when it runs. After the write, `--reset run` resets both cores; any other `--reset` resumes core 1. `-v` notes it. Bench (H417QEU6, empty flash): failed every time before; written and verified three times in a row (1.1 s each). Found by [core].
 - (JA) 修正: OEP probe で CH32H417 に `flash` すると、code flash が空のとき(`target protect off` や `erase --all` の後など)に `run: timeout 0x04` で失敗していた。flash にプログラムが無いと core 1(V5F)が消去済みの flash を実行し、core 0 の RAM loader が最初の消去の後に戻らなかった(core 0 は 0x20000000 で load access fault)。書く前に、走っている core 1 を止めるようにした。書いた後は、`--reset run` なら reset で両方の core が起動し直し、ほかの `--reset` では core 1 を走らせ直す。`-v` で知らせる。bench(H417QEU6、空の flash)では、以前は毎回失敗し、直した後は 3 回続けて書けて照合も通った(各 1.1 秒)。[core] が見つけた。
 
