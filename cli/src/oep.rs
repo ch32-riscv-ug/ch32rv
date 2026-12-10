@@ -1741,6 +1741,10 @@ fn flash_attached(
             None,
         );
     }
+    let parked = family == "CH32H417" && park_v5f(&mut t);
+    if parked && cli.verbose > 0 {
+        eprintln!("note: before writing: core 1 (V5F) was running; halted it for the write");
+    }
     let started = Instant::now();
     // `--preverify`: a target that already holds the image is not written (no erase, no wear);
     // the reset below still runs as asked. ja: 既に同じ中身なら書かない(reset は指定どおり)。
@@ -1812,6 +1816,10 @@ fn flash_attached(
         && let Some(held) = stop.held
     {
         crate::usb_host::release(&mut t, held);
+    }
+    if parked && args.reset != ch32rv_contract::policy::ResetPolicy::Run {
+        let _ = ch32rv_dmi::DebugModule::new(&mut OnHart::new(&mut t, 1)).resume();
+        let _ = ch32rv_dmi::DtmAccess::dmi_write(&mut t, 0x10, 1);
     }
     if args.reset == ch32rv_contract::policy::ResetPolicy::Run {
         crate::cmd_target::clear_reset_flags(&mut t, &family);
@@ -3351,6 +3359,40 @@ fn read_uid_why(x: &mut Attached<'_>) -> Result<String, String> {
 /// en: The OEP transport addressing another hart through raw DMI (oep-if-debug §4: the probe's
 /// high-level ops are hart 0's only; the host selects another hart inside its own dmi requests).
 /// ja: 生の DMI で別の hart を相手にする OEP の transport(高水準の op は hart 0 だけ)。
+/// en: Halt a CH32H417's core 1 (V5F) when it runs, before the loader runs on core 0; true when
+/// it did. On a part whose code flash is empty (after `target protect off`), core 1 runs the
+/// erased flash, and core 0's loader run never came back (run: timeout; core 0 took a load access
+/// fault at 0x20000000 after the first erase). With core 1 halted the same run finished (bench
+/// 2026-12-10, three writes in a row). Only a core 1 whose DMSTATUS says running is halted (one
+/// in wfi counts as running); one unavailable or asleep after a reset is left alone (a halt
+/// request to a V5F asleep after a reset left the debug pins unanswered until a power cycle;
+/// see DebugModule::park_others). DMSTATUS reports the selected hart, so core 1 is selected
+/// first. Best effort: a failure to read or halt it leaves things as they were. hartsel goes
+/// back to core 0.
+/// ja: H417 の core 1(V5F)が走っていれば、core 0 で loader を走らせる前に止める。code flash が
+/// 空だと core 1 が消去済みの flash を実行し、core 0 の loader の run が戻らなかった(消去の後に
+/// 0x20000000 で load access fault)。core 1 を止めると同じ run が終わった。眠っている core 1 には
+/// 触らない。
+fn park_v5f(t: &mut OepDtm<'_>) -> bool {
+    let mut halted = false;
+    // Right after a reset core 1 may not run yet: look again a few times.
+    for _ in 0..5 {
+        // DMSTATUS reports the selected hart: select core 1 first (dmactive, hartsel 1).
+        if ch32rv_dmi::DtmAccess::dmi_write(t, 0x10, 0x0001_0001).is_err() {
+            break;
+        }
+        let mut dm_t = OnHart::new(t, 1);
+        let mut dm = ch32rv_dmi::DebugModule::new(&mut dm_t);
+        if dm.is_running().unwrap_or(false) {
+            halted = dm.halt().is_ok();
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let _ = ch32rv_dmi::DtmAccess::dmi_write(t, 0x10, 1);
+    halted
+}
+
 pub(crate) struct OnHart<'a, 'b> {
     t: &'a mut OepDtm<'b>,
     hart: u32,
