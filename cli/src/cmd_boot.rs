@@ -653,7 +653,7 @@ fn enter_dfu_mode(
     }
 }
 
-/// `boot dfu flash`: write `file` from the start of code flash through DFU 1.1.
+/// `boot dfu flash`: write `file` through DFU 1.1, block 0 at the image's lowest address.
 pub fn dfu_flash(
     cli: &Cli,
     file: &std::path::Path,
@@ -687,14 +687,17 @@ pub fn dfu_flash(
         Ok(i) => i,
         Err(e) => return fail(cli, CMD, ErrorKind::Usage, e.to_string(), None),
     };
-    // DFU blocks run from the first flash byte: the image laid flat from there, gaps 0xff.
+    // Block 0 is where the running sketch was linked (H41x: 0x08000000 or an App Start slot
+    // such as 0x0809E000; elsewhere 0x08000000). The device does not report it, so the image's
+    // lowest address stands for it: the image laid flat from there, gaps 0xff.
+    let lo = image.segments.iter().map(|s| s.addr).min().unwrap_or(BASE);
     let end = image
         .segments
         .iter()
         .map(|s| s.addr + s.data.len() as u32)
         .max()
         .unwrap_or(BASE);
-    if image.segments.iter().any(|s| s.addr < BASE) || end <= BASE {
+    if lo < BASE || end <= lo {
         return fail(
             cli,
             CMD,
@@ -703,13 +706,16 @@ pub fn dfu_flash(
             None,
         );
     }
-    let mut flat = vec![0xffu8; (end - BASE) as usize];
+    let mut flat = vec![0xffu8; (end - lo) as usize];
     for s in &image.segments {
-        let o = (s.addr - BASE) as usize;
+        let o = (s.addr - lo) as usize;
         flat[o..o + s.data.len()].copy_from_slice(&s.data);
     }
     if cli.dry_run {
-        println!("would write {} byte(s) through DFU", flat.len());
+        println!(
+            "would write {} byte(s) through DFU, block 0 = {lo:#010x}",
+            flat.len()
+        );
         return ExitCode::SUCCESS;
     }
     let dev = match dfu_device(cli, CMD, device) {
@@ -745,6 +751,7 @@ pub fn dfu_flash(
             "flash": {
                 "bytes": flat.len(),
                 "programmer": "dfu",
+                "address": format!("{lo:#010x}"),
                 // DFU names no chip, erases what it is sent by itself, reads nothing back and
                 // restarts the device on its own after manifestation.
                 "family": null,

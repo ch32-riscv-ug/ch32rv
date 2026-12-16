@@ -67,7 +67,7 @@
         "blocks": {"type": "integer", "description": "dfu: 送った block 数"},
         "transfer_size": {"type": "integer", "description": "dfu: 1 block の byte 数"},
         "slot": {"type": "integer", "description": "weact-iap: 書いたスロット(0〜2)"},
-        "address": {"type": "string", "description": "weact-iap: スロットの基底(0x 付きの hex)"},
+        "address": {"type": "string", "description": "weact-iap: スロットの基底。dfu: block 0 の番地(像の最低番地)。どちらも 0x 付きの hex"},
         "activated": {"type": "boolean", "description": "weact-iap: 書いたスロットを起動スロットにして走らせた(0x83)。false は IAP に残した"}
       }
     },
