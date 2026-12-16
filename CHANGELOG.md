@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.60.0 - 2026-12-16
+
 - (EN) Fix (macOS): `isp flash` (the IDE's waiting port `ch32rv-bootloader://WAIT_FOR_BOOT` too) could fail on the bootloader it had just found, with `failed to open device: interface not found` (exit 11), and the hint pointed at a udev rule, which macOS does not have. macOS publishes a USB device's interfaces only some time after it appears, and not while the device is unconfigured. A claim that finds no interface now sets the device's configuration and tries again for up to about 1 s, on every USB pipe ch32rv opens (ISP and probes). On macOS the hint now says another program may hold the bootloader or the chip may have left it. Reported on macOS with a WeAct CH32X035 (0.55.0). Not yet checked on a Mac: built and linted for aarch64-apple-darwin only.
 - (JA) 修正(macOS): `isp flash`(IDE の待つポート `ch32rv-bootloader://WAIT_FOR_BOOT` も)が、見つけたばかりの bootloader を `failed to open device: interface not found`(exit 11)で開けないことがあった。hint は、macOS には無い udev のルールを案内していた。macOS は、USB device の interface を、現れてから少し経つまで公開しない(configuration が未設定のままなら公開しない)。interface が見つからない claim では、device の configuration を設定し、1 秒ほど試し直すようにした(ch32rv が開く USB の pipe すべて: ISP と probe)。macOS の hint は、ほかのプログラムが bootloader を開いているか、chip が bootloader から出た、と案内する。WeAct の CH32X035 で macOS から報告があった(0.55.0)。Mac ではまだ確かめておらず、aarch64-apple-darwin 向けのビルドと lint だけ。
 
