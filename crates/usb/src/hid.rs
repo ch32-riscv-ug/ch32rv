@@ -34,9 +34,7 @@ impl HidControl {
             .nusb_info()
             .ok_or_else(|| UsbError::Open("a replayed device has no HID interface".into()))?;
         let device = info.open().wait().map_err(classify_open_error)?;
-        let iface = device
-            .detach_and_claim_interface(number)
-            .wait()
+        let iface = crate::device::claim_settled_with(&device, number, true)
             .map_err(classify_open_error)?;
         Ok(HidControl { iface, number })
     }

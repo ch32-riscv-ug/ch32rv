@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- (EN) macOS: `boot dfu flash` / `boot dfu info` and the HID control interface also give an interface that is not there yet the same treatment as ISP and the probes in 0.60.0 (set the configuration, try again for up to about 1 s), instead of failing at once with `interface not found`. The DFU-mode device comes back after DFU_DETACH as a new device, as the ISP bootloader does. Not yet checked on a Mac (no H41x board there); ISP, the app-side entry and HID were checked on a Mac with 0.60.0.
+- (JA) macOS: `boot dfu flash` / `boot dfu info` と HID の制御 interface でも、まだ無い interface を 0.60.0 の ISP と probe と同じに扱う(configuration を設定し、1 秒ほど試し直す)。`interface not found` ですぐには失敗しない。DFU_DETACH の後に DFU mode で戻ってくる device は、ISP の bootloader と同じく新しい device として現れる。Mac ではまだ確かめていない(H41x のボードが無い)。ISP、アプリからの入り方、HID は、0.60.0 で Mac から確かめた。
+
 ## 0.60.0 - 2026-12-16
 
 - (EN) Fix (macOS): `isp flash` (the IDE's waiting port `ch32rv-bootloader://WAIT_FOR_BOOT` too) could fail on the bootloader it had just found, with `failed to open device: interface not found` (exit 11), and the hint pointed at a udev rule, which macOS does not have. macOS publishes a USB device's interfaces only some time after it appears, and not while the device is unconfigured. A claim that finds no interface now sets the device's configuration and tries again for up to about 1 s, on every USB pipe ch32rv opens (ISP and probes). On macOS the hint now says another program may hold the bootloader or the chip may have left it. Reported on macOS with a WeAct CH32X035 (0.55.0). Not yet checked on a Mac: built and linted for aarch64-apple-darwin only.

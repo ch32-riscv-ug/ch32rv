@@ -68,9 +68,24 @@ pub(crate) fn claim_settled(
     device: &nusb::Device,
     interface: u8,
 ) -> Result<nusb::Interface, nusb::Error> {
+    claim_settled_with(device, interface, false)
+}
+
+/// en: [`claim_settled`], detaching a kernel driver first when `detach` (DFU, HID).
+/// ja: [`claim_settled`] の、`detach` ならカーネルのドライバを外して取る版(DFU、HID)。
+pub(crate) fn claim_settled_with(
+    device: &nusb::Device,
+    interface: u8,
+    detach: bool,
+) -> Result<nusb::Interface, nusb::Error> {
     let mut tries = 0;
     loop {
-        match device.claim_interface(interface).wait() {
+        let claimed = if detach {
+            device.detach_and_claim_interface(interface).wait()
+        } else {
+            device.claim_interface(interface).wait()
+        };
+        match claimed {
             Err(e) if e.kind() == nusb::ErrorKind::NotFound && tries < 20 => {
                 if tries == 0
                     && let Some(value) = device

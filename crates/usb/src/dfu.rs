@@ -78,9 +78,7 @@ impl DfuMode {
                 }
             }
         }
-        let iface = device
-            .detach_and_claim_interface(number)
-            .wait()
+        let iface = crate::device::claim_settled_with(&device, number, true)
             .map_err(classify_open_error)?;
         Ok(DfuMode {
             iface,
