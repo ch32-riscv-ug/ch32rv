@@ -156,10 +156,8 @@ impl UsbDeviceInfo {
         let Some(place) = place else {
             return Ok(None);
         };
-        let iface = device
-            .claim_interface(place.interface)
-            .wait()
-            .map_err(classify_open_error)?;
+        let iface =
+            crate::device::claim_settled(&device, place.interface).map_err(classify_open_error)?;
         let out = iface
             .endpoint::<Bulk, Out>(place.ep_out)
             .map_err(|_| UsbError::Endpoint(place.ep_out))?;

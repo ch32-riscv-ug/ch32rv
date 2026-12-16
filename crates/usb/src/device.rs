@@ -54,6 +54,40 @@ pub(crate) fn classify_open_error(e: impl Into<io::Error>) -> UsbError {
     }
 }
 
+/// en: Claim `interface`, giving a device that has just appeared time to settle. macOS (nusb's
+/// IOKit backend) finds an interface only once the OS has published its IOUSBHostInterface,
+/// which a device that has just enumerated - a bootloader ch32rv was waiting for - may not have
+/// yet, or not at all while the device is unconfigured: the claim says "interface not found". On
+/// that, the device's configuration is set (errors ignored: nusb assumes a single-configuration
+/// device configured, and Linux / Windows configure it themselves) and the claim is tried again
+/// for up to about a second. Any other error comes back at once.
+/// ja: interface を claim する。現れたばかりの device には落ち着く時間をやる。macOS では OS が
+/// interface を公開するまで(未設定の configuration のままなら公開されない)「interface not found」に
+/// なるので、configuration を設定して 1 秒ほど claim を試し直す。ほかのエラーはすぐ返す。
+pub(crate) fn claim_settled(
+    device: &nusb::Device,
+    interface: u8,
+) -> Result<nusb::Interface, nusb::Error> {
+    let mut tries = 0;
+    loop {
+        match device.claim_interface(interface).wait() {
+            Err(e) if e.kind() == nusb::ErrorKind::NotFound && tries < 20 => {
+                if tries == 0
+                    && let Some(value) = device
+                        .configurations()
+                        .next()
+                        .map(|c| c.configuration_value())
+                {
+                    let _ = device.set_configuration(value).wait();
+                }
+                tries += 1;
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            r => return r,
+        }
+    }
+}
+
 /// en: Information about one enumerated USB device. Wraps `nusb::DeviceInfo` without exposing it,
 /// or - under `--replay` - the identity recorded in a capture fixture.
 /// ja: 列挙された USB device 1 つ分の情報。`nusb::DeviceInfo` を隠蔽して包む(`--replay` 時は
@@ -458,10 +492,7 @@ impl UsbDeviceInfo {
             return Err(UsbError::Open("replay device has no nusb backend".into()));
         };
         let device = info.open().wait().map_err(classify_open_error)?;
-        let iface = device
-            .claim_interface(interface)
-            .wait()
-            .map_err(classify_open_error)?;
+        let iface = claim_settled(&device, interface).map_err(classify_open_error)?;
         let out = iface
             .endpoint::<Bulk, Out>(ep_out)
             .map_err(|_| UsbError::Endpoint(ep_out))?;

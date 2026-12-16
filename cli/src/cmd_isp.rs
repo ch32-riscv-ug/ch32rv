@@ -444,11 +444,14 @@ fn open_uart(cli: &Cli, cmd: &str, args: &IspArgs, entry: IspEntry) -> Result<Op
 const ENTRY_HINT: &str = "put the chip in its bootloader: CH32X03x - plug in USB with the BOOT/DOWNLOAD key (PC17 = D+ high) held, or `--entry probe` over a debug probe; BOOT0 parts - BOOT0 high at reset";
 
 /// en: Why the bootloader's USB device may not open, per OS: Windows - a driver that is neither
-/// WinUSB nor WCH's CH375-class one; elsewhere - permissions (no udev rule).
-/// ja: bootloader の USB device が開けない理由(OS ごと)。Windows は WinUSB でも WCH の CH375 系
-/// でもないドライバ、他は権限(udev のルール)。
+/// WinUSB nor WCH's CH375-class one; macOS - no permission setup exists (no udev), so another
+/// program holding it or a device that left its bootloader; Linux - permissions (no udev rule).
+/// ja: bootloader の USB device が開けない理由(OS ごと)。Windows はドライバ、macOS は権限の設定が
+/// 無い(udev は無い)ので、ほかのプログラムが持っているか bootloader から出たか、Linux は udev のルール。
 const OPEN_HINT: &str = if cfg!(windows) {
     "the bootloader's USB device (1a86:55e0) has a driver ch32rv cannot use: WinUSB (e.g. installed with Zadig) and WCH's own driver work; check it in Device Manager"
+} else if cfg!(target_os = "macos") {
+    "another program (WCHISPTool, another ch32rv) may have the bootloader open, or the chip left its bootloader: close it, put the chip in its bootloader again and retry"
 } else {
     "check permissions for the device: the udev rule for 1a86:55e0 / 4348:55e0 (`ch32rv doctor --emit-udev`)"
 };
