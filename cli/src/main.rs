@@ -21,6 +21,7 @@ mod cmd_dbg;
 mod cmd_doctor;
 mod cmd_flash;
 mod cmd_gdb;
+mod cmd_iap;
 mod cmd_isp;
 mod cmd_monitor;
 mod cmd_probe;
@@ -171,6 +172,7 @@ fn run_command(cli: &Cli) -> std::process::ExitCode {
             cli.command,
             Command::Probe(ProbeCmd::Firmware(FirmwareCmd::Update { .. }))
                 | Command::Boot(BootCmd::Hid(HidBootCmd::Flash { .. }))
+                | Command::Boot(BootCmd::Iap(IapBootCmd::Flash { .. }))
         )
     {
         let name = canonical_name(&cli.command);
@@ -179,7 +181,9 @@ fn run_command(cli: &Cli) -> std::process::ExitCode {
             name,
             ch32rv_contract::ErrorKind::Usage,
             format!("`{name}` does not support --dry-run yet; nothing was done"),
-            Some("--dry-run works with `probe firmware update` and `boot hid flash`"),
+            Some(
+                "--dry-run works with `probe firmware update`, `boot hid flash` and `boot iap flash`",
+            ),
         );
     }
     // en: `--probe` names a debug probe; `boot dfu` / `boot hid` write through none, and take the
@@ -403,6 +407,29 @@ fn run_command(cli: &Cli) -> std::process::ExitCode {
         Command::Boot(BootCmd::Dfu(DfuCmd::Info { device })) => {
             cmd_boot::dfu_info(cli, device.as_deref())
         }
+        Command::Boot(BootCmd::Iap(IapBootCmd::Flash {
+            file,
+            format,
+            slot,
+            device,
+            wait,
+            no_activate,
+        })) => cmd_iap::iap_flash(
+            cli,
+            "boot.iap.flash",
+            file,
+            *format,
+            *slot,
+            device.as_deref(),
+            *wait,
+            !no_activate,
+        ),
+        Command::Boot(BootCmd::Iap(IapBootCmd::Select { slot, device, wait })) => {
+            cmd_iap::iap_select(cli, *slot, device.as_deref(), *wait)
+        }
+        Command::Boot(BootCmd::Iap(IapBootCmd::Reboot { device, wait })) => {
+            cmd_iap::iap_reboot(cli, device.as_deref(), *wait)
+        }
         Command::Isp(a) => cmd_isp::isp(cli, a),
         Command::Complete(a) => cmd_complete(a.shell),
     }
@@ -598,6 +625,9 @@ pub(crate) fn canonical_name(cmd: &Command) -> &'static str {
             BootCmd::Dfu(DfuCmd::Flash { .. }) => "boot.dfu.flash",
             BootCmd::Dfu(DfuCmd::Info { .. }) => "boot.dfu.info",
             BootCmd::Hid(HidBootCmd::Flash { .. }) => "boot.hid.flash",
+            BootCmd::Iap(IapBootCmd::Flash { .. }) => "boot.iap.flash",
+            BootCmd::Iap(IapBootCmd::Select { .. }) => "boot.iap.select",
+            BootCmd::Iap(IapBootCmd::Reboot { .. }) => "boot.iap.reboot",
         },
         Command::Db(d) => match d {
             DbCmd::List { .. } => "db.list",

@@ -150,6 +150,7 @@ pub(crate) fn list_ports() -> Vec<Value> {
         ports.extend(oep_ports());
         ports.extend(hid_ports());
         ports.extend(isp_route_ports());
+        ports.extend(crate::cmd_iap::iap_ports());
         ports.push(waiting_port());
         ports
     })
@@ -274,6 +275,7 @@ fn quick_ports() -> Vec<Value> {
         let mut ports = wchlink_ports();
         ports.extend(hid_ports());
         ports.extend(isp_route_ports());
+        ports.extend(crate::cmd_iap::iap_ports());
         ports.push(waiting_port());
         ports
     })
@@ -301,6 +303,7 @@ impl SyncView {
             ports.extend(self.net.iter().cloned());
             ports.extend(hid_ports());
             ports.extend(isp_route_ports());
+            ports.extend(crate::cmd_iap::iap_ports());
             ports.push(waiting_port());
             ports
         })
@@ -1195,6 +1198,25 @@ fn resolve_address(address: &str) -> Result<Resolved, String> {
     }
     if address.starts_with(crate::cmd_isp::ISP_SCHEME) {
         return Err("the ISP bootloader has no console to monitor".to_owned());
+    }
+    // en: WeAct's board by position: the CDC port of what runs there (its USB-UART + DAP), else
+    // nothing to monitor (the IAP bootloader, the logic analyzer).
+    // ja: WeAct の板を位置で。そこで走るものの CDC(USB-UART + DAP)、無ければ見るものは無い。
+    if let Some(t) = address.strip_prefix(crate::cmd_iap::IAP_SCHEME) {
+        let port = ch32rv_usb::enumerate()
+            .unwrap_or_default()
+            .into_iter()
+            .find(|d| d.topology() == t)
+            .and_then(|d| d.serial_ports().into_iter().next())
+            .ok_or_else(|| {
+                "what runs at this port has no serial (CDC) port to monitor".to_owned()
+            })?;
+        return Ok(Resolved {
+            entry: None,
+            port: Some(port),
+            oep: None,
+            hid: None,
+        });
     }
     // en: The board's own HID port: its HID serial, waited for while the bootloader is there.
     // ja: board 自身の HID の port。HID シリアルを開く(bootloader の間は待つ)。

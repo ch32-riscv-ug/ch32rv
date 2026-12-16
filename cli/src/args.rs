@@ -716,6 +716,55 @@ pub enum BootCmd {
     /// rv003usb-style HID bootloader (UIAPduino, 1209:b803 / 1209:b003)
     #[command(subcommand)]
     Hid(HidBootCmd),
+    /// WeAct's IAP bootloader on the CH32H417 Logic Analyzer V2 (1a86:fe17, three 304 KiB slots
+    /// at 0x08006000 / 0x08052000 / 0x0809E000). Entered from a sketch's serial port (1200 bps),
+    /// WeAct's logic analyzer (1a86:5537) or its USB-UART + DAP (1a86:5540), or found already up
+    #[command(subcommand)]
+    Iap(IapBootCmd),
+}
+
+#[derive(Subcommand)]
+pub enum IapBootCmd {
+    /// Erase a slot, write an image into it and verify it; then make it the boot slot and run it
+    Flash {
+        file: PathBuf,
+        #[arg(long, value_enum, default_value = "auto")]
+        format: ImageFormat,
+        /// The slot: 0 (0x08006000), 1 (0x08052000), 2 (0x0809E000). An ELF / HEX goes to the slot
+        /// at its first address (this must agree); a bin needs it
+        #[arg(long)]
+        slot: Option<u8>,
+        /// The board: ch32rv-iap://<bus>-<ports> as the IDE names it | a sketch's serial port /
+        /// ch32rv-app://<id> | topology:<bus>-<ports> | VID:PID[:SERIAL] | the waiting port
+        /// (the only IAP bootloader or WeAct application when omitted)
+        #[arg(long, value_name = "ADDRESS")]
+        device: Option<String>,
+        /// Seconds to wait for the IAP bootloader when nothing can be asked for it (hold KEY at
+        /// power-on)
+        #[arg(long, value_name = "SECS", default_value_t = 30)]
+        wait: u64,
+        /// Leave the board in its IAP bootloader after the write (the boot slot is not changed)
+        #[arg(long)]
+        no_activate: bool,
+    },
+    /// Make a slot the boot slot and run it (an empty slot is refused)
+    Select {
+        #[arg(long)]
+        slot: u8,
+        /// The board, as for `boot iap flash --device`
+        #[arg(long, value_name = "ADDRESS")]
+        device: Option<String>,
+        #[arg(long, value_name = "SECS", default_value_t = 30)]
+        wait: u64,
+    },
+    /// Leave the IAP bootloader into the boot slot
+    Reboot {
+        /// The board, as for `boot iap flash --device`
+        #[arg(long, value_name = "ADDRESS")]
+        device: Option<String>,
+        #[arg(long, value_name = "SECS", default_value_t = 30)]
+        wait: u64,
+    },
 }
 
 #[derive(Subcommand)]

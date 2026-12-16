@@ -4,6 +4,8 @@
 //! bootloader (`1209:b003`, UIAPduino `1209:b803`). The bootloader accepts a
 //! 128-byte HID feature report containing a small RISC-V stub and executes it.
 
+pub mod weact_iap;
+
 use std::thread;
 use std::time::Duration;
 

@@ -1430,7 +1430,7 @@ pub(crate) fn usb_device(cli: &Cli, cmd: &str, sel: &str) -> Result<AppDevice, E
 }
 
 /// en: Why a `--device` found no one USB device. ja: `--device` が 1 台に決まらなかった理由。
-struct Miss {
+pub(crate) struct Miss {
     kind: ErrorKind,
     msg: String,
     hint: Option<String>,
@@ -1447,7 +1447,7 @@ impl Miss {
         }
     }
 
-    fn fail(self, cli: &Cli, cmd: &str) -> ExitCode {
+    pub(crate) fn fail(self, cli: &Cli, cmd: &str) -> ExitCode {
         crate::cmd_probe::fail_with_candidates(
             cli,
             cmd,
@@ -1464,7 +1464,7 @@ impl Miss {
     /// `--device`; a malformed address or a USB failure still stops.
     /// ja: アプリが居ない(1 台に決まらない)なら、`--device` 無しと同じに ISP device を選ぶ。チップが
     /// もう bootloader に居ると IDE のアプリの port はこう見える。形の誤りと USB の失敗は止める。
-    fn app_gone(&self) -> bool {
+    pub(crate) fn app_gone(&self) -> bool {
         matches!(
             self.kind,
             ErrorKind::DeviceNotFound | ErrorKind::DeviceAmbiguous
@@ -1472,9 +1472,10 @@ impl Miss {
     }
 }
 
-fn find_usb_device(sel: &str) -> Result<AppDevice, Miss> {
+pub(crate) fn find_usb_device(sel: &str) -> Result<AppDevice, Miss> {
     for (scheme, what) in [
         (crate::cmd_boot::HID_SCHEME, "boot hid flash"),
+        (crate::cmd_iap::IAP_SCHEME, "boot iap flash"),
         (ISP_SCHEME, "isp"),
         (BOOTLOADER_SCHEME, "isp flash"),
     ] {
@@ -1828,7 +1829,7 @@ pub(crate) const DETACH_TIMEOUT_MS: u16 = 1000;
 /// en: The Arduino convention: open the port at 1200 bps and close it with DTR low; the
 /// application takes that as the request to reboot into its bootloader.
 /// ja: Arduino の約束: 1200 bps で開き、DTR を落として閉じる。
-fn touch1200(port: &str) -> Result<(), serialport::Error> {
+pub(crate) fn touch1200(port: &str) -> Result<(), serialport::Error> {
     let mut p = serialport::new(port, 1200)
         .timeout(Duration::from_millis(100))
         .open()?;

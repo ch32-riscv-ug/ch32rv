@@ -20,7 +20,7 @@
         },
         "programmer": {
           "type": "string",
-          "description": "書いた経路。既知の値: stub(WCH-Link と flash stub)、controller(WCH-Link が FLASH controller を直接)、loader(WCH-Link と ch32rv の RAM loader)、oep-loader(OEP の probe と RAM loader)、hid(HID bootloader)、isp(factory ISP bootloader)、dfu(DFU 1.1)。値は足すことがある"
+          "description": "書いた経路。既知の値: stub(WCH-Link と flash stub)、controller(WCH-Link が FLASH controller を直接)、loader(WCH-Link と ch32rv の RAM loader)、oep-loader(OEP の probe と RAM loader)、hid(HID bootloader)、isp(factory ISP bootloader)、dfu(DFU 1.1)、weact-iap(WeAct の CH32H417 ロジアナ V2 の IAP)。値は足すことがある"
         },
         "verified": {
           "type": ["boolean", "null"],
@@ -33,7 +33,7 @@
         "skipped": {"type": "boolean", "description": "--preverify で一致したので消去も書き込みもしなかった"},
         "scope": {
           "type": "string",
-          "description": "実際の消去の範囲(--erase の値): chip(code flash 全体)、sector(image が覆う page / sector だけ)、keep-store(STORE を残す。store を見る)、none(消さなかった。--erase none、または --preverify で一致して書かなかった)。値は足すことがある"
+          "description": "実際の消去の範囲(--erase の値): chip(code flash 全体)、sector(image が覆う page / sector だけ)、keep-store(STORE を残す。store を見る)、none(消さなかった。--erase none、または --preverify で一致して書かなかった)、slot(weact-iap: 書いたスロット)。値は足すことがある"
         },
         "store": {
           "type": "object",
@@ -65,7 +65,10 @@
           "description": "isp: 消した 1 KiB sector の数(消さなければ null)"
         },
         "blocks": {"type": "integer", "description": "dfu: 送った block 数"},
-        "transfer_size": {"type": "integer", "description": "dfu: 1 block の byte 数"}
+        "transfer_size": {"type": "integer", "description": "dfu: 1 block の byte 数"},
+        "slot": {"type": "integer", "description": "weact-iap: 書いたスロット(0〜2)"},
+        "address": {"type": "string", "description": "weact-iap: スロットの基底(0x 付きの hex)"},
+        "activated": {"type": "boolean", "description": "weact-iap: 書いたスロットを起動スロットにして走らせた(0x83)。false は IAP に残した"}
       }
     },
     "verify_result": {
@@ -195,6 +198,20 @@
       "required": ["flash"],
       "properties": {"flash": {"$ref": "#/$defs/flash_result"}}
     },
+    "boot.iap.flash": {
+      "type": "object",
+      "required": ["flash"],
+      "properties": {"flash": {"$ref": "#/$defs/flash_result"}}
+    },
+    "boot.iap.select": {
+      "type": "object",
+      "required": ["slot", "address"],
+      "properties": {
+        "slot": {"type": "integer", "description": "起動スロットにしたスロット(0〜2)"},
+        "address": {"type": "string", "description": "その基底(0x 付きの hex)"}
+      }
+    },
+    "boot.iap.reboot": {"type": "object", "description": "中身は無い(IAP を抜けて起動スロットへ再起動した)"},
     "verify": {"$ref": "#/$defs/verify_result"},
     "isp.verify": {"$ref": "#/$defs/verify_result"},
     "read": {
@@ -815,6 +832,18 @@
     {
       "if": {"required": ["cmd"], "properties": {"cmd": {"const": "boot.hid.flash"}}},
       "then": {"properties": {"result": {"$ref": "#/$defs/boot.hid.flash"}}}
+    },
+    {
+      "if": {"required": ["cmd"], "properties": {"cmd": {"const": "boot.iap.flash"}}},
+      "then": {"properties": {"result": {"$ref": "#/$defs/boot.iap.flash"}}}
+    },
+    {
+      "if": {"required": ["cmd"], "properties": {"cmd": {"const": "boot.iap.select"}}},
+      "then": {"properties": {"result": {"$ref": "#/$defs/boot.iap.select"}}}
+    },
+    {
+      "if": {"required": ["cmd"], "properties": {"cmd": {"const": "boot.iap.reboot"}}},
+      "then": {"properties": {"result": {"$ref": "#/$defs/boot.iap.reboot"}}}
     },
     {
       "if": {"required": ["cmd"], "properties": {"cmd": {"const": "verify"}}},

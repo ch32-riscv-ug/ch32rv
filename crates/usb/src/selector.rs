@@ -145,9 +145,10 @@ fn address(a: &str) -> Option<Result<Selector, SelectorParseError>> {
 }
 
 /// The URL forms of the addresses discovery lists (besides `wchlink://`, a serial).
-pub const ADDRESS_SCHEMES: [&str; 5] = [
+pub const ADDRESS_SCHEMES: [&str; 6] = [
     "oep://",
     "ch32rv-hid://",
+    "ch32rv-iap://",
     "ch32rv-app://",
     "ch32rv-isp://",
     "ch32rv-bootloader://",
@@ -155,8 +156,9 @@ pub const ADDRESS_SCHEMES: [&str; 5] = [
 
 /// en: The URL forms that name a write target - a bootloader or a running application - which
 /// `--device` takes and `--probe` refuses. ja: 書き込み先の URL(`--device` で渡す)。
-pub const DEVICE_SCHEMES: [&str; 4] = [
+pub const DEVICE_SCHEMES: [&str; 5] = [
     "ch32rv-hid://",
+    "ch32rv-iap://",
     "ch32rv-app://",
     "ch32rv-isp://",
     "ch32rv-bootloader://",

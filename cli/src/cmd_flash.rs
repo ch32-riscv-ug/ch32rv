@@ -530,6 +530,23 @@ pub fn flash(cli: &Cli, args: &FlashArgs) -> ExitCode {
         {
             return crate::cmd_isp::flash_through_app(cli, args, addr);
         }
+        if addr.starts_with(crate::cmd_iap::IAP_SCHEME) {
+            if !cli.json {
+                println!(
+                    "{addr} is WeAct's CH32H417 IAP, not a debug probe: writing through it (boot iap flash --device {addr})"
+                );
+            }
+            return crate::cmd_iap::iap_flash(
+                cli,
+                "flash",
+                &args.file,
+                args.format,
+                None,
+                Some(addr),
+                30,
+                true,
+            );
+        }
         if addr.starts_with(crate::cmd_boot::HID_SCHEME) {
             if !cli.json {
                 println!(

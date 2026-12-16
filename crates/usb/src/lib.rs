@@ -17,6 +17,7 @@ pub mod capture;
 pub mod device;
 pub mod dfu;
 pub mod hid;
+pub mod interrupt;
 pub mod lock;
 pub mod pipe;
 pub mod replay;
