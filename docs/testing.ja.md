@@ -9,7 +9,7 @@ ch32rv を実機でテストする手順。**まず Linux で通し、次に Win
 - **リリース配布物**(ツールチェーン不要): [Releases](https://github.com/ch32-riscv-ug/ch32rv/releases) から対象アーカイブを取得。
   - Linux: `ch32rv-<ver>-x86_64-unknown-linux-gnu.tar.gz`(arm64 版もあり)
   - Windows: `ch32rv-<ver>-x86_64-pc-windows-msvc.zip`
-  - macOS: `ch32rv-<ver>-aarch64-apple-darwin.tar.gz`(Apple Silicon)/ `-x86_64-apple-darwin.tar.gz`
+  - macOS: `ch32rv-<ver>-aarch64-apple-darwin.tar.gz`(Apple Silicon のみ。Intel Mac 向けは 0.62.0 まで)
   - `.sha256` で検証。展開すると `ch32rv-<ver>-<target>/` に本体 + LICENSE/README/CHANGELOG。
 - **ネイティブビルド**: `cargo build --release --bin ch32rv` → `target/release/ch32rv[.exe]`。
 

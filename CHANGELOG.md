@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- (EN) Intel Macs are no longer supported: the release no longer builds `x86_64-apple-darwin` (it was cross-built on the Apple Silicon runner and never run). macOS builds are Apple Silicon (`aarch64-apple-darwin`) only; 0.62.0 is the last release with an Intel Mac archive.
+- (JA) Intel Mac のサポートをやめた。リリースで `x86_64-apple-darwin` を作らない(Apple Silicon の runner で cross build していて、動かしての確認はしていなかった)。macOS 向けは Apple Silicon(`aarch64-apple-darwin`)だけ。Intel Mac 向けのアーカイブは 0.62.0 が最後。
+
 ## 0.62.0 - 2026-12-17
 
 - (EN) `boot dfu flash`: block 0 is now the image's lowest address instead of 0x08000000. ArduinoCore-CH32RV on the H41x makes DFU block 0 the address the running sketch was linked at (0x08000000 by default; 0x08006000 / 0x08052000 / 0x0809E000 with App Start, the WeAct LA V2 defaulting to 0x0809E000), and the device does not report it, so the image stands for it. An ELF / HEX / UF2 linked at 0x0809E000 used to go out as blocks counted from 0x08000000 (0x9E000 bytes of 0xFF first), which the device would have placed past its slot. A `.bin` (the IDE's upload) goes from block 0 as before. `--json` gives `address` (block 0), and `--dry-run` now works here (bytes and block 0, no device opened). Reported by [core]; checked by [core] on a WeAct LA V2 (core f4b1f1e9): ELFs at 0x0809E000 of 38,084 B (10 blocks) and 34,212 B (9 blocks) written, both started from slot 2, and the dry-run's block 0 matched

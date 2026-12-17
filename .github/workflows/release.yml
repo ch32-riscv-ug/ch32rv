@@ -203,15 +203,11 @@ jobs:
       matrix:
         include:
           # `smoke: true` = the built binary runs natively on this runner, so we run `--version` to
-          # smoke-test it before packaging. The x86_64 macOS row is cross-built on Apple Silicon and
-          # cannot be run here, so it has no smoke flag (the step is skipped for it).
+          # smoke-test it before packaging.
           - { os: ubuntu-latest,     target: x86_64-unknown-linux-gnu,  smoke: true }
           - { os: ubuntu-24.04-arm,  target: aarch64-unknown-linux-gnu, smoke: true }
-          # Apple dropped the Intel (macos-13) hosted runner; build both macOS targets on the
-          # Apple Silicon runner - aarch64 natively, x86_64 by cross-compiling (the macOS SDK is
-          # universal, so linking the x86_64 slice works; the binary just isn't run here).
+          # macOS is Apple Silicon only: Intel Macs (x86_64-apple-darwin) are no longer built.
           - { os: macos-15,          target: aarch64-apple-darwin,      smoke: true }
-          - { os: macos-15,          target: x86_64-apple-darwin }
           - { os: windows-latest,    target: x86_64-pc-windows-msvc,    smoke: true }
     runs-on: ${{ matrix.os }}
     steps:
