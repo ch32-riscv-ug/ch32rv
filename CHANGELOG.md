@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.63.0 - 2026-12-18
+
 - (EN) Intel Macs are no longer supported: the release no longer builds `x86_64-apple-darwin` (it was cross-built on the Apple Silicon runner and never run). macOS builds are Apple Silicon (`aarch64-apple-darwin`) only; 0.62.0 is the last release with an Intel Mac archive.
 - (JA) Intel Mac のサポートをやめた。リリースで `x86_64-apple-darwin` を作らない(Apple Silicon の runner で cross build していて、動かしての確認はしていなかった)。macOS 向けは Apple Silicon(`aarch64-apple-darwin`)だけ。Intel Mac 向けのアーカイブは 0.62.0 が最後。
 
