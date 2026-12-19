@@ -789,7 +789,7 @@ fn memit(out: &mut impl Write, v: &Value) {
 }
 
 use std::net::{Shutdown, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
@@ -995,7 +995,12 @@ struct Env {
 /// State shared between the protocol loop and the session thread.
 struct Shared {
     settings: Mutex<Settings>,
-    stop: AtomicBool,
+    /// en: The session that may run (0: none). Each OPEN gets its own number; CLOSE / QUIT / EOF
+    /// clear it. A session left behind while it was still opening sees another number and ends
+    /// quietly, whatever the next OPEN does.
+    /// ja: 走ってよい session の番号(0 は無し)。OPEN ごとに番号を振り、CLOSE / QUIT / EOF で消す。
+    /// 開いている途中で置いていかれた session は番号が違うので、次の OPEN によらず黙って終わる。
+    live: AtomicU64,
 }
 
 impl Shared {
@@ -1005,7 +1010,21 @@ impl Shared {
             Err(p) => p.into_inner().clone(),
         }
     }
+
+    /// Whether session `id` has been closed (or replaced).
+    fn stopped(&self, id: u64) -> bool {
+        self.live.load(Ordering::SeqCst) != id
+    }
 }
+
+/// en: How long CLOSE / QUIT / EOF wait for the session thread. An open session leaves within a
+/// `TICK`; one still opening (an OEP console through the broker took 7-20 s) is not waited for:
+/// QUIT / EOF end the process at once, and arduino-cli starts the next monitor right after (a
+/// session finishing its open 20 s later took the fixture UART from the next one, [core]
+/// 2026-12-20).
+/// ja: CLOSE / QUIT / EOF が session のスレッドを待つ時間。開いた session は TICK で抜ける。開いて
+/// いる途中のもの(OEP の console は 7〜20 秒)は待たず、QUIT / EOF はすぐプロセスを終える。
+const CLOSE_WAIT: Duration = Duration::from_secs(1);
 
 /// `arduino monitor`: the Pluggable Monitor protocol over stdio. OPEN resolves the port address
 /// (a probe's serial port such as `/dev/ttyACM0` / `COM3`, or `wchlink://<serial>`), opens the
@@ -1021,22 +1040,56 @@ pub fn monitor(cli: &Cli, protocol: &str) -> ExitCode {
     };
     let shared = Arc::new(Shared {
         settings: Mutex::new(Settings::new(protocol, cli.chip.clone(), cli.speed.clone())),
-        stop: AtomicBool::new(false),
+        live: AtomicU64::new(0),
     });
     let mut running: Option<(JoinHandle<()>, TcpStream)> = None;
+    let mut next_id: u64 = 0;
 
     // CLOSE / QUIT / EOF: stop the session thread and shut the socket so its blocked reads end.
-    // Every backend waits in `TICK` steps, so the join is short.
+    // Every backend waits in `TICK` steps, so an open session leaves at once; one still opening
+    // is left behind (CLOSE_WAIT).
     let close = |running: &mut Option<(JoinHandle<()>, TcpStream)>| {
-        shared.stop.store(true, Ordering::SeqCst);
+        shared.live.store(0, Ordering::SeqCst);
         if let Some((h, sock)) = running.take() {
             let _ = sock.shutdown(Shutdown::Both);
-            let _ = h.join();
+            let until = std::time::Instant::now() + CLOSE_WAIT;
+            while !h.is_finished() && std::time::Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            if h.is_finished() {
+                let _ = h.join();
+            } else {
+                mlog(format_args!(
+                    "close: the session is still opening; not waited for"
+                ));
+            }
         }
     };
 
-    for line in stdin.lock().lines() {
-        let Ok(line) = line else { break };
+    // en: stdin is read on its own thread, so OPEN, while it waits for the source, still sees
+    // arduino-cli leave (stdin closed) and the process ends at once instead of after the open
+    // (a monitor closed 0.3 s after its start stayed 7.8 s, then up to 21 s). Lines that come
+    // meanwhile are held for after the answer.
+    // ja: stdin は別スレッドで読む(OPEN が source を待つ間も arduino-cli が去ったのが分かり、すぐ
+    // 終われる)。その間に来た行は返事の後に回す。
+    let (line_tx, lines) = std::sync::mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        for line in stdin.lock().lines() {
+            let Ok(line) = line else { break };
+            if line_tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let mut held: std::collections::VecDeque<String> = std::collections::VecDeque::new();
+    loop {
+        let line = match held.pop_front() {
+            Some(l) => l,
+            None => match lines.recv() {
+                Ok(l) => l,
+                Err(_) => break,
+            },
+        };
         mlog(format_args!("< {line}"));
         let parts: Vec<&str> = line.split_whitespace().collect();
         let word = parts.first().copied().unwrap_or("").to_ascii_uppercase();
@@ -1085,16 +1138,25 @@ pub fn monitor(cli: &Cli, protocol: &str) -> ExitCode {
                     );
                     continue;
                 }
-                shared.stop.store(false, Ordering::SeqCst);
+                next_id += 1;
+                let id = next_id;
+                shared.live.store(id, Ordering::SeqCst);
                 let slot: Arc<OpenSlot> = Arc::default();
                 let (client, address) = (client.to_owned(), address.to_owned());
                 let (shared2, env2, slot2) = (shared.clone(), env.clone(), slot.clone());
                 let handle = std::thread::spawn(move || {
-                    session(&client, &address, &shared2, &env2, &slot2);
+                    session(&client, &address, &shared2, id, &env2, &slot2);
                     // Whatever happened, the OPEN is not left waiting.
                     slot2.finish(Err("monitor session ended before it opened".to_owned()));
                 });
-                match slot.wait(OPEN_ANSWER_WITHIN) {
+                let gone = || loop {
+                    match lines.try_recv() {
+                        Ok(l) => held.push_back(l),
+                        Err(std::sync::mpsc::TryRecvError::Empty) => return false,
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => return true,
+                    }
+                };
+                match slot.wait(OPEN_ANSWER_WITHIN, gone) {
                     Opened::Ready(sock) => {
                         running = Some((handle, sock));
                         memit(&mut out, &json!({"eventType":"open","message":"OK"}));
@@ -1107,6 +1169,11 @@ pub fn monitor(cli: &Cli, protocol: &str) -> ExitCode {
                         );
                         running = Some((handle, sock));
                         memit(&mut out, &json!({"eventType":"open","message":"OK"}));
+                    }
+                    Opened::Gone => {
+                        mlog(format_args!("stdin closed while opening"));
+                        shared.live.store(0, Ordering::SeqCst);
+                        return ExitCode::SUCCESS;
                     }
                     Opened::Failed(m) => {
                         let _ = handle.join();
@@ -1550,7 +1617,13 @@ impl Backend {
     }
 
     /// Pump until stopped, switched or failed.
-    fn run(&mut self, shared: &Shared, sock: &mut TcpStream, input: &Receiver<Vec<u8>>) -> Leave {
+    fn run(
+        &mut self,
+        shared: &Shared,
+        id: u64,
+        sock: &mut TcpStream,
+        input: &Receiver<Vec<u8>>,
+    ) -> Leave {
         let mut pending = Vec::new();
         // en: `auto` on a WCH-Link has just reset the target: what was typed before is dropped.
         // ja: WCH-Link の `auto` は target を reset したところなので、それまでの入力は捨てる。
@@ -1559,7 +1632,7 @@ impl Backend {
         }
         let mut buf = [0u8; 512];
         loop {
-            if shared.stop.load(Ordering::SeqCst) {
+            if shared.stopped(id) {
                 return Leave::Stop;
             }
             let now = shared.settings();
@@ -1737,6 +1810,8 @@ enum Opened {
     Still(TcpStream),
     /// The open failed in time: the error.
     Failed(String),
+    /// arduino-cli went away (stdin closed) before the answer: nobody to answer.
+    Gone,
 }
 
 impl OpenSlot {
@@ -1769,7 +1844,8 @@ impl OpenSlot {
     }
 
     /// OPEN's side: the result within `within`, else (once the socket is there) answer anyway.
-    fn wait(&self, within: Duration) -> Opened {
+    /// `gone` is asked every 100 ms whether arduino-cli has left meanwhile.
+    fn wait(&self, within: Duration, mut gone: impl FnMut() -> bool) -> Opened {
         let deadline = std::time::Instant::now() + within;
         let mut g = self.lock();
         loop {
@@ -1787,6 +1863,10 @@ impl OpenSlot {
                 }
                 None => {}
             }
+            if gone() {
+                g.answered = true;
+                return Opened::Gone;
+            }
             let now = std::time::Instant::now();
             if now >= deadline
                 && let Some(sock) = g.sock.take()
@@ -1796,7 +1876,7 @@ impl OpenSlot {
             }
             let step = deadline
                 .saturating_duration_since(now)
-                .max(Duration::from_millis(100));
+                .clamp(Duration::from_millis(10), Duration::from_millis(100));
             g = match self.changed.wait_timeout(g, step) {
                 Ok((g, _)) => g,
                 Err(p) => p.into_inner().0,
@@ -1805,11 +1885,14 @@ impl OpenSlot {
     }
 }
 
-fn session(client: &str, address: &str, shared: &Shared, env: &Env, slot: &OpenSlot) {
+fn session(client: &str, address: &str, shared: &Shared, id: u64, env: &Env, slot: &OpenSlot) {
     mlog(format_args!("session: opening {address}"));
+    // en: true when the failure is the session's to report (OPEN has answered). A session that
+    // was closed meanwhile reports nothing: the process may already serve the next OPEN.
+    // ja: 失敗を session が自分で伝えるとき true。閉じられた session は何も伝えない。
     let fail = |m: String| {
         mlog(format_args!("session: open failed: {m}"));
-        slot.finish(Err(m))
+        slot.finish(Err(m)) && !shared.stopped(id)
     };
     // en: Connected before anything else, so OPEN can answer in time however long the rest takes
     // (arduino-cli listens before it sends OPEN and accepts after the answer): resolving the
@@ -1843,6 +1926,11 @@ fn session(client: &str, address: &str, shared: &Shared, env: &Env, slot: &OpenS
             return;
         }
     };
+    // Closed while the address was resolved: do not take the source at all.
+    if shared.stopped(id) {
+        fail("monitor closed while opening".to_owned());
+        return;
+    }
     let mut backend = match Backend::open(&resolved, shared.settings(), env) {
         Ok(b) => b,
         Err(m) => {
@@ -1854,14 +1942,17 @@ fn session(client: &str, address: &str, shared: &Shared, env: &Env, slot: &OpenS
     };
     slot.finish(Ok(()));
     mlog(format_args!("session: open"));
-    if shared.stop.load(Ordering::SeqCst) {
+    if shared.stopped(id) {
+        mlog(format_args!(
+            "session: closed while opening; the source is let go"
+        ));
         return;
     }
     let input = source::spawn_reader(reader);
     let wch = resolved.entry.is_some();
     say_reclock(&mut sock, shared.settings().source, wch);
     loop {
-        let leave = backend.run(shared, &mut sock, &input);
+        let leave = backend.run(shared, id, &mut sock, &input);
         mlog(format_args!("session: backend left: {leave:?}"));
         match leave {
             Leave::Stop => return,
@@ -1873,11 +1964,19 @@ fn session(client: &str, address: &str, shared: &Shared, env: &Env, slot: &OpenS
                         backend = b;
                         say_reclock(&mut sock, next.source, wch);
                     }
+                    Err(m) if shared.stopped(id) => {
+                        mlog(format_args!("session: closed while switching: {m}"));
+                        return;
+                    }
                     Err(m) => lost(&mut sock, &m),
                 }
             }
             Leave::Failed(m) => {
                 drop(backend);
+                if shared.stopped(id) {
+                    mlog(format_args!("session: closed, then failed: {m}"));
+                    return;
+                }
                 lost(&mut sock, &m);
             }
         }
@@ -1928,24 +2027,34 @@ mod tests {
         slot.connected(sock());
         assert!(!slot.finish(Ok(())));
         assert!(matches!(
-            slot.wait(Duration::from_millis(50)),
+            slot.wait(Duration::from_millis(50), || false),
             Opened::Ready(_)
         ));
         // Failed in time: the error, whether or not the socket was connected.
         let slot = OpenSlot::default();
         assert!(!slot.finish(Err("no probe".to_owned())));
         assert!(
-            matches!(slot.wait(Duration::from_millis(50)), Opened::Failed(m) if m == "no probe")
+            matches!(slot.wait(Duration::from_millis(50), || false), Opened::Failed(m) if m == "no probe")
         );
         // Still opening: OK once the socket is there, and a later failure is the session's to
         // report (finish says OPEN has answered).
         let slot = OpenSlot::default();
         slot.connected(sock());
         assert!(matches!(
-            slot.wait(Duration::from_millis(50)),
+            slot.wait(Duration::from_millis(50), || false),
             Opened::Still(_)
         ));
         assert!(slot.finish(Err("attach failed".to_owned())));
+        // arduino-cli gone while opening: no answer, and a later result is not OPEN's.
+        let slot = OpenSlot::default();
+        slot.connected(sock());
+        let started = std::time::Instant::now();
+        assert!(matches!(
+            slot.wait(Duration::from_secs(7), || true),
+            Opened::Gone
+        ));
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(slot.finish(Ok(())));
     }
 
     #[test]

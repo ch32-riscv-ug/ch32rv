@@ -1040,6 +1040,16 @@ struct Ledger {
     subs: HashMap<u16, u64>,
 }
 
+impl Ledger {
+    /// en: Client `id` leaves: forget its plans, and give the fns no other client plans.
+    /// ja: client `id` が去る。その plan を忘れ、他の client が plan していない fn を返す。
+    fn plans_to_release(&mut self, id: u64) -> BTreeSet<u16> {
+        let mut fns = self.plans.remove(&id).unwrap_or_default();
+        fns.retain(|f| !self.plans.values().any(|other| other.contains(f)));
+        fns
+    }
+}
+
 /// What to answer, in the client's order.
 enum Pending {
     Local(u64, Vec<u8>),
@@ -2742,9 +2752,15 @@ impl Broker {
                 ),
             );
         }
+        // en: Its plans, but not a fn another client still plans: the probe keeps one plan for
+        // the broker's session, so releasing it would take the pins from under that client too (a
+        // monitor that left while it opened released the fixture UART's TX of the next one, whose
+        // writes then answered unavailable; [core] 2026-12-20).
+        // ja: その client の plan。ただし他の client がまだ plan している fn は外さない(probe の
+        // plan はブローカーの session に 1 つなので、外すと他の client のピンも外れる)。
         // No plan interface, nothing to release (op 0x11 on fn 0 would be the core's end).
-        if let Some(fns) = self.ledger.plans.remove(&id)
-            && !fns.is_empty()
+        let fns = self.ledger.plans_to_release(id);
+        if !fns.is_empty()
             && let Some(plan_fn) = self.plan_fn
         {
             let mut p = vec![fns.len() as u8];
@@ -2894,6 +2910,19 @@ pub(crate) fn hand_back_with_reset() -> Option<bool> {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
+
+    /// A client that leaves releases only the fns no other client still plans (the probe's plan
+    /// is the broker's one session's).
+    #[test]
+    fn a_leaving_client_keeps_the_plans_another_client_holds() {
+        let mut l = Ledger::default();
+        l.plans.insert(2, BTreeSet::from([0x30, 0x31]));
+        l.plans.insert(3, BTreeSet::from([0x30]));
+        assert_eq!(l.plans_to_release(2), BTreeSet::from([0x31]));
+        assert!(!l.plans.contains_key(&2));
+        assert_eq!(l.plans_to_release(3), BTreeSet::from([0x30]));
+        assert!(l.plans_to_release(9).is_empty());
+    }
 
     /// A client that stops reading never blocks the broker: pushes past its backlog are
     /// dropped at once, and a result is still queued (it goes out once the client reads).
