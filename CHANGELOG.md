@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.64.0 - 2026-12-19
+
 - (EN) Fix: over a WCH-Link, `family` named the probe's family byte (`CH32H4`, `CH32V30x`, `CH32V00X`) while OEP gave the device DB's name for the chip id (`CH32H417`, `CH32V307`, `CH32V006`), so the same H417 came out as two families (`target info`'s `target.family`, and `family` in `erase`, `recover`, `target option`, `capabilities`). Every route now gives the DB's family name; only a chip id the DB does not know falls back to the probe's name. `target info` keeps the probe's name as `result.link_family`, next to `family_byte`. `erase --range` over a WCH-Link gave `family` as the family byte number; it is the name now. Over a WCH-Link, an H417's reset flags are now cleared (before `--reset run`) at its RCC_RSTSCKR, 0x40021028: the probe's name did not match the H417 rule, so they went to 0x40021024, the other CH32s' address. Reported by [core]
 - (JA) 修正: WCH-Link 経由の `family` は probe の family byte の名前(`CH32H4`、`CH32V30x`、`CH32V00X`)、OEP 経由は chip id から device DB で引いた名前(`CH32H417`、`CH32V307`、`CH32V006`)で、同じ H417 が 2 つの family で出ていた(`target info` の `target.family`、`erase`・`recover`・`target option`・`capabilities` の `family`)。今はどの経路も DB の family 名を出し、DB に無い chip id だけ probe の名前にする。`target info` は probe の名前を `result.link_family`(`family_byte` の横)に残す。WCH-Link 経由の `erase --range` は `family` に family byte の数をそのまま出していたので、名前にした。WCH-Link 経由の H417 では、`--reset run` の前に消す reset flag を RCC_RSTSCKR の 0x40021028 で消すようになった(probe の名前が H417 の規則に合わず、ほかの CH32 の 0x40021024 に書いていた)。[core] の報告
 
