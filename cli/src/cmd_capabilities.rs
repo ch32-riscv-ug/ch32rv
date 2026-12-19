@@ -305,7 +305,7 @@ fn static_capabilities(
         .iter()
         .find(|s| s.sku.eq_ignore_ascii_case(chip) || s.family.eq_ignore_ascii_case(chip))
         .is_some_and(|s| ch32rv_flash::loader::plan_for_family(&s.family).is_some());
-    let (sku, series) = db
+    let (sku, series, db_family) = db
         .skus()
         .iter()
         .find(|s| {
@@ -313,13 +313,22 @@ fn static_capabilities(
                 || s.family.eq_ignore_ascii_case(chip)
                 || s.series.eq_ignore_ascii_case(chip)
         })
-        .map(|s| (Some(s.sku.clone()), Some(s.series.clone())))
-        .unwrap_or((None, None));
+        .map(|s| {
+            (
+                Some(s.sku.clone()),
+                Some(s.series.clone()),
+                Some(s.family.clone()),
+            )
+        })
+        .unwrap_or((None, None, None));
     let wiring = series.as_deref().and_then(ch32rv_target::debug_wiring);
     let caps = build_matrix(&info.variant, family_byte, wiring.as_ref(), loader);
-    let family = ch32rv_wchlink::family_name(family_byte)
-        .unwrap_or(chip)
-        .to_owned();
+    // The DB's family name, as an attached target reports it; the probe's name otherwise.
+    let family = db_family.unwrap_or_else(|| {
+        ch32rv_wchlink::family_name(family_byte)
+            .unwrap_or(chip)
+            .to_owned()
+    });
     let fw = format!("{}.{:02}", info.fw_major, info.fw_minor);
     report(
         cli,

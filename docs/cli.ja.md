@@ -435,7 +435,7 @@ ch32rv target protect <on|off> [--yes]            off は全消去を伴う旨�
 WCH-Link の `target info` は未登録チップでも接続成功とDB照合結果を分けて表示する。
 `connected (unregistered)` は、応答を取得したがDBにIDが無い状態。JSONの `result` に
 `connection` (`connected`)、`identification` (`identified` / `ambiguous` / `unregistered`)、
-生の `family_byte`、`silicon_revision`、DB由来の `sram_bytes` (未解決時null) を出す。
+生の `family_byte` とその WCH-Link での名前 `link_family`(`CH32H4`、`CH32V30x` など。表に無ければ null)、`silicon_revision`、DB由来の `sram_bytes` (未解決時null) を出す。封筒の `target.family` は、どの経路でも chip id から device DB で引いた family 名(`CH32H417`、`CH32V307` など。OEP と同じ。DB に無い chip id だけ `link_family` の名前)。0.63.0 までは WCH-Link 経由で family byte の名前を出していた。
 既存の `target.chip_id` / `uid` / `flash_bytes` も取得できたものは未登録時に残す。
 収載前のデータは暫定overlayに隔離し、`target.provisional` と警告で明示する。
 容量欄が0または消去済みパターン (`0xffff` / `0xe339`) なら、一意に解決したSKUのDB容量を使い、

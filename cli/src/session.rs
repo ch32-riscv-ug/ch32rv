@@ -283,8 +283,23 @@ impl Session {
         })
     }
 
-    /// Family name from the attach signature (None -> "unknown(0xNN)").
+    /// en: The target's family as the device DB names it from the chip id (`CH32H417`,
+    /// `CH32V307`), the same name the OEP route gives; a chip id the DB does not know falls back to
+    /// the probe's name for the family byte ([`Self::link_family`]).
+    /// ja: chip id から device DB で引いた family 名(OEP の経路と同じ)。DB に無い chip id は
+    /// probe の family byte の名前。
     pub fn family(&self) -> String {
+        match self.db.resolve_by_chip_id(self.attach.chip_id) {
+            ch32rv_target::Resolution::Sku(s) => s.family.clone(),
+            ch32rv_target::Resolution::Family(f, _) => f,
+            ch32rv_target::Resolution::Unknown => self.link_family(),
+        }
+    }
+
+    /// en: The WCH-Link's name for the attach family byte (`CH32H4`, `CH32V30x`; None ->
+    /// "unknown(0xNN)").
+    /// ja: WCH-Link の family byte の名前。
+    pub fn link_family(&self) -> String {
         family_name(self.attach.family_byte)
             .map(str::to_owned)
             .unwrap_or_else(|| format!("unknown(0x{:02x})", self.attach.family_byte))

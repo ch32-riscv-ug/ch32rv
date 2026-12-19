@@ -2563,7 +2563,7 @@ fn erase_range(cli: &Cli, args: &crate::args::EraseArgs) -> ExitCode {
             "len": len,
             "pages": pages,
             "page_size": page,
-            "family": family,
+            "family": session.family(),
         }));
         crate::print_envelope(&env)
     } else {

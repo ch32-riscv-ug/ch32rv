@@ -65,7 +65,8 @@ pub fn info(cli: &Cli) -> ExitCode {
     apply_probe_info(&mut probe_report, &session.probe_info, &mut warnings);
 
     let family = session.family();
-    if family.starts_with("unknown") {
+    let link_family = ch32rv_wchlink::family_name(session.attach.family_byte);
+    if link_family.is_none() {
         warnings.push(Warning {
             code: "family-unknown".to_owned(),
             msg: format!(
@@ -179,6 +180,7 @@ pub fn info(cli: &Cli) -> ExitCode {
             "connection": "connected",
             "identification": identification,
             "family_byte": format!("0x{:02x}", session.attach.family_byte),
+            "link_family": link_family,
             "silicon_revision": (session.attach.chip_id >> 4) & 0x0f,
             "sram_bytes": sram_bytes,
             "sku_candidates": sku_candidates,
@@ -198,7 +200,11 @@ pub fn info(cli: &Cli) -> ExitCode {
         println!("---");
         println!("target:   connected ({identification})");
         println!("family:   {}", target.family.as_deref().unwrap_or("-"));
-        println!("family byte: 0x{:02x}", session.attach.family_byte);
+        println!(
+            "family byte: 0x{:02x} ({})",
+            session.attach.family_byte,
+            link_family.unwrap_or("unknown to the probe table")
+        );
         println!(
             "chip id:  {}  (bits [7:4] = silicon revision)",
             target.chip_id.as_deref().unwrap_or("-")

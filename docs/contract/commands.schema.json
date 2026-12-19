@@ -467,6 +467,7 @@
         "connection": {"type": "string"},
         "identification": {"type": "string", "description": "identified / ambiguous / …"},
         "family_byte": {"type": "string", "description": "0x 付きの hex"},
+        "link_family": {"type": ["string", "null"], "description": "WCH-Link の family byte の名前(CH32H4、CH32V30x など)。表に無い byte は null。封筒の target.family は経路によらず device DB の family 名"},
         "silicon_revision": {"type": "integer"},
         "sram_bytes": {"type": ["integer", "null"]},
         "sku_candidates": {"type": "array", "items": {"type": "string"}},
