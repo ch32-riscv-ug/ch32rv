@@ -110,6 +110,11 @@ binary と GitHub Release は揃っても、crates.io への公開が途中で�
 
 - [ ] 一緒に凍結するもの: device-data の名前(chip / family / variant)、ArduinoCore-CH32RV が渡す flag とアドレス(`ch32rv-bootloader://WAIT_FOR_BOOT`、`ch32rv-app://`、`--unprotect` など)、OEP host の版。どれかが動くなら ch32rv の 1.0 を待つ。
 
+OEP v1 に合わせること(oep-spec はタグを付けず commit で指し、oep-client-python 1.0.0 が OEP v1 の凍結の印。2026-12-22、ユーザーの判断):
+
+- [ ] oep-client-python 1.0.0 が PyPI に出たら `tests/oep-virtual` の固定(`pyproject.toml` / `uv.lock`、`crates/oep/tests/virtual_bench/uv.rs` の `BENCH_REV`)を上げ、全試験を通す。
+- [ ] 同じ時に、oep-spec の最新の commit から `cargo xtask oep-gen` で `crates/oep/src/registry.rs` を生成し直す。
+
 確かめること:
 
 - [ ] §3 のリリース前チェック(Windows の WCH 純正ドライバ経路を含む)を 1.0 の候補で一通り通す。

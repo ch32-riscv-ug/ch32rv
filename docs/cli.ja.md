@@ -1,6 +1,6 @@
 # ch32rv CLI 仕様: コマンド体系
 
-- 状態: v1.0.0 以後は凍結(変え方は §6)。それより前の版では変わりうる。契約は docs/freeze-decisions.ja.md が決める。ch32rv のコマンド体系、共通の契約(global、出力、exit)、コマンドごとの動きを書く。ここに書いたコマンドと flag は、すべて今の CLI にある
+- 状態: ch32rv の v1.0.0 以後は凍結(変え方は §6)。それより前の版では変わりうる。契約は docs/freeze-decisions.ja.md が決める。ch32rv のコマンド体系、共通の契約(global、出力、exit)、コマンドごとの動きを書く。ここに書いたコマンドと flag は、すべて今の CLI にある
 - 根拠: [requirements.ja.md](requirements.ja.md) の吸収マップ
 
 ## 1. 設計原則

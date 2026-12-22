@@ -1,7 +1,7 @@
 # ch32rv JSON contract
 
 - 契約版: `ch32rv-contract` の `CONTRACT_VERSION`(JSON の envelope の `contract`)。CLI の版とは独立に上げる([cli.ja.md §6](../cli.ja.md))。破壊的変更のときだけ上げる
-- 状態: v1.0.0 以後は凍結(下の「ルール」の追加だけ)。それより前の版では、契約版を上げて形を変えることがある
+- 状態: ch32rv の v1.0.0 以後は凍結(下の「ルール」の追加だけ)。それより前の版では、契約版を上げて形を変えることがある
 
 ## 構成
 
