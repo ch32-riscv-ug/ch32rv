@@ -126,7 +126,7 @@ OEP v1 に合わせること(oep-spec はタグを付けず commit で指し、�
 
 済:
 
-- [x] 文書の状態(2026-12-22): README・cli.ja.md・freeze-decisions・contract の README を「v1.0.0 からは互換を保つ」という条件の文にした(タグの前でも後でも正しいので、1.0.0 の時に直す所は無い)。
+- [x] 文書の状態(2026-12-22): README・cli.ja.md・freeze-decisions・contract の README から「β版」「凍結候補」を外し、互換は約束しないと書いた(版によらない文なので、1.0.0 の時に直す所は無い)。
 - [x] rv003usb(`1209:b003`)への `boot hid flash`: CH32V006 の rv003usb の bootloader で書いて照合まで通った(cli.ja.md §4.8 の `boot hid flash`)。
 - [x] library crate の版(2026-12-01、ユーザーの判断): 1.0 で library も同じ版にし、API と semver は今までどおり約束しない(ch32rv は完全一致で固定)。[freeze-decisions.ja.md](freeze-decisions.ja.md) §13。
 - [x] JSON の契約版(2026-12-01、ユーザーの判断): 1.0 でも `CONTRACT_VERSION = "5"` のまま。形を変えたときだけ上げる。

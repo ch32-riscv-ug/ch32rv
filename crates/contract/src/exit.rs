@@ -7,7 +7,8 @@
 //! 10-14 = 入口 device、20-24 = target、30-41 = 転送・検証、50 = 実行確認、60-69 = `run`(HIL での target
 //! 自身の結果)、70-79 = tool 自身。追加は各帯の空き番号のみ。
 
-/// Process exit code. The values are part of the contract and never change; new ones may be added
+/// Process exit code. The values are part of the contract (a change of one raises
+/// `CONTRACT_VERSION`); new ones may be added
 /// (hence `non_exhaustive`, so a caller's `match` keeps compiling).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
@@ -193,10 +194,10 @@ mod tests {
         ErrorKind::Internal,
     ];
 
-    /// The frozen exit-code numbers (docs/cli.ja.md §3.6). These are a public contract and must
-    /// never change; this pins them so a refactor cannot silently renumber.
+    /// The exit-code numbers (docs/cli.ja.md §3.6) are what callers read: this pins them so a
+    /// refactor cannot silently renumber.
     #[test]
-    fn exit_code_numbers_are_frozen() {
+    fn exit_code_numbers_are_pinned() {
         assert_eq!(ExitCode::Success.code(), 0);
         assert_eq!(ExitCode::Usage.code(), 2);
         assert_eq!(ExitCode::DeviceNotFound.code(), 10);

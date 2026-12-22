@@ -1,12 +1,12 @@
 # v1 の契約の決まり(ch32rv)
 
 - この文書は、ch32rv の外の道具(ArduinoCore-CH32RV、pytest プラグイン、bench)が頼る契約の決まりを項目ごとに置く。コードのコメントは、この文書の節の番号で契約の元を指す。
-- この決まりは、ch32rv の v1.0.0 からは互換を保つ(変え方は §13)。この文書の「v1.0.0」はすべて ch32rv の版。それより前の版では破壊的変更をし、関係するツールがまとめて一度に追従する。過去との互換は持たない。
+- 互換は約束しない。どの版でも決まりは変わりうる。変わったことの知らせ方は [cli.ja.md](cli.ja.md) §6。
 - 契約の版は `ch32rv-contract` の `CONTRACT_VERSION`(JSON の封筒の `contract`)。コマンドの詳細は [cli.ja.md](cli.ja.md)。
 
 ## 1. `--chip` の語彙と照合
 
-- **語彙**: device-data の family / SKU / series 名。v1.0.0 からは device-data の名前も互換を保つ。その後に device-data が名前を変えたら、ch32rv に別名の表を足して吸収する。
+- **語彙**: device-data の family / SKU / series 名。device-data が名前を変えたら、ch32rv の名前もそれに合わせて変わる(要れば別名の表を足す)。
 - **照合**:
   - 完全一致だけ(大小は無視)。前方一致はしない。
   - family / series を指定したら family で照合する。SKU を指定したら、その SKU の chip id と照合する(DB に chip id が無い SKU は family で照合し、warning を出す)。
@@ -103,7 +103,7 @@ process の exit は tool のコードだけ。target の exit code を process 
 
 ## 13. 文書の状態と運用
 
-- この文書・contract の README・cli.ja.md は、「v1.0.0 からは互換を保つ」という条件で書き、タグの前でも後でも正しい文にする。「凍結」は、1.0.0 を出す前に中身を動かさなくすることだけを指す(2026-12-22、ユーザーの訂正)。
-- 「2 minor の deprecation」と「release ごとの schema 固定」は v1.0.0 以後の規則で、それより前の版には適用しない(破壊的変更をまとめて入れる)。
-- v1.0.0 からも、今ある形を変えない追加は minor で足せる: port の scheme と discovery / monitor の protocol(例: V003 のソフトウェア USB のスケッチの住所と、そこから `--entry auto` でブートローダーへ移す動き。ArduinoCore-CH32RV が試作中)、コマンドと flag、JSON の field と `kind`、終了コードの予約の中の割り当て。利用者は、知らない field・protocol・scheme を飛ばす。今ある scheme・protocol・flag・field の意味と形は変えない。
+- どの文書にも、互換を保つという約束は書かない(2026-12-22、ユーザーの判断: 「変えないって約束していないし、互換性を崩す更新もありえる」)。
+- 「凍結」は、1.0.0 を出す前に中身を動かさなくすることだけを指す(2026-12-22、ユーザーの訂正)。
+- 利用者は、知らない field・protocol・scheme を飛ばす(足すことがあるため)。
 - 版の付け方(2026-12-01 のユーザーの判断): 1.0 では library crate も CLI と同じ版にする(workspace は版が 1 つ)。library は今までどおり API も semver も約束せず、ch32rv は完全一致(`=X.Y.Z`)で固定する。契約の版 `CONTRACT_VERSION` は 1.0 でも "5" のまま続け、JSON の形を変えたときだけ上げる(§7)。

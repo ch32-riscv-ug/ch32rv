@@ -4,8 +4,8 @@ A single CLI to **flash and debug WCH CH32 RISC-V microcontrollers** over WCH-Li
 OEP (Open Embedded Probe) probes, and the chips' own bootloaders: programming, verify/read/write, erase, recovery, option bytes, run-control + a GDB server, runtime
 monitors, probe management, a built-in device database, and the Arduino IDE integration protocols.
 
-> From `1.0.0` on, the CLI and its `--json` output change by addition (a removal warns for two minor
-> releases first); `0.x` releases are a beta and may change them. Verified end-to-end on the bench with CH32V003, V006,
+> Compatibility is not promised at any version: a release may change the CLI or its `--json` output
+> (a breaking change of the JSON raises its `contract` version). Pin the version you depend on. Verified end-to-end on the bench with CH32V003, V006,
 > V103, V203, V205, V307, X035, X315, L103 and H417. Linux x86_64 and Windows x86_64 are verified;
 > macOS and the arm targets are experimental.
 

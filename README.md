@@ -12,11 +12,10 @@ probe-rs, wlink, minichlink, WCH OpenOCD, WCH-LinkUtility, and wchisp into one t
 verify/read/write, erase, recovery, option bytes, run-control + a GDB server, runtime monitors, probe
 management, a built-in device database, and the Arduino IDE integration protocols.
 
-> **Stability.** From `1.0.0` on, the CLI, the port addresses, the exit codes and the `--json` output
-> change by addition: a command or flag to be removed warns for two minor releases first, and a
-> breaking change of the JSON raises its own contract version. `0.x` releases are a beta and may
-> change anything. The library crates are parts of the CLI and promise no API or semver at any
-> version.
+> **Compatibility.** Not promised at any version: a release may change the CLI, the port addresses,
+> the exit codes, the `--json` output or the library crates' APIs. The [CHANGELOG](CHANGELOG.md) says
+> what changed, and a breaking change of the JSON raises its `contract` version. Pin the version you
+> depend on.
 >
 > **Verified scope.** Exercised end-to-end on the bench with CH32V003, V006, V103, V203, V205,
 > V307, X035, X315, L103 and H417. A family without WCH's flash loader stub is programmed with

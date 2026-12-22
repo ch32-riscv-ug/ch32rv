@@ -149,7 +149,7 @@ pub struct TargetReport {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Warning {
     /// Warning name (e.g. fw-known-bad, target-unverified): an open vocabulary whose names are
-    /// frozen (never reused with another meaning); a warning never makes `ok` false.
+    /// not reused with another meaning; a warning never makes `ok` false.
     pub code: String,
     pub msg: String,
 }
@@ -158,7 +158,7 @@ pub struct Warning {
 pub struct ErrorBody {
     /// Same value as the exit code (docs/cli.ja.md §3.6).
     pub code: u8,
-    /// Machine-readable name ([`ErrorKind::as_str`]): an open vocabulary whose names are frozen;
+    /// Machine-readable name ([`ErrorKind::as_str`]): an open vocabulary;
     /// a reader takes an unknown kind as the meaning of its `code` band.
     pub kind: String,
     pub msg: String,

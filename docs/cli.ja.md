@@ -1,6 +1,6 @@
 # ch32rv CLI 仕様: コマンド体系
 
-- 状態: ch32rv の v1.0.0 からは互換を保つ(変え方は §6)。それより前の版では変わりうる。契約は docs/freeze-decisions.ja.md が決める。ch32rv のコマンド体系、共通の契約(global、出力、exit)、コマンドごとの動きを書く。ここに書いたコマンドと flag は、すべて今の CLI にある
+- 互換は約束しない(§6)。契約は docs/freeze-decisions.ja.md が決める。ch32rv のコマンド体系、共通の契約(global、出力、exit)、コマンドごとの動きを書く。ここに書いたコマンドと flag は、すべて今の CLI にある
 - 根拠: [requirements.ja.md](requirements.ja.md) の吸収マップ
 
 ## 1. 設計原則
@@ -10,7 +10,7 @@
 3. **fail-closed**。probe が一意に解決されない、target が曖昧、DB に無い、capability が無い——いずれも実行せず、候補と根拠を出して固有の exit code で止まる。「最初に見つかった 1 台」に暗黙 fallback しない。
 4. **全 command に `--json`**。進捗・再試行・警告は NDJSON の別 stream。text 出力を機械に解析させない。
 5. **破壊操作は明示**。erase 範囲・unprotect(全消去を伴う)・firmware update・mode 切替は確認プロンプトを持ち、`--yes` で省略できる。`--non-interactive` 時は `--yes` が無ければ拒否。
-6. **追加はするが変更しない**。command・flag・JSON field・exit code は追加のみ(§7 互換性ポリシー)。
+6. **変えるより足す**。command・flag・JSON field・exit code は、足して済むなら足す。互換の約束ではない(§6)。
 
 ## 2. コマンドツリー(完成形)
 
@@ -202,9 +202,9 @@ chip = "CH32V203C8T6"
                     "scope":"sector","verified":true,"running":true}}}
 ```
 
-- **語彙の約束**:
+- **語彙の読み方**:
   - `error.code` と NDJSON の `ev` は開いている。値を足すことがあり、知らない `ev` の行は読み飛ばす。知らない `error.code` は §3.6 の帯の意味で扱う。
-  - `error.kind` と `warnings[].code` は開いた語彙として名前を約束する。名前は変えず、別の意味で使い回さない。足すことはある。知らない `kind` は同じ `error.code` の帯の意味で扱う。
+  - `error.kind` と `warnings[].code` は開いた語彙。名前を別の意味で使い回さない。足すことはある。知らない `kind` は同じ `error.code` の帯の意味で扱う。
   - warning は `ok` を変えない。`--json` では warning はすべて `warnings[]` に出し、stderr には出さない。
   - `msg` と `hint` は人向けで、文面は約束しない。
 
@@ -837,13 +837,11 @@ ch32rv doctor                             # 動かない時の一手目
 
 ## 6. 互換性ポリシー
 
-- **v1.0.0 より前の版には、以下の規則を適用しない**: 破壊的変更をまとめて入れ、関係するツールが一度に追従する。過去との互換は持たない。
-- v1.0.0 以後の規則:
-  - **contract 版**(JSON schema・NDJSON event・exit code)は CLI 版と独立に管理し、破壊変更でのみ版を上げる。field 追加は随時。
-  - command と flag は追加のみ。廃止する場合は 2 minor 版の deprecation 警告を挟む。
-  - exit code は追加のみ(§3.6 の帯を守る)。
-  - `--json` の schema は `docs/contract/` に置き、release ごとに固定する。schema は知らない field を禁じない。実際の出力は試験(cli/tests/contract.rs、ほかの試験の `--json` も)で schema と照合する。
-  - `error.kind` と `warnings[].code` の名前は変えない(§3.5)。
+- **互換は約束しない**(2026-12-22、ユーザーの判断)。どの版でも、1.0.0 の後でも、互換を崩す更新はありうる。頼る側は版を固定する。
+- 変わったことの知らせ方:
+  - 変わった所は CHANGELOG に書く。
+  - **contract 版**(JSON schema・NDJSON event・exit code)は CLI 版と独立に管理し、破壊的変更のときに上げる。field の追加では上げない。
+  - `--json` の schema は `docs/contract/` に置く。schema は知らない field を禁じない。実際の出力は試験(cli/tests/contract.rs、ほかの試験の `--json` も)で schema と照合する。
 
 ## 7. 参照
 

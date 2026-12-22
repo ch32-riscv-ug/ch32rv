@@ -10,8 +10,8 @@ probe-rs / wlink / minichlink / WCH OpenOCD / WCH-LinkUtility / wchisp などに
 書き込み、verify/read/write、erase、復旧、option byte、run 制御 + GDB server、runtime monitor、probe 管理、
 内蔵デバイス DB、Arduino IDE 統合プロトコル。
 
-> **互換性。** `1.0.0` 以後は、CLI・port のアドレス・exit code・`--json` の出力は追加で変える(コマンドや flag の廃止は 2 minor 版の警告を挟み、JSON の破壊的変更は契約の版を上げる)。`0.x` はβで、変わりうる。
-> library crate は CLI の部品で、どの版でも API と semver を約束しない。
+> **互換性。** どの版でも約束しない。CLI・port のアドレス・exit code・`--json` の出力・library crate の API は、どのリリースでも変わりうる。
+> 変わった所は [CHANGELOG](CHANGELOG.md) に書き、JSON の破壊的変更では契約の版(`contract`)を上げる。頼るなら版を固定する。
 >
 > **検証範囲。** ベンチの CH32V003 / V006 / V103 / V203 / V205 / V307 / X035 / X315 / L103 / H417 で end-to-end 検証済み。
 > WCH の flash loader stub が無い family は、ch32rv 自前の RAM loader で書く(OEP の probe でも同じ loader で書く)。
