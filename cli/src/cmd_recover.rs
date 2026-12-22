@@ -95,6 +95,47 @@ pub(crate) fn classify(db_family: &str, first: &[u8; 16], second: &[u8; 16]) -> 
     State::Healthy
 }
 
+/// en: What to say of the USER byte: the documented fields away from their reset values, and the
+/// bits that read 0 where the DB knows no reset value (reserved ones, `RAM_CODE_MOD`). Those are
+/// not judged, only told: an erased byte reads 1, so on a part that has just lost its settings -
+/// a CH32V407 that ran an image for a CH32V203, which rewrites the option bytes when bits 7:6 are
+/// not what it wants (2026-12-23) - they are what gives it away.
+/// ja: USER についての注記。復位値と違う field と、DB に復位値の無い bit(Reserved、`RAM_CODE_MOD`)で
+/// 0 のもの。後者は判定せずに伝えるだけ(消した byte は 1。別のチップ向けの像が書き換えた跡が分かる)。
+fn user_notes(db_family: &str, state: State, user: u8) -> Vec<String> {
+    let mut notes = Vec::new();
+    // A protected part may not hand its option bytes back.
+    if !matches!(state, State::Healthy | State::OptionNonstandard) {
+        return notes;
+    }
+    let fields = ch32rv_target::option_user_fields(db_family);
+    let want = crate::cmd_target::reset_user_byte(db_family, user);
+    if state == State::OptionNonstandard {
+        let away: Vec<&str> = fields
+            .iter()
+            .filter(|f| (user ^ want) & f.mask() != 0)
+            .map(|f| f.field.as_str())
+            .collect();
+        notes.push(format!(
+            "USER 0x{user:02x}, documented defaults give 0x{want:02x} (fields: {})",
+            away.join(", ")
+        ));
+    }
+    let known = fields.iter().fold(0u8, |m, f| m | f.mask());
+    let zero: Vec<String> = (0..8u8)
+        .rev()
+        .filter(|b| (known | user) & (1 << b) == 0)
+        .map(|b| b.to_string())
+        .collect();
+    if !zero.is_empty() {
+        notes.push(format!(
+            "USER 0x{user:02x}: bit {} is 0, and the device DB has no reset value to check it against (an erased option byte reads 1); compare it with another part of the kind if this one misbehaves",
+            zero.join(", ")
+        ));
+    }
+    notes
+}
+
 fn recommend(state: State, power_capable: bool) -> Action {
     match state {
         State::Healthy => Action::None,
@@ -169,12 +210,8 @@ fn diagnose_oep(cli: &Cli) -> Result<Diagnosis, ExitCode> {
             State::OptionUnreadable
         };
         let mut notes = Vec::new();
-        if state == State::OptionNonstandard {
-            notes.push(format!(
-                "USER 0x{:02x}, documented defaults give 0x{:02x}",
-                reads[0][2],
-                crate::cmd_target::reset_user_byte(db_family, reads[0][2])
-            ));
+        if read_ok {
+            notes.extend(user_notes(db_family, state, reads[0][2]));
         }
         out = Some(Diagnosis {
             state,
@@ -373,18 +410,8 @@ fn diagnose(cli: &Cli) -> Result<Diagnosis, ExitCode> {
     } else {
         State::OptionUnreadable
     };
-    if state == State::OptionNonstandard {
-        let user = reads[0][2];
-        let want = crate::cmd_target::reset_user_byte(&db_family, user);
-        notes.push(format!(
-            "USER 0x{user:02x}, documented defaults give 0x{want:02x} (fields: {})",
-            ch32rv_target::option_user_fields(&db_family)
-                .into_iter()
-                .filter(|f| (user ^ want) & f.mask() != 0)
-                .map(|f| f.field)
-                .collect::<Vec<_>>()
-                .join(", ")
-        ));
+    if read_ok {
+        notes.extend(user_notes(&db_family, state, reads[0][2]));
     }
     Ok(Diagnosis {
         state,
@@ -635,6 +662,18 @@ mod tests {
         ob[2] &= !(1 << f.bit);
         ob[3] = !ob[2];
         assert_eq!(classify("CH32L103", &ob, &ob), State::OptionNonstandard);
+    }
+
+    #[test]
+    fn user_bits_without_a_reset_value_are_told() {
+        // CH32V407: bit 7 reserved, bit 6 RAM_CODE_MOD (no reset value in the manual).
+        assert!(user_notes("CH32V407", State::Healthy, 0xff).is_empty());
+        let n = user_notes("CH32V407", State::Healthy, 0x3f);
+        assert!(n.len() == 1 && n[0].contains("bit 7, 6 is 0"), "{n:?}");
+        // A documented field is judged, not told twice.
+        let n = user_notes("CH32V407", State::OptionNonstandard, 0xfe);
+        assert!(n.len() == 1 && n[0].contains("IWDGSW"), "{n:?}");
+        assert!(user_notes("CH32V407", State::ReadProtected, 0).is_empty());
     }
 
     #[test]
