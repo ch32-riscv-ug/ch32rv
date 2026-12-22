@@ -112,6 +112,7 @@ a device. Exit codes and the JSON envelope are defined by the `ch32rv-contract` 
 
 `isp` writes through the chip's factory bootloader (USB or UART); `isp enter --via probe` puts
 CH32X03x / CH32H417 in it over the debug wire. `boot` writes through custom bootloaders (DFU, HID).
+`ota` writes over the network to a sketch that takes its own replacement (ArduinoCore-CH32RV's UDP upload, or espota).
 `broker` keeps one probe (OEP or WCH-Link) open for several ch32rv commands at once, and other OEP
 tools find and share it (OEP host guide §7.2: `oep/brokers/<unit_id>.json`, `oep.probe.share`).
 
@@ -132,7 +133,7 @@ semver promise of their own:
 | [`ch32rv-flash`](https://crates.io/crates/ch32rv-flash) | Erase / program / verify / confirm-run orchestration |
 | [`ch32rv-debug`](https://crates.io/crates/ch32rv-debug) | Run control, breakpoints, GDB server |
 | [`ch32rv-isp`](https://crates.io/crates/ch32rv-isp) | WCH factory ISP bootloader client (USB and UART) |
-| [`ch32rv-boot`](https://crates.io/crates/ch32rv-boot) | Custom bootloader clients (DFU, UF2, UART / RS-485, HID) |
+| [`ch32rv-boot`](https://crates.io/crates/ch32rv-boot) | Custom bootloader clients (DFU, UF2, UART / RS-485, HID, network OTA) |
 
 ## Arduino IDE
 

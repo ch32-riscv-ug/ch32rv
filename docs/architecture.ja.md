@@ -63,7 +63,7 @@ workspace は機能単位の library crate 群 + 薄い CLI。crate の一覧は
 | `ch32rv-flash` | erase/program/verify の編成、image(elf/hex/bin/uf2)、WCH の flash stub、ch32rv の RAM loader | `Image`, `FlashOptions`, `flash_controller_profile`, `loader`, `stub` | contract, dmi, target, wchlink |
 | `ch32rv-debug` | 実行制御、breakpoint(RAM patch / HW trigger / flash SW breakpoint)、gdbstub の target | `Ch32Target`, `Rv32` | dmi |
 | `ch32rv-isp` | factory ISP protocol(USB / UART)の自前実装 | `IspDevice` | usb |
-| `ch32rv-boot` | custom bootloader の client(rv003usb / UIAPduino の HID bootloader) | `HidBoot` | usb |
+| `ch32rv-boot` | custom bootloader の client(rv003usb / UIAPduino の HID bootloader、WeAct の IAP)と、ネットワーク越しの書き込み(UDP 方式、espota) | `HidBoot`, `weact_iap`, `ota_udp`, `espota` | usb |
 | `ch32rv`(bin) | CLI。上を組み合わせる。arduino discovery/monitor protocol、OEP の broker もここ | - | contract, usb, wchlink, oep, dmi, target, flash, debug, isp, boot |
 
 probe の backend は、`ch32rv-dmi` の `DtmAccess`(と `TargetAccess`)を実装する crate として足す。いまの backend は `ch32rv-wchlink`(WCH-Link)と `ch32rv-oep`(OEP の probe)。

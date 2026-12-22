@@ -1,0 +1,126 @@
+//! en: `ota` against a board made of one UDP socket: what is refused before anything is sent, the
+//! exit codes, and the discovery's port. The transfers themselves are tested in ch32rv-boot.
+//! ja: 1 つの UDP の口で作ったボードに対する `ota`(送る前に断るもの、exit code、discovery の port)。
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod common;
+
+use std::net::{SocketAddr, UdpSocket};
+use std::process::{Command, Stdio};
+
+/// Answers HELLO as a CH32V407WEU6 with 2000 bytes free and a password; nothing else.
+fn board() -> SocketAddr {
+    let s = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let addr = s.local_addr().unwrap();
+    std::thread::spawn(move || {
+        let mut b = [0u8; 2048];
+        while let Ok((_, from)) = s.recv_from(&mut b) {
+            assert_eq!(b[4], 0, "only HELLO may reach the board");
+            let mut r = b"CHO1\x80".to_vec();
+            r.extend([b[5], 0]);
+            r.extend(2000u32.to_le_bytes());
+            r.push(1);
+            r.extend(b"bench\0CH32V407/CH32V407WEU6\0");
+            let _ = s.send_to(&r, from);
+        }
+    });
+    addr
+}
+
+fn image(name: &str, len: usize) -> String {
+    let p = std::env::temp_dir().join(format!("ch32rv-ota-{}-{name}.bin", std::process::id()));
+    std::fs::write(&p, vec![0x13; len]).unwrap();
+    p.to_string_lossy().into_owned()
+}
+
+fn run(args: &[&str]) -> (i32, serde_json::Value) {
+    let out = Command::new(env!("CARGO_BIN_EXE_ch32rv"))
+        .args(args)
+        .arg("--json")
+        .env_remove("CH32RV_OTA_PASSWORD")
+        .output()
+        .unwrap();
+    let v = common::envelope(&out.stdout);
+    common::assert_envelope(&v);
+    (out.status.code().unwrap(), v)
+}
+
+#[test]
+fn refused_before_anything_is_sent() {
+    let at = format!("ch32rv-ota://{}", board());
+    let (small, big) = (image("small", 1000), image("big", 2001));
+    let flash = |img: &str, more: &[&str]| {
+        let mut a = vec!["ota", "flash", img, "--device", &at];
+        a.extend(more);
+        run(&a)
+    };
+    for (img, more, code, kind) in [
+        (&small, &[][..], 15, "auth-failed"),
+        // An IDE's empty password field is no password.
+        (&small, &["--password", ""][..], 15, "auth-failed"),
+        (
+            &small,
+            &["--password", "x", "--chip", "CH32V307VCT6"][..],
+            23,
+            "target-ambiguous",
+        ),
+        (&big, &["--password", "x"][..], 24, "capability-unsupported"),
+        (&small, &["--host-port", "9"][..], 2, "usage"),
+        (&small, &["--probe", "serial:X"][..], 2, "usage"),
+    ] {
+        let (c, v) = flash(img, more);
+        assert_eq!(c, code, "{more:?}: {v}");
+        assert_eq!(v["error"]["kind"], kind, "{more:?}: {v}");
+    }
+    let (c, v) = run(&["ota", "flash", &small, "--device", "/dev/ttyACM0"]);
+    assert_eq!(c, 2, "{v}");
+    // The IDE's port as --probe goes the same way.
+    let (c, v) = run(&["flash", &small, "--probe", &at]);
+    assert_eq!((c, &v["cmd"]), (15, &"flash".into()), "{v}");
+    let _ = (std::fs::remove_file(small), std::fs::remove_file(big));
+}
+
+#[test]
+fn listed_for_the_command_and_the_ide() {
+    let addr = board();
+    let cli = || {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_ch32rv"));
+        c.env("CH32RV_OTA_TARGET", addr.to_string());
+        c
+    };
+    let out = cli()
+        .args(["ota", "list", "--wait", "300", "--json"])
+        .output()
+        .unwrap();
+    let v = common::envelope(&out.stdout);
+    common::assert_envelope(&v);
+    let b = &v["result"]["boards"][0];
+    assert_eq!(b["address"], format!("ch32rv-ota://{addr}"), "{v}");
+    assert_eq!(b["sku"], "CH32V407WEU6");
+    assert_eq!(
+        (&b["password"], &b["capacity"]),
+        (&true.into(), &2000.into())
+    );
+
+    let mut child = cli()
+        .args(["arduino", "discovery"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    use std::io::{BufRead as _, Write as _};
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(b"HELLO 1 \"t\"\nSTART_SYNC\n").unwrap();
+    let port = std::io::BufReader::new(child.stdout.take().unwrap())
+        .lines()
+        .map_while(Result::ok)
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(&l).ok())
+        .find(|v| v["port"]["protocol"] == "ch32rv-ota")
+        .expect("the board's port");
+    assert_eq!(port["eventType"], "add");
+    assert_eq!(port["port"]["address"], format!("ch32rv-ota://{addr}"));
+    assert_eq!(port["port"]["properties"]["auth"], "yes");
+    drop(stdin);
+    let _ = child.kill();
+    let _ = child.wait();
+}

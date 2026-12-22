@@ -52,6 +52,10 @@ clap = { version = "4", features = ["derive", "env"] }
 clap_complete = "4"
 toml = "1"
 sha2 = "0.11"
+# en: OTA (network upload): HMAC-SHA256, espota's PBKDF2 and MD5. ja: OTA の認証と照合。
+hmac = "0.13"
+pbkdf2 = "0.13"
+md-5 = "0.11"
 fs4 = "1"
 rustix = { version = "1", default-features = false, features = ["std", "termios"] }
 hidapi = { version = "2.6.7", default-features = false, features = ["linux-native-basic-udev", "windows-native"] }

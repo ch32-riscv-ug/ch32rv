@@ -100,7 +100,7 @@ ch32rv capabilities                     # この probe + target の組で何が�
 | `doctor` / `version` / `complete` | 環境診断 · バージョン · shell 補完 |
 | `arduino` | Arduino IDE 統合(`discovery` / `monitor` Pluggable プロトコル) |
 
-`isp` はチップの factory bootloader(USB または UART)で書く。`isp enter --via probe` は CH32X03x / CH32H417 を debug 線から bootloader へ入れる。`boot` は独自 bootloader(DFU、HID)で書く。`broker` は 1 つの probe(OEP か WCH-Link)を開いたまま、複数の ch32rv のコマンドに使わせる。ほかの OEP の道具も、それを見つけて相乗りできる(OEP の host ガイド §7.2: `oep/brokers/<unit_id>.json`、`oep.probe.share`)。
+`isp` はチップの factory bootloader(USB または UART)で書く。`isp enter --via probe` は CH32X03x / CH32H417 を debug 線から bootloader へ入れる。`boot` は独自 bootloader(DFU、HID)で書く。`ota` は、自分の置き換えを受けるスケッチへネットワーク越しに書く(ArduinoCore-CH32RV の UDP 方式、または espota)。`broker` は 1 つの probe(OEP か WCH-Link)を開いたまま、複数の ch32rv のコマンドに使わせる。ほかの OEP の道具も、それを見つけて相乗りできる(OEP の host ガイド §7.2: `oep/brokers/<unit_id>.json`、`oep.probe.share`)。
 
 ## ライブラリ crate
 
@@ -118,7 +118,7 @@ ch32rv capabilities                     # この probe + target の組で何が�
 | [`ch32rv-flash`](https://crates.io/crates/ch32rv-flash) | erase / program / verify / confirm-run オーケストレーション |
 | [`ch32rv-debug`](https://crates.io/crates/ch32rv-debug) | run 制御、breakpoint、GDB server |
 | [`ch32rv-isp`](https://crates.io/crates/ch32rv-isp) | WCH の factory ISP bootloader の client(USB と UART) |
-| [`ch32rv-boot`](https://crates.io/crates/ch32rv-boot) | 独自 bootloader の client(DFU、UF2、UART / RS-485、HID) |
+| [`ch32rv-boot`](https://crates.io/crates/ch32rv-boot) | 独自 bootloader の client(DFU、UF2、UART / RS-485、HID、ネットワークの OTA) |
 
 ## Arduino IDE
 

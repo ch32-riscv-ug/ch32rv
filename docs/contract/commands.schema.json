@@ -20,11 +20,11 @@
         },
         "programmer": {
           "type": "string",
-          "description": "書いた経路。既知の値: stub(WCH-Link と flash stub)、controller(WCH-Link が FLASH controller を直接)、loader(WCH-Link と ch32rv の RAM loader)、oep-loader(OEP の probe と RAM loader)、hid(HID bootloader)、isp(factory ISP bootloader)、dfu(DFU 1.1)、weact-iap(WeAct の CH32H417 ロジアナ V2 の IAP)。値は足すことがある"
+          "description": "書いた経路。既知の値: stub(WCH-Link と flash stub)、controller(WCH-Link が FLASH controller を直接)、loader(WCH-Link と ch32rv の RAM loader)、oep-loader(OEP の probe と RAM loader)、hid(HID bootloader)、isp(factory ISP bootloader)、dfu(DFU 1.1)、weact-iap(WeAct の CH32H417 ロジアナ V2 の IAP)、ota-udp(ArduinoCore-CH32RV の UDP 方式)、espota(arduino-esp32 の espota)。値は足すことがある"
         },
         "verified": {
           "type": ["boolean", "null"],
-          "description": "読み戻して一致した = true。検証しなかった = null。不一致はコマンドの失敗(exit 30)"
+          "description": "読み戻して一致した(ota-udp、espota はボードが hash を照合した)= true。検証しなかった = null。不一致はコマンドの失敗(exit 30)"
         },
         "running": {
           "type": ["boolean", "null"],
@@ -33,7 +33,7 @@
         "skipped": {"type": "boolean", "description": "--preverify で一致したので消去も書き込みもしなかった"},
         "scope": {
           "type": "string",
-          "description": "実際の消去の範囲(--erase の値): chip(code flash 全体)、sector(image が覆う page / sector だけ)、keep-store(STORE を残す。store を見る)、none(消さなかった。--erase none、または --preverify で一致して書かなかった)、slot(weact-iap: 書いたスロット)。値は足すことがある"
+          "description": "実際の消去の範囲(--erase の値): chip(code flash 全体)、sector(image が覆う page / sector だけ)、keep-store(STORE を残す。store を見る)、none(消さなかった。--erase none、または --preverify で一致して書かなかった)、slot(weact-iap: 書いたスロット)、staged(ota-udp、espota: 空きフラッシュに置き、再起動のときにスケッチへ上書き)。値は足すことがある"
         },
         "store": {
           "type": "object",
@@ -68,7 +68,9 @@
         "transfer_size": {"type": "integer", "description": "dfu: 1 block の byte 数"},
         "slot": {"type": "integer", "description": "weact-iap: 書いたスロット(0〜2)"},
         "address": {"type": "string", "description": "weact-iap: スロットの基底。dfu: block 0 の番地(像の最低番地)。どちらも 0x 付きの hex"},
-        "activated": {"type": "boolean", "description": "weact-iap: 書いたスロットを起動スロットにして走らせた(0x83)。false は IAP に残した"}
+        "activated": {"type": "boolean", "description": "weact-iap: 書いたスロットを起動スロットにして走らせた(0x83)。false は IAP に残した"},
+        "device": {"type": "string", "description": "ota-udp、espota: 書いたボードの <ip>:<port>"},
+        "resent": {"type": ["integer", "null"], "description": "ota-udp: 返事が無くて送り直した数(espota は null)"}
       }
     },
     "verify_result": {
@@ -202,6 +204,32 @@
       "type": "object",
       "required": ["flash"],
       "properties": {"flash": {"$ref": "#/$defs/flash_result"}}
+    },
+    "ota.flash": {
+      "type": "object",
+      "required": ["flash"],
+      "properties": {"flash": {"$ref": "#/$defs/flash_result"}}
+    },
+    "ota.list": {
+      "type": "object",
+      "required": ["boards"],
+      "properties": {
+        "boards": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["address", "name", "series", "sku", "password", "capacity"],
+            "properties": {
+              "address": {"type": "string", "description": "ota flash --device に渡す住所(ch32rv-ota://<ip>[:port])"},
+              "name": {"type": "string", "description": "スケッチが付けた名前"},
+              "series": {"type": "string", "description": "ボードの言う系列(言わなければ空)"},
+              "sku": {"type": "string", "description": "ボードの言う型番(言わなければ空)"},
+              "password": {"type": "boolean", "description": "書き込みにパスワードが要る"},
+              "capacity": {"type": "integer", "description": "いま受けられる像の最大の byte 数"}
+            }
+          }
+        }
+      }
     },
     "boot.iap.select": {
       "type": "object",
@@ -837,6 +865,14 @@
     {
       "if": {"required": ["cmd"], "properties": {"cmd": {"const": "boot.iap.flash"}}},
       "then": {"properties": {"result": {"$ref": "#/$defs/boot.iap.flash"}}}
+    },
+    {
+      "if": {"required": ["cmd"], "properties": {"cmd": {"const": "ota.flash"}}},
+      "then": {"properties": {"result": {"$ref": "#/$defs/ota.flash"}}}
+    },
+    {
+      "if": {"required": ["cmd"], "properties": {"cmd": {"const": "ota.list"}}},
+      "then": {"properties": {"result": {"$ref": "#/$defs/ota.list"}}}
     },
     {
       "if": {"required": ["cmd"], "properties": {"cmd": {"const": "boot.iap.select"}}},

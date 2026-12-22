@@ -148,6 +148,7 @@ pub(crate) fn list_ports() -> Vec<Value> {
     ch32rv_usb::with_one_enumeration(|| {
         let mut ports = wchlink_ports();
         ports.extend(oep_ports());
+        ports.extend(crate::cmd_ota::ota_ports());
         ports.extend(hid_ports());
         ports.extend(isp_route_ports());
         ports.extend(crate::cmd_iap::iap_ports());
@@ -251,6 +252,48 @@ fn oep_device_ports(dev: ch32rv_usb::UsbDeviceInfo) -> Vec<Value> {
 const SYNC_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
 const SYNC_NET_EVERY: std::time::Duration = std::time::Duration::from_secs(15);
 
+/// en: How often sync mode asks the network for boards that take the UDP upload (a few small
+/// broadcasts), and how many times in a row one may stay silent before its port goes: a board
+/// restarts for some 4 s after an upload, and a broadcast may be lost.
+/// ja: UDP で書けるボードを探す間隔と、続けて何回答えなければ port を消すか(書き込みの後の
+/// 再起動は約 4 秒で、ブロードキャストは失われることもある)。
+const SYNC_OTA_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
+const OTA_MISSES: u32 = 3;
+
+#[derive(Default)]
+struct OtaView {
+    /// Each port and how many rounds it has been silent.
+    known: Vec<(Value, u32)>,
+    at: Option<std::time::Instant>,
+}
+
+impl OtaView {
+    fn ports(&mut self) -> Vec<Value> {
+        if self.at.is_none_or(|t| t.elapsed() >= SYNC_OTA_EVERY) {
+            self.heard(crate::cmd_ota::ota_ports());
+        }
+        self.known.iter().map(|(p, _)| p.clone()).collect()
+    }
+
+    fn heard(&mut self, now: Vec<Value>) {
+        self.at = Some(std::time::Instant::now());
+        for (_, misses) in &mut self.known {
+            *misses += 1;
+        }
+        for p in now {
+            match self
+                .known
+                .iter_mut()
+                .find(|(k, _)| k["address"] == p["address"])
+            {
+                Some(k) => *k = (p, 0),
+                None => self.known.push((p, 0)),
+            }
+        }
+        self.known.retain(|(_, misses)| *misses < OTA_MISSES);
+    }
+}
+
 /// en: Sync mode's view of the ports. USB is enumerated every round (it opens nothing); a USB OEP
 /// probe's labels are read once when it appears (a read opens its serial port) and kept while it
 /// stays; the network is browsed now and then.
@@ -261,6 +304,7 @@ struct SyncView {
     oep: std::collections::HashMap<String, Vec<Value>>,
     net: Vec<Value>,
     net_at: Option<std::time::Instant>,
+    ota: OtaView,
 }
 
 /// en: The ports that need nothing opened (WCH-Links, HID / ISP bootloaders, CH32RV applications,
@@ -301,6 +345,7 @@ impl SyncView {
                 self.net_at = Some(std::time::Instant::now());
             }
             ports.extend(self.net.iter().cloned());
+            ports.extend(self.ota.ports());
             ports.extend(hid_ports());
             ports.extend(isp_route_ports());
             ports.extend(crate::cmd_iap::iap_ports());
@@ -349,6 +394,8 @@ fn sync_watch(
     let mut view = SyncView::default();
     let mut known: Vec<Value> = Vec::new();
     // The quick ones first; the next round adds the OEP probes' ports.
+    // The network is asked at the same time: its answers are due within arduino-cli's 1 s too.
+    let on_net = std::thread::spawn(crate::cmd_ota::ota_ports);
     let first = quick_ports();
     if !stop.load(Ordering::SeqCst) {
         let Ok(mut o) = out.lock() else { return };
@@ -357,6 +404,19 @@ fn sync_watch(
         }
         drop(o);
         known = first;
+    }
+    // Then the boards on the network, before the OEP labels.
+    view.ota.heard(on_net.join().unwrap_or_default());
+    let on_net = view.ota.ports();
+    if !stop.load(Ordering::SeqCst) && !on_net.is_empty() {
+        let mut now = known.clone();
+        now.extend(on_net);
+        let Ok(mut o) = out.lock() else { return };
+        for e in sync_events(&known, &now) {
+            emit(&mut *o, &e);
+        }
+        drop(o);
+        known = now;
     }
     loop {
         let now = view.ports();
@@ -2094,6 +2154,22 @@ mod tests {
             "1.3.2"
         );
         assert_eq!(short_position("3-3.2"), "3.2");
+    }
+
+    #[test]
+    fn a_network_board_goes_after_three_silent_rounds() {
+        let b = |cap: u32| json!({"address": "ch32rv-ota://192.0.2.1", "properties": {"capacity": cap}});
+        let mut v = OtaView::default();
+        v.heard(vec![b(1)]);
+        v.heard(vec![]);
+        v.heard(vec![]);
+        assert_eq!(v.known.len(), 1);
+        v.heard(vec![b(2)]);
+        assert_eq!(v.known, vec![(b(2), 0)]);
+        for _ in 0..OTA_MISSES {
+            v.heard(vec![]);
+        }
+        assert!(v.known.is_empty());
     }
 
     #[test]

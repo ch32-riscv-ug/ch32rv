@@ -59,6 +59,10 @@ ch32rv
 │  ├─ dfu <flash|info>
 │  └─ hid flash <file>
 │
+├─ ota                         ネットワーク経路(走っているスケッチへ。§4.13)       [espota.py]
+│  ├─ flash <file>
+│  └─ list                     UDP 方式で書けるボードを探す
+│
 ├─ db                          target DB の閲覧
 │  ├─ list                     SKU 一覧(verified 区別)                           [probe-rs chip list]
 │  └─ info <sku>               geometry/領域/option layout/provenance              [probe-rs chip info]
@@ -100,7 +104,7 @@ ch32rv
 | `--duration <s>` | | Ctrl-C まで | streaming コマンド(`monitor` / `run`、`flash --monitor`)の実行時間。ほかのコマンドには当てはまらない |
 | `--capture <path>` | | - | USB transaction（bulkおよびHID feature report）をNDJSONで記録(replay fixture用) |
 | `--replay <path>` | | - | 記録した capture を HW 無しで再生(`enumerate`〜転送を fixture から供給)。`--capture` と排他。CI/バグ再現用 |
-| `--dry-run` | | off | device を開かず計画のみ表示。対応は `probe firmware update`(image の版・USB id・frame 数を出して終了)、`boot hid flash`、`boot dfu flash`(書く byte 数と block 0 の番地)、`boot iap flash` だけ。**ほかのコマンドは device に触れる前に exit 2(usage)で断る** |
+| `--dry-run` | | off | device を開かず計画のみ表示。対応は `probe firmware update`(image の版・USB id・frame 数を出して終了)、`boot hid flash`、`boot dfu flash`(書く byte 数と block 0 の番地)、`boot iap flash`、`ota flash`(`ch32rv-ota://` は HELLO だけ送り、型番・空き・パスワードの有無まで確かめる。`espota://` には何も送らない)だけ。**ほかのコマンドは device に触れる前に exit 2(usage)で断る** |
 | `-v` / `-q` | 重ね掛け | | 冗長度 |
 
 ### 3.2 環境変数
@@ -111,6 +115,7 @@ ch32rv
 | `CH32RV_CHIP` | `--chip` |
 | `CH32RV_DB` | `--db` |
 | `CH32RV_NON_INTERACTIVE` | `--non-interactive` |
+| `CH32RV_OTA_PASSWORD` | `ota flash --password` |
 
 flag > 環境変数 > 設定ファイル > 既定値。
 
@@ -228,6 +233,7 @@ NDJSON event(stderr)の例。**再試行は必ず event として可視化する
 | 12 | device firmware が要求を満たさない(既知不良版を含む) |
 | 13 | device 使用中(lock 取得失敗) |
 | 14 | device が一意に解決されない(fail-closed) |
+| 15 | device がパスワードを求めたが渡されていない、または違う(`auth-failed`。`ota flash`) |
 | 20 | target を特定できない。detail で `target-no-response`(無応答)と `target-not-in-db`(DB に無い `--chip` / 未収載 SKU)を区別する |
 | 21 | target が protected(明示 unprotect が必要)。`--unprotect` 無しで読み出し保護に当たった debug probe の `flash` と `isp flash`、HID bootloader の読み出し保護、RAM loader の書き込み保護で出す |
 | 22 | attach 失敗(配線、電源、BOOT)。無応答は 20(`target-no-response`)で区別 |
@@ -243,7 +249,7 @@ NDJSON event(stderr)の例。**再試行は必ず event として可視化する
 | 70 | 内部エラー(bug。report 情報を出す) |
 | 71 | 欠番。別の意味では使わない |
 
-10-14 は「経路の入口 device」、20-24 は「target」、30-41 は「転送・検証」、50 は「実行確認」、60-69 は「`run` での target 自身の結果」、70-79 は「tool 自身」。追加は各帯の空き番号のみ使い、欠番(71)は使い回さない。
+10-15 は「経路の入口 device」、20-24 は「target」、30-41 は「転送・検証」、50 は「実行確認」、60-69 は「`run` での target 自身の結果」、70-79 は「tool 自身」。追加は各帯の空き番号のみ使い、欠番(71)は使い回さない。
 
 ### 3.7 排他制御と再試行
 
@@ -749,6 +755,7 @@ ch32rv arduino monitor [--protocol <p>]
 Arduino 専用の書き込みロジックは持たない。recipe は §5 の通常 command を呼ぶ。
 
 - **discovery**: HELLO/START/LIST/START_SYNC/STOP/QUIT。**START_SYNC は増減を知らせる**: 何も開かずに分かるポート(WCH-Link、HID / ISP の bootloader、CH32RV のアプリ、待つポート)をすぐに `add` で出し(arduino-cli は書き込みの port を 1 秒しか待たず、知らない port は protocol `serial` で出ていくため)、OEP の probe のポートはラベルを読めたら足す。その後 1 秒ごとに USB を列挙し直して、来たポートを `add`、消えたポートを `remove` で出す(説明が変わったポートは `remove` して `add`)。STOP / QUIT で止める。arduino-cli と IDE 2 は sync mode では LIST し直さないので、0.35.4 までは開始の後に現れた device(BOOT で出した ISP / HID の bootloader、挿した probe)が IDE に出なかった。USB の列挙は何も開かない。USB の OEP の probe のラベルは、現れたときに 1 回だけ読む(serial port を開くので)。ネットワークの OEP の probe は 15 秒ごとに探す。CH32X035 を ISP に入れて確かめた(開始の後に `ch32rv-isp://3-3.2` が `add`、bootloader が抜けると `remove`)。**USB descriptor だけから列挙**し AttachChip しない(同一 probe への upload/monitor 中でも乱さない。LinkE の attach は target のクロックを組み替える)。**普通の serial port は開かない**(組み込みの serial discovery が出す)。START_SYNC は現在の port を `add` で一度出す(hotplug の監視は持たず、IDE の再 LIST に委ねる)。**IDE より長く残らない**: stdin は別の thread で読む。stdin が閉じても(arduino-cli が終わったか落ちた)読んだ行には答えるが、閉じた後に 1 つのコマンドが 30 秒を超えて終わらなければ(probe や USB で止まった LIST)、プロセスを終える。arduino-cli 自身は QUIT の 5 秒後に kill するので、これは arduino-cli が kill せずに消えたときのため。止まった LIST が port を持ったまま何時間も残った(serial の `flush()` の `tcdrain()` が戻らなかった、979c41e)。**一覧の USB の列挙は 1 回**: LIST と `probe list` は 1 回の列挙を使い回す(USB の device が約 200 台の台で、1 回の LIST が 49 回列挙して 18〜30 秒かかり、arduino-cli の LIST の待ち 10 秒を超えていた)。
+- **ネットワーク越しに書けるボード**(`ch32rv-ota://<ip>[:port]`、protocol `ch32rv-ota`、label `<名前> at <ip>`、properties の `name`・`series`・`chip`・`auth`(yes / no)・`capacity`): `ota list` と同じ HELLO で探す(300 ms)。START_SYNC では、開始の時に USB の列挙と並行に 1 回、その後は 5 秒ごと。3 回続けて答えなければ `remove`(書き込みの後の再起動は約 4 秒)。espota のボードは arduino-cli の mDNS の discovery が protocol `network` で出す。
   - `wchlink://<serial>`: protocol `wchlink`、properties に serial / vid / pid / mode。Windows で device に ch32rv が開けない driver が付いている Link(usbipd の stub など)は、label を `WCH-Link <serial> (cannot open: driver <name>)` にし、properties に `driver` を足す(一覧からは消さない)。実機確認(Windows): usbipd で WSL に attach 中の LinkE 7 台がすべて `WCH-Link <sn> (cannot open: driver VBoxUSB)`(usbipd-win の stub は `VBoxUSB` の名で見える)。 列挙は USB を開かないので、udev のルールの無い Linux でも `wchlink://` は出る。OEP の probe は口のラベルを読むのに serial port を開くので、この利用者に読み書きの権限が無ければ(開かずに `access(2)` で調べる)、unit だけを `oep://<unit>` で label `OEP probe <unit> (no permission: udev rules missing)`、properties の `error` を `permission`、`fix` に直し方(下)を入れて出す(以前は一覧から消え、probe が無いように見えた)。
   - **権限の無いとき**: WCH-Link の USB や OEP の probe の serial port を開けないエラーは、Linux では直し方をそのまま添える。ch32rv はこの実行ファイルの絶対パスで書く(IDE や core の ch32rv は Arduino のパッケージの中にあって PATH に無いので、`ch32rv` だけでは見つからない)(`<path>/ch32rv doctor --emit-udev | sudo tee /etc/udev/rules.d/60-ch32rv.rules`、`sudo udevadm control --reload-rules && sudo udevadm trigger`、probe を挿し直す)。`auto` の monitor は、Link のデバッグの経路が開けなくても UART だけで開き、warning の行で原因を言う。udev のルールは WCH-Link と OEP の probe の tty にも `uaccess` を付ける(`dialout` に入っていない利用者も、席に座っていれば開ける)。
   - `oep://<probe>/<port>`(oep-spec host ガイド §5.3): OEP の probe(`is_oep_device` = USB ID 1209:4F45 の device。oep-transports §3)の口ごとに 1 つ。口は probe に保存した label `S.N`(`S.swdio` / `S.swclk` / `S.swio` / `S.nrst` / `S.rx` / `S.tx`)の `S` で、名前つきの口が無い probe は probe 自身の `oep://<probe>` で出す(線は `--pins` で指す)。`<probe>` は USB の serial(= OEP の unit_id。serial の無い device だけ位置)。attach しないので target は出さない。label は lock 無しで読む(その port のブローカーが動いていればブローカー経由、ここでは起動しない。無ければ HID、vendor bulk、CDC の順に短く開く(HID は他の道具と取り合わない)。応答待ちは 0.3 秒)。読めなければ前回の一覧(runtime dir の `<key>.ports.json`)。properties に vid / pid / port_name(`oep://<probe>` では null)/ port。普通の serial port は開かない。
@@ -808,6 +815,31 @@ ch32rv broker serve --probe <sel>               ブローカー本体(利用者�
     - アドレスではない serial port の path は、口が 1 つならそこを使い、2 つ以上なら一覧つきで exit 23。
     - wire は口の label で決める(`S.swio` があれば swio、`S.swclk` があれば rvswd)。決まらなければ `--chip` の家系から。ピンはその口の `S.swdio` / `S.swclk` / `S.swio`。probe が組を 1 つだけ許す wire はピンを付けずに attach し、host がピンを選ぶ wire で label が無ければ「ピンを名指して」と止める(scan で組を探すことはしない)。fixture の UART は `S.rx` / `S.tx`、NRST は `S.nrst`(口が 1 つなら素の `nrst` も、最後に firmware の label)。
     - rvswd の線の休ませ方(oep-spec oep-if-debug §3): `--chip`(またはアドレスの target)が CH32L103 なら idle_clock low を明示する。指定が無ければ probe が決め(設定 `channel.{}.rest`、無いか auto なら target_id の系統)、attach の応答の休ませ方を読む。L103 なのに low でない接続(設定で自動を切った probe や古い firmware)は、low を明示して attach し直す。
+
+### 4.13 ota(ネットワーク経路)
+
+```text
+ch32rv ota flash <FILE> --device <住所> [--format auto|elf|hex|bin|uf2] [--password <P>] [--host-port <PORT>]
+ch32rv ota list [--port <PORT>] [--wait <MS>]
+```
+
+走っているスケッチが、自分を置き換える像をネットワーク越しに受ける。方式は `--device` の住所で決まる(`--probe` は exit 2)。
+
+| 住所 | 方式 |
+|---|---|
+| `ch32rv-ota://<host>[:port]`、または `<host>[:port]` だけ | ArduinoCore-CH32RV の UDP 方式(`CHO1`)。UDP だけで、PC が進める |
+| `espota://<host>[:port]` | arduino-esp32 4.0.0 の `espota.py` と同じ方式。UDP で誘い、ボードが PC の TCP の口に繋いでくる |
+
+- port は省くと 3232。`<host>` は IP アドレスか名前(IPv4 を先に使う)。
+- 像は code flash の先頭(0x08000000)から始まるもの。ほかの番地から始まる像は exit 2。
+- `--password` か環境変数 `CH32RV_OTA_PASSWORD`(プロセスの一覧に出ない)。空文字は「無し」(IDE の recipe が空の欄をそのまま渡せるように)。求められたのに無い、または違えば exit 15。
+- UDP 方式は、書く前に HELLO で型番・空き・パスワードの有無を聞く。`--chip` と型番が合わなければ exit 23、空きに入らなければ exit 24。`--chip` が無ければ型番は照合しない。espota はボードの型番が分からないので、`--chip` は `chip-unchecked` の warning を出して照合しない。
+- **像がどのチップ向けかは、どちらの方式でも確かめられない。** 別のチップ向けの像も受け取られて起動しなくなり、戻すには debug probe か工場の bootloader が要る。
+- UDP 方式の送り方: DATA を 3 個先まで送り、欠けたら(後の個への返事が前の offset のまま、または 150 ms 無応答)そこから送り直す。DATA に 8 秒答えが無ければ exit 40(`transport-timeout`)。送り直した数は `resent`。最後の END の返事だけが来ないときは、入れ替わったかもしれないことを伝えて exit 40。
+- espota: PC の TCP の口は空いたもの。firewall のために決めたいときは `--host-port`。古い MD5 の認証(arduino-esp32 3.3.1 より前、arduino-pico)は話さない(exit 24)。
+- 失敗の exit code: 応答なし 10、パスワード 15、像の照合 30、フラッシュ・転送 40。失敗したボードは元のスケッチのまま動き続ける。
+- `flash --probe ch32rv-ota://…` / `espota://…` も同じに書く(IDE は選ばれた port をそのまま渡すため)。パスワードは環境変数だけ。
+- `ota list` は HELLO を全 IPv4 の口からブロードキャストし(サブネットのブロードキャストと 255.255.255.255)、答えたボードを出す。espota のボードは答えない。
 
 ## 5. 呼び出し例
 

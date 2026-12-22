@@ -1,6 +1,6 @@
 [package]
 name = "ch32rv-boot"
-description = "Custom bootloader clients (DFU, UF2, UART/RS-485, HID) for the ch32rv tool suite (a part of the ch32rv CLI; no API or semver promise)"
+description = "Custom bootloader clients (DFU, UF2, UART/RS-485, HID, network OTA) for the ch32rv tool suite (a part of the ch32rv CLI; no API or semver promise)"
 keywords = ["ch32", "riscv", "wch", "bootloader", "hid"]
 categories = ["embedded", "hardware-support"]
 readme = "README.md"
@@ -15,6 +15,11 @@ authors.workspace = true
 ch32rv-target = { workspace = true }
 ch32rv-usb = { workspace = true }
 hidapi = { workspace = true }
+hmac = { workspace = true }
+if-addrs = { workspace = true }
+md-5 = { workspace = true }
+pbkdf2 = { workspace = true }
+sha2 = { workspace = true }
 thiserror = { workspace = true }
 
 [lints]

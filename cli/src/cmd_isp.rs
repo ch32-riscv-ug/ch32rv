@@ -1478,11 +1478,13 @@ pub(crate) fn find_usb_device(sel: &str) -> Result<AppDevice, Miss> {
         (crate::cmd_iap::IAP_SCHEME, "boot iap flash"),
         (ISP_SCHEME, "isp"),
         (BOOTLOADER_SCHEME, "isp flash"),
+        (crate::cmd_ota::OTA_SCHEME, "ota flash"),
+        (crate::cmd_ota::ESPOTA_SCHEME, "ota flash"),
     ] {
         if sel.starts_with(scheme) {
             return Err(Miss::new(
                 ErrorKind::Usage,
-                format!("--device `{sel}` names a bootloader this command does not write"),
+                format!("--device `{sel}` names a write target this command does not write"),
                 Some(format!("`{what} --device {sel}` writes it")),
             ));
         }

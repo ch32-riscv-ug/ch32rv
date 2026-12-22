@@ -547,6 +547,26 @@ pub fn flash(cli: &Cli, args: &FlashArgs) -> ExitCode {
                 true,
             );
         }
+        if [crate::cmd_ota::OTA_SCHEME, crate::cmd_ota::ESPOTA_SCHEME]
+            .iter()
+            .any(|s| addr.starts_with(s))
+        {
+            if !cli.json {
+                println!(
+                    "{addr} is a sketch on the network, not a debug probe: writing through it (ota flash --device {addr})"
+                );
+            }
+            let password = std::env::var("CH32RV_OTA_PASSWORD").ok();
+            return crate::cmd_ota::flash(
+                cli,
+                "flash",
+                &args.file,
+                args.format,
+                addr,
+                password.as_deref(),
+                0,
+            );
+        }
         if addr.starts_with(crate::cmd_boot::HID_SCHEME) {
             if !cli.json {
                 println!(

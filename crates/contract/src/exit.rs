@@ -1,10 +1,10 @@
 //! en: Exit codes (docs/cli.ja.md §3.6) and error classification.
-//! 10-14 = entry device, 20-24 = target, 30-41 = transfer/verify, 50 = run confirmation,
+//! 10-15 = entry device, 20-24 = target, 30-41 = transfer/verify, 50 = run confirmation,
 //! 60-69 = `run` (the target's own outcome under HIL), 70-79 = the tool itself.
 //! New codes may only be added within the free numbers of each band.
 //!
 //! ja: exit code(docs/cli.ja.md §3.6)とエラー分類。
-//! 10-14 = 入口 device、20-24 = target、30-41 = 転送・検証、50 = 実行確認、60-69 = `run`(HIL での target
+//! 10-15 = 入口 device、20-24 = target、30-41 = 転送・検証、50 = 実行確認、60-69 = `run`(HIL での target
 //! 自身の結果)、70-79 = tool 自身。追加は各帯の空き番号のみ。
 
 /// Process exit code. The values are part of the contract (a change of one raises
@@ -27,6 +27,8 @@ pub enum ExitCode {
     DeviceBusy = 13,
     /// Device does not resolve to exactly one (fail-closed)
     DeviceAmbiguous = 14,
+    /// The entry device refused the password, or asks for one that was not given (OTA)
+    AuthFailed = 15,
     /// Target cannot be identified (no response / not in the DB)
     TargetUnidentified = 20,
     /// Target is protected (explicit unprotect required)
@@ -81,6 +83,8 @@ pub enum ErrorKind {
     DeviceFirmwareKnownBad,
     DeviceBusy,
     DeviceAmbiguous,
+    /// The device asks for a password: none was given, or it was refused.
+    AuthFailed,
     TargetNoResponse,
     TargetNotInDb,
     TargetProtected,
@@ -115,6 +119,7 @@ impl ErrorKind {
             ErrorKind::DeviceFirmwareKnownBad => "device-firmware-known-bad",
             ErrorKind::DeviceBusy => "device-busy",
             ErrorKind::DeviceAmbiguous => "device-ambiguous",
+            ErrorKind::AuthFailed => "auth-failed",
             ErrorKind::TargetNoResponse => "target-no-response",
             ErrorKind::TargetNotInDb => "target-not-in-db",
             ErrorKind::TargetProtected => "target-protected",
@@ -145,6 +150,7 @@ impl ErrorKind {
             }
             ErrorKind::DeviceBusy => ExitCode::DeviceBusy,
             ErrorKind::DeviceAmbiguous => ExitCode::DeviceAmbiguous,
+            ErrorKind::AuthFailed => ExitCode::AuthFailed,
             ErrorKind::TargetNoResponse | ErrorKind::TargetNotInDb => ExitCode::TargetUnidentified,
             ErrorKind::TargetProtected => ExitCode::TargetProtected,
             ErrorKind::AttachFailed => ExitCode::AttachFailed,
@@ -176,6 +182,7 @@ mod tests {
         ErrorKind::DeviceFirmwareKnownBad,
         ErrorKind::DeviceBusy,
         ErrorKind::DeviceAmbiguous,
+        ErrorKind::AuthFailed,
         ErrorKind::TargetNoResponse,
         ErrorKind::TargetNotInDb,
         ErrorKind::TargetProtected,
@@ -205,6 +212,7 @@ mod tests {
         assert_eq!(ExitCode::DeviceFirmware.code(), 12);
         assert_eq!(ExitCode::DeviceBusy.code(), 13);
         assert_eq!(ExitCode::DeviceAmbiguous.code(), 14);
+        assert_eq!(ExitCode::AuthFailed.code(), 15);
         assert_eq!(ExitCode::TargetUnidentified.code(), 20);
         assert_eq!(ExitCode::TargetProtected.code(), 21);
         assert_eq!(ExitCode::AttachFailed.code(), 22);
@@ -225,7 +233,7 @@ mod tests {
     #[test]
     fn every_kind_maps_into_the_documented_band() {
         const VALID: &[u8] = &[
-            2, 10, 11, 12, 13, 14, 20, 21, 22, 23, 24, 30, 40, 41, 50, 60, 61, 62, 70, 71,
+            2, 10, 11, 12, 13, 14, 15, 20, 21, 22, 23, 24, 30, 40, 41, 50, 60, 61, 62, 70, 71,
         ];
         for &k in ALL_KINDS {
             assert!(

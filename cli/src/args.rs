@@ -146,6 +146,9 @@ pub enum Command {
     /// Custom bootloader route
     #[command(subcommand)]
     Boot(BootCmd),
+    /// Network route: upload to a sketch that takes its own replacement (OTA)
+    #[command(subcommand)]
+    Ota(OtaCmd),
     /// Diagnose the environment and suggest next steps
     Doctor(DoctorArgs),
     /// Capability matrix: probe x firmware x target x operation
@@ -721,6 +724,39 @@ pub enum BootCmd {
     /// WeAct's logic analyzer (1a86:5537) or its USB-UART + DAP (1a86:5540), or found already up
     #[command(subcommand)]
     Iap(IapBootCmd),
+}
+
+#[derive(Subcommand)]
+pub enum OtaCmd {
+    /// Send an image to a running sketch, which checks it and restarts into it
+    Flash {
+        /// The whole code flash image, from 0x08000000
+        file: PathBuf,
+        #[arg(long, value_enum, default_value = "auto")]
+        format: ImageFormat,
+        /// The board: ch32rv-ota://<host>[:port] as the IDE names it (ArduinoCore-CH32RV's UDP
+        /// upload; a bare <host>[:port] is this one) | espota://<host>[:port] (arduino-esp32's
+        /// espota.py protocol). The port is 3232 when left out
+        #[arg(long, value_name = "ADDRESS")]
+        device: String,
+        /// The sketch's upload password (empty: none). CH32RV_OTA_PASSWORD keeps it out of the
+        /// process list
+        #[arg(long, env = "CH32RV_OTA_PASSWORD", hide_env_values = true)]
+        password: Option<String>,
+        /// espota: the TCP port of this host the board connects to (0: any free one), for a
+        /// firewall that opens only one
+        #[arg(long, value_name = "PORT", default_value_t = 0)]
+        host_port: u16,
+    },
+    /// Find the boards that take the UDP upload (a broadcast out of every interface)
+    List {
+        /// The UDP port the sketches listen on
+        #[arg(long, default_value_t = 3232)]
+        port: u16,
+        /// Milliseconds to wait for the answers
+        #[arg(long, value_name = "MS", default_value_t = 1000)]
+        wait: u64,
+    },
 }
 
 #[derive(Subcommand)]

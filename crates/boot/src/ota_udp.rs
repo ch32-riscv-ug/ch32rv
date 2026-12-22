@@ -1,0 +1,631 @@
+//! en: ArduinoCore-CH32RV's UDP upload ("CHO1"): the running sketch takes an image into the free
+//! part of its flash, checks it and restarts into it. The host drives; every request is answered,
+//! and one that got no answer is sent again. Little endian, one UDP socket for a whole upload.
+//!
+//! ```text
+//! request "CHO1" op tag ...          answer "CHO1" op|0x80 tag status ...
+//! 0 HELLO                            capacity u32, flags u8 (1: password), name\0, series/part\0
+//! 1 BEGIN size crc32 sha256 [mac]    NEED_AUTH nonce[32], or OK next-offset u32
+//! 2 DATA  offset u32, 1..1024 bytes  OK next-offset u32
+//! 3 END                              OK: restarts about 300 ms later
+//! ```
+//!
+//! ja: ArduinoCore-CH32RV の UDP 方式の書き込み。走っているスケッチが空きフラッシュに像を受け、
+//! 確かめてから再起動で入れ替える。PC が進め、返事の無い要求は送り直す。
+
+use std::io;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
+use std::time::{Duration, Instant};
+
+use hmac::{Hmac, KeyInit, Mac};
+use sha2::{Digest, Sha256};
+use thiserror::Error;
+
+pub const DEFAULT_PORT: u16 = 3232;
+/// The most image bytes one DATA carries.
+pub const CHUNK: usize = 1024;
+/// DATA requests in flight.
+const WINDOW: usize = 3;
+const MAGIC: &[u8; 4] = b"CHO1";
+const HELLO: u8 = 0;
+const BEGIN: u8 = 1;
+const DATA: u8 = 2;
+const END: u8 = 3;
+
+/// How long DATA may go unanswered in all before the upload is given up.
+const DATA_SILENCE: Duration = Duration::from_secs(8);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Status {
+    Ok,
+    NeedAuth,
+    Denied,
+    Bad,
+    Flash,
+    Other(u8),
+}
+
+impl From<u8> for Status {
+    fn from(v: u8) -> Self {
+        match v {
+            0 => Self::Ok,
+            1 => Self::NeedAuth,
+            2 => Self::Denied,
+            3 => Self::Bad,
+            4 => Self::Flash,
+            n => Self::Other(n),
+        }
+    }
+}
+
+#[derive(Debug, Error)]
+#[non_exhaustive]
+pub enum OtaError {
+    #[error("network: {0}")]
+    Io(#[from] io::Error),
+    /// Nothing answered HELLO.
+    #[error("no answer from {0}")]
+    NoBoard(SocketAddr),
+    /// The answers stopped after the upload had begun.
+    #[error("the board stopped answering ({0})")]
+    Silent(&'static str),
+    /// Every byte was taken, and the answer to END never came: it may have been installed.
+    #[error("the board took the whole image but did not confirm it")]
+    Unconfirmed,
+    #[error("the board asks for a password")]
+    NeedPassword,
+    #[error("the board refused the password")]
+    WrongPassword,
+    /// END found the image other than BEGIN said.
+    #[error("the board's check of the image failed")]
+    BadImage,
+    #[error("the board could not erase or write its flash ({0})")]
+    Flash(&'static str),
+    #[error("the board refused the request ({step}: {status:?})")]
+    Refused { step: &'static str, status: Status },
+}
+
+/// What HELLO says of a board.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Board {
+    pub addr: SocketAddr,
+    /// The largest image it can take now.
+    pub capacity: u32,
+    pub password: bool,
+    pub name: String,
+    /// `CH32V407` of `CH32V407/CH32V407WEU6`.
+    pub series: String,
+    /// `CH32V407WEU6`.
+    pub part: String,
+}
+
+/// CRC-32/MPEG-2 (the core's `ch32rv_crc32()`; not zlib's).
+pub fn crc32(data: &[u8]) -> u32 {
+    data.iter().fold(0xffff_ffff, |c, b| {
+        (0..8).fold(c ^ (u32::from(*b) << 24), |c, _| {
+            if c >> 31 != 0 {
+                (c << 1) ^ 0x04c1_1db7
+            } else {
+                c << 1
+            }
+        })
+    })
+}
+
+fn packet(op: u8, tag: u8, body: &[&[u8]]) -> Vec<u8> {
+    let mut p = MAGIC.to_vec();
+    p.extend([op, tag]);
+    for b in body {
+        p.extend_from_slice(b);
+    }
+    p
+}
+
+/// An answer to `op`: its tag, status and what follows.
+fn answer(p: &[u8], op: u8) -> Option<(u8, Status, &[u8])> {
+    let rest = p.strip_prefix(MAGIC)?;
+    match rest {
+        [o, tag, status, body @ ..] if *o == op | 0x80 => Some((*tag, (*status).into(), body)),
+        _ => None,
+    }
+}
+
+fn offset(body: &[u8]) -> Option<usize> {
+    let b: [u8; 4] = body.get(..4)?.try_into().ok()?;
+    Some(u32::from_le_bytes(b) as usize)
+}
+
+fn parse_hello(addr: SocketAddr, body: &[u8]) -> Option<Board> {
+    let capacity = offset(body)? as u32;
+    let flags = *body.get(4)?;
+    let mut text = body
+        .get(5..)?
+        .split(|b| *b == 0)
+        // What a board says of itself goes to a terminal: no control characters.
+        .map(|t| {
+            String::from_utf8_lossy(t)
+                .chars()
+                .filter(|c| !c.is_control())
+                .collect::<String>()
+        });
+    let name = text.next()?;
+    let chip = text.next().unwrap_or_default();
+    let (series, part) = chip.split_once('/').unwrap_or((&chip, ""));
+    Some(Board {
+        addr,
+        capacity,
+        password: flags & 1 != 0,
+        name,
+        series: series.to_owned(),
+        part: part.to_owned(),
+    })
+}
+
+/// en: Broadcast HELLO out of every IPv4 interface (to its subnet's broadcast address and to
+/// 255.255.255.255, twice) and gather the boards that answer within `wait`. No network is an
+/// empty list. `to` names one place instead (a test's responder).
+/// ja: 全 IPv4 の口から HELLO をブロードキャストし、`wait` の間に答えたボードを集める。
+pub fn find(port: u16, to: Option<SocketAddr>, wait: Duration) -> Vec<Board> {
+    let mut socks: Vec<(UdpSocket, Vec<SocketAddr>)> = Vec::new();
+    let mut open = |from: Ipv4Addr, to: Vec<SocketAddr>| {
+        if let Ok(s) = UdpSocket::bind((from, 0))
+            && s.set_broadcast(true).is_ok()
+            && s.set_nonblocking(true).is_ok()
+        {
+            socks.push((s, to));
+        }
+    };
+    if let Some(to) = to {
+        open(Ipv4Addr::UNSPECIFIED, vec![to]);
+    } else {
+        for i in if_addrs::get_if_addrs().unwrap_or_default() {
+            if let if_addrs::IfAddr::V4(a) = &i.addr
+                && !a.ip.is_loopback()
+                && let Some(b) = a.broadcast
+            {
+                open(
+                    a.ip,
+                    vec![(b, port).into(), (Ipv4Addr::BROADCAST, port).into()],
+                );
+            }
+        }
+    }
+    let mut found: Vec<Board> = Vec::new();
+    if socks.is_empty() {
+        return found;
+    }
+    let start = Instant::now();
+    let mut sent = 0;
+    let mut buf = [0u8; 256];
+    while start.elapsed() < wait {
+        if sent < 2 && start.elapsed() >= wait * sent / 3 {
+            sent += 1;
+            for (s, to) in &socks {
+                for t in to {
+                    let _ = s.send_to(&packet(HELLO, sent as u8, &[]), t);
+                }
+            }
+        }
+        for (s, _) in &socks {
+            // A bounded number: a flood does not hold the listing past `wait`.
+            for _ in 0..64 {
+                let Ok((n, from)) = s.recv_from(&mut buf) else {
+                    break;
+                };
+                if let Some((_, Status::Ok, body)) = answer(&buf[..n], HELLO)
+                    && let Some(b) = parse_hello(from, body)
+                    && !found.iter().any(|f| f.addr == from)
+                {
+                    found.push(b);
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    found.sort_by_key(|b| b.addr);
+    found
+}
+
+/// One board, on the one socket the board knows the upload by.
+pub struct Client {
+    sock: UdpSocket,
+    addr: SocketAddr,
+    tag: u8,
+    resent: u32,
+}
+
+impl Client {
+    pub fn open(addr: SocketAddr) -> Result<Self, OtaError> {
+        let any: IpAddr = if addr.is_ipv4() {
+            Ipv4Addr::UNSPECIFIED.into()
+        } else {
+            std::net::Ipv6Addr::UNSPECIFIED.into()
+        };
+        let sock = UdpSocket::bind((any, 0))?;
+        sock.connect(addr)?;
+        Ok(Self {
+            sock,
+            addr,
+            tag: 0,
+            resent: 0,
+        })
+    }
+
+    /// Requests sent again so far.
+    pub fn resent(&self) -> u32 {
+        self.resent
+    }
+
+    /// The next answer to `op` (with `tag`, if given) within `wait`. A network error (the port
+    /// closed, the board restarting) is no answer.
+    fn receive(&self, op: u8, tag: Option<u8>, wait: Duration) -> Option<(u8, Status, Vec<u8>)> {
+        let deadline = Instant::now() + wait;
+        let mut buf = [0u8; 256];
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() || self.sock.set_read_timeout(Some(left)).is_err() {
+                return None;
+            }
+            match self.sock.recv(&mut buf) {
+                Ok(n) => {
+                    if let Some((t, status, body)) = answer(&buf[..n], op)
+                        && tag.is_none_or(|want| want == t)
+                    {
+                        return Some((t, status, body.to_vec()));
+                    }
+                }
+                Err(_) => std::thread::sleep(left.min(Duration::from_millis(5))),
+            }
+        }
+    }
+
+    /// Send one request until it is answered.
+    fn ask(
+        &mut self,
+        op: u8,
+        body: &[&[u8]],
+        every: Duration,
+        tries: u32,
+    ) -> Option<(Status, Vec<u8>)> {
+        self.tag = self.tag.wrapping_add(1);
+        let p = packet(op, self.tag, body);
+        for i in 0..tries {
+            self.resent += u32::from(i > 0);
+            let _ = self.sock.send(&p);
+            if let Some((_, status, body)) = self.receive(op, Some(self.tag), every) {
+                return Some((status, body));
+            }
+        }
+        None
+    }
+
+    pub fn hello(&mut self) -> Result<Board, OtaError> {
+        let (status, body) = self
+            .ask(HELLO, &[], Duration::from_millis(300), 10)
+            .ok_or(OtaError::NoBoard(self.addr))?;
+        parse_hello(self.addr, &body)
+            .filter(|_| status == Status::Ok)
+            .ok_or(OtaError::Refused {
+                step: "HELLO",
+                status,
+            })
+    }
+
+    /// en: Send `image` and have the board restart into it. `progress` gets the bytes taken.
+    /// ja: 像を送り、ボードを新しい像で再起動させる。
+    pub fn upload(
+        &mut self,
+        image: &[u8],
+        password: Option<&str>,
+        progress: &mut dyn FnMut(usize),
+    ) -> Result<(), OtaError> {
+        let mut head = [0u8; 40];
+        head[..4].copy_from_slice(&(image.len() as u32).to_le_bytes());
+        head[4..8].copy_from_slice(&crc32(image).to_le_bytes());
+        head[8..].copy_from_slice(&Sha256::digest(image));
+        let slow = Duration::from_millis(300);
+        let mut r = self.ask(BEGIN, &[&head], slow, 20);
+        if let Some((Status::NeedAuth, nonce)) = &r {
+            let password = password.ok_or(OtaError::NeedPassword)?;
+            let mac = begin_mac(password, nonce.get(..32).unwrap_or(nonce), &head);
+            r = self.ask(BEGIN, &[&head, &mac], slow, 20);
+        }
+        let (status, body) = r.ok_or(OtaError::Silent("BEGIN"))?;
+        match status {
+            Status::Ok => {}
+            Status::NeedAuth | Status::Denied => return Err(OtaError::WrongPassword),
+            Status::Flash => return Err(OtaError::Flash("BEGIN")),
+            status => {
+                return Err(OtaError::Refused {
+                    step: "BEGIN",
+                    status,
+                });
+            }
+        }
+        self.data(image, offset(&body).unwrap_or(0), progress)?;
+        // The board answers END again only until it restarts, 300 ms after the first one.
+        match self.ask(END, &[], Duration::from_millis(80), 25) {
+            None => Err(OtaError::Unconfirmed),
+            Some((Status::Ok, _)) => Ok(()),
+            Some((Status::Bad, _)) => Err(OtaError::BadImage),
+            Some((Status::Flash, _)) => Err(OtaError::Flash("END")),
+            Some((status, _)) => Err(OtaError::Refused {
+                step: "END",
+                status,
+            }),
+        }
+    }
+
+    /// en: DATA with [`WINDOW`] requests in flight. The board writes only the piece that is next
+    /// and answers every one with the offset it wants: an answer to a later piece that still wants
+    /// an earlier one tells of a loss at once, a silence tells of it later; either way, go back.
+    /// ja: 窓つきの DATA。ボードは次の 1 個だけ書き、いつも欲しい offset を返す。後の個への返事が
+    /// 前の offset のままなら、その場で欠落と分かる。
+    fn data(
+        &mut self,
+        image: &[u8],
+        begun: usize,
+        progress: &mut dyn FnMut(usize),
+    ) -> Result<(), OtaError> {
+        let mut acked = begun.min(image.len());
+        let mut sent = acked;
+        let mut heard = Instant::now();
+        let mut wait = Duration::from_millis(150);
+        // The requests sent since the last going back: tag and offset.
+        let mut flying: Vec<(u8, usize)> = Vec::new();
+        while acked < image.len() {
+            while sent < image.len() && sent < acked + WINDOW * CHUNK {
+                let piece = &image[sent..image.len().min(sent + CHUNK)];
+                self.tag = self.tag.wrapping_add(1);
+                let p = packet(DATA, self.tag, &[&(sent as u32).to_le_bytes(), piece]);
+                let _ = self.sock.send(&p);
+                flying.push((self.tag, sent));
+                sent += piece.len();
+            }
+            match self.receive(DATA, None, wait) {
+                None => {
+                    if heard.elapsed() > DATA_SILENCE {
+                        return Err(OtaError::Silent("DATA"));
+                    }
+                    self.resent += 1;
+                    wait = (wait * 2).min(Duration::from_millis(600));
+                    sent = acked;
+                    flying.clear();
+                }
+                Some((tag, Status::Ok, body)) => {
+                    heard = Instant::now();
+                    wait = Duration::from_millis(150);
+                    let next = offset(&body).unwrap_or(0).min(image.len());
+                    if next > acked {
+                        acked = next;
+                        sent = sent.max(acked);
+                        flying.retain(|(_, at)| *at >= acked);
+                        progress(acked);
+                    } else if flying.iter().any(|(t, at)| *t == tag && *at > acked) {
+                        self.resent += 1;
+                        sent = acked;
+                        flying.clear();
+                    }
+                }
+                Some((_, Status::Flash, _)) => return Err(OtaError::Flash("DATA")),
+                Some((_, status, _)) => {
+                    return Err(OtaError::Refused {
+                        step: "DATA",
+                        status,
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// HMAC-SHA256(password, nonce | size | crc32 | sha256).
+fn begin_mac(password: &str, nonce: &[u8], head: &[u8; 40]) -> [u8; 32] {
+    // An HMAC key of any length is taken: `new_from_slice` cannot fail.
+    let Ok(mut m) = Hmac::<Sha256>::new_from_slice(password.as_bytes()) else {
+        return [0; 32];
+    };
+    m.update(nonce);
+    m.update(head);
+    m.finalize().into_bytes().into()
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    #[test]
+    fn crc32_is_mpeg2() {
+        assert_eq!(crc32(b"123456789"), 0x0376_e6e7);
+    }
+
+    #[test]
+    fn hello_text() {
+        let a: SocketAddr = "192.0.2.1:3232".parse().unwrap();
+        let b = parse_hello(
+            a,
+            b"\x00\x00\x02\x00\x01my\x1bboard\0CH32V407/CH32V407WEU6\0",
+        )
+        .unwrap();
+        assert_eq!((b.capacity, b.password), (0x20000, true));
+        assert_eq!(b.name, "myboard");
+        assert_eq!(
+            (b.series.as_str(), b.part.as_str()),
+            ("CH32V407", "CH32V407WEU6")
+        );
+        assert!(parse_hello(a, b"\x00\x00").is_none());
+    }
+
+    #[derive(Clone, Copy, Default)]
+    struct Fake {
+        password: Option<&'static str>,
+        /// Every n-th packet is lost, each way.
+        lose: usize,
+        corrupt: bool,
+        mute_end: bool,
+    }
+
+    /// The receiver of the core's prototype (OtaUdp.cpp), as far as an upload sees it. Sends the
+    /// image it installed.
+    fn board(f: Fake) -> (SocketAddr, mpsc::Receiver<Vec<u8>>) {
+        let s = UdpSocket::bind("127.0.0.1:0").unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(12))).unwrap();
+        let addr = s.local_addr().unwrap();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let nonce = [7u8; 32];
+            let (mut head, mut got, mut asked, mut done) = ([0u8; 40], Vec::new(), false, false);
+            let mut open = false;
+            let mut n = 0usize;
+            let mut buf = [0u8; 2048];
+            while let Ok((l, from)) = s.recv_from(&mut buf) {
+                n += 1;
+                if f.lose != 0 && n.is_multiple_of(f.lose) {
+                    continue;
+                }
+                let (op, tag, p) = (buf[4], buf[5], &buf[6..l]);
+                let next = |g: &Vec<u8>| (g.len() as u32).to_le_bytes().to_vec();
+                let (status, body) = match op {
+                    HELLO => (
+                        0,
+                        [
+                            &100_000u32.to_le_bytes()[..],
+                            &[u8::from(f.password.is_some())],
+                            b"t\0CH32V407/CH32V407WEU6\0",
+                        ]
+                        .concat(),
+                    ),
+                    BEGIN if open && p[..8] == head[..8] => (0, next(&got)),
+                    BEGIN => {
+                        let ok = match f.password {
+                            None => 0,
+                            Some(_) if p.len() < 72 => 1,
+                            Some(pw) => {
+                                let h: [u8; 40] = p[..40].try_into().unwrap();
+                                let good = asked && p[40..72] == begin_mac(pw, &nonce, &h);
+                                asked = false;
+                                if good { 0 } else { 2 }
+                            }
+                        };
+                        match ok {
+                            0 => {
+                                head = p[..40].try_into().unwrap();
+                                got.clear();
+                                open = true;
+                                (0, next(&got))
+                            }
+                            1 => {
+                                asked = true;
+                                (1, nonce.to_vec())
+                            }
+                            x => (x, vec![]),
+                        }
+                    }
+                    DATA => {
+                        if offset(p) == Some(got.len()) && !done {
+                            got.extend_from_slice(&p[4..]);
+                        }
+                        (0, next(&got))
+                    }
+                    END if f.mute_end => continue,
+                    END => {
+                        if f.corrupt {
+                            got[0] ^= 1;
+                        }
+                        let good = crc32(&got).to_le_bytes() == head[4..8];
+                        if good && !done {
+                            tx.send(got.clone()).unwrap();
+                        }
+                        done |= good;
+                        (if good { 0 } else { 3 }, vec![])
+                    }
+                    _ => (3, vec![]),
+                };
+                n += 1;
+                if f.lose != 0 && n.is_multiple_of(f.lose) {
+                    continue;
+                }
+                s.send_to(&packet(op | 0x80, tag, &[&[status], &body]), from)
+                    .unwrap();
+            }
+        });
+        (addr, rx)
+    }
+
+    fn image() -> Vec<u8> {
+        (0..43_512u32).map(|i| (i * 7 / 3) as u8).collect()
+    }
+
+    fn run(f: Fake, password: Option<&str>) -> (Result<(), OtaError>, Option<Vec<u8>>) {
+        let (addr, rx) = board(f);
+        let mut c = Client::open(addr).unwrap();
+        let mut last = 0;
+        let r = c.upload(&image(), password, &mut |n| {
+            assert!(n > last);
+            last = n;
+        });
+        let got = rx.recv_timeout(Duration::from_millis(200)).ok();
+        if r.is_ok() {
+            assert_eq!(last, image().len());
+        }
+        (r, got)
+    }
+
+    #[test]
+    fn uploads() {
+        for (lose, password) in [
+            (0, None),
+            (7, None),
+            (0, Some("secret")),
+            (7, Some("secret")),
+        ] {
+            let f = Fake {
+                lose,
+                password,
+                ..Default::default()
+            };
+            let (r, got) = run(f, password);
+            r.unwrap();
+            assert_eq!(got.unwrap(), image());
+        }
+    }
+
+    #[test]
+    fn refusals() {
+        let locked = Fake {
+            password: Some("secret"),
+            ..Default::default()
+        };
+        assert!(matches!(run(locked, None).0, Err(OtaError::NeedPassword)));
+        assert!(matches!(
+            run(locked, Some("nope")).0,
+            Err(OtaError::WrongPassword)
+        ));
+        let corrupt = Fake {
+            corrupt: true,
+            ..Default::default()
+        };
+        assert!(matches!(run(corrupt, None).0, Err(OtaError::BadImage)));
+        let mute = Fake {
+            mute_end: true,
+            ..Default::default()
+        };
+        assert!(matches!(run(mute, None).0, Err(OtaError::Unconfirmed)));
+    }
+
+    #[test]
+    fn finds_a_board() {
+        let (addr, _rx) = board(Fake {
+            password: Some("x"),
+            ..Default::default()
+        });
+        let found = find(DEFAULT_PORT, Some(addr), Duration::from_millis(200));
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].part, "CH32V407WEU6");
+        assert!(found[0].password);
+        assert_eq!(Client::open(addr).unwrap().hello().unwrap(), found[0]);
+    }
+}

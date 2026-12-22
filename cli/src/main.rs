@@ -24,6 +24,7 @@ mod cmd_gdb;
 mod cmd_iap;
 mod cmd_isp;
 mod cmd_monitor;
+mod cmd_ota;
 mod cmd_probe;
 mod cmd_recover;
 mod cmd_run;
@@ -174,6 +175,7 @@ fn run_command(cli: &Cli) -> std::process::ExitCode {
                 | Command::Boot(BootCmd::Hid(HidBootCmd::Flash { .. }))
                 | Command::Boot(BootCmd::Dfu(DfuCmd::Flash { .. }))
                 | Command::Boot(BootCmd::Iap(IapBootCmd::Flash { .. }))
+                | Command::Ota(OtaCmd::Flash { .. })
         )
     {
         let name = canonical_name(&cli.command);
@@ -183,17 +185,15 @@ fn run_command(cli: &Cli) -> std::process::ExitCode {
             ch32rv_contract::ErrorKind::Usage,
             format!("`{name}` does not support --dry-run yet; nothing was done"),
             Some(
-                "--dry-run works with `probe firmware update`, `boot hid flash`, `boot dfu flash` and `boot iap flash`",
+                "--dry-run works with `probe firmware update`, `boot hid flash`, `boot dfu flash`, `boot iap flash` and `ota flash`",
             ),
         );
     }
-    // en: `--probe` names a debug probe; `boot dfu` / `boot hid` write through none, and take the
+    // en: `--probe` names a debug probe; `boot` / `ota` write through none, and take the
     // device they write with `--device` (`CH32RV_PROBE` is not a mistake here: it names the
     // probe of the other commands). `isp --app-device` is now `isp --device`.
     // ja: `--probe` は debug probe だけ。boot は書く device を `--device` で受ける。
-    if let Command::Boot(_) = &cli.command
-        && cli.probe_on_command_line
-    {
+    if matches!(cli.command, Command::Boot(_) | Command::Ota(_)) && cli.probe_on_command_line {
         let name = canonical_name(&cli.command);
         let addr = cli.probe.as_deref().unwrap_or("<address>");
         return cmd_probe::fail(
@@ -431,6 +431,22 @@ fn run_command(cli: &Cli) -> std::process::ExitCode {
         Command::Boot(BootCmd::Iap(IapBootCmd::Reboot { device, wait })) => {
             cmd_iap::iap_reboot(cli, device.as_deref(), *wait)
         }
+        Command::Ota(OtaCmd::Flash {
+            file,
+            format,
+            device,
+            password,
+            host_port,
+        }) => cmd_ota::flash(
+            cli,
+            "ota.flash",
+            file,
+            *format,
+            device,
+            password.as_deref(),
+            *host_port,
+        ),
+        Command::Ota(OtaCmd::List { port, wait }) => cmd_ota::list(cli, *port, *wait),
         Command::Isp(a) => cmd_isp::isp(cli, a),
         Command::Complete(a) => cmd_complete(a.shell),
     }
@@ -629,6 +645,10 @@ pub(crate) fn canonical_name(cmd: &Command) -> &'static str {
             BootCmd::Iap(IapBootCmd::Flash { .. }) => "boot.iap.flash",
             BootCmd::Iap(IapBootCmd::Select { .. }) => "boot.iap.select",
             BootCmd::Iap(IapBootCmd::Reboot { .. }) => "boot.iap.reboot",
+        },
+        Command::Ota(o) => match o {
+            OtaCmd::Flash { .. } => "ota.flash",
+            OtaCmd::List { .. } => "ota.list",
         },
         Command::Db(d) => match d {
             DbCmd::List { .. } => "db.list",

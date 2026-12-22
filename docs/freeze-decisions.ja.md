@@ -21,6 +21,7 @@
 - topology は `<bus>-<ports>` だけ。port chain の取れない OS では位置が device address(`<bus>-addrN`、挿し直しで変わる)になるので、discovery と住所には出さない(その device は `--probe` で指定する)。
 - `oep://<probe>[/<port>[/<target>]]`: `<probe>` は describe の unit_id で、USB の probe は USB の serial number = unit_id。serial の無い device(UART bridge)だけ位置で出す。`<port>` は probe の label `S.N` の `S`(英字で始まる英字・数字・`-` の 1〜16 文字)。文字は仕様で絞られているので encode はしない。書き方の全体は cli.ja.md §3.4。
 - OEP の probe の見分けは、プロジェクトの USB ID 1209:4F45(pid.codes で取得。iProduct では判定しない)。vendor bulk の interface は class 0xFF・subclass 0x4F・protocol 0x45、HID は usage page 0xFF4F・usage 0x45 で見分ける。
+- ネットワークのボード: `ch32rv-ota://<ip>[:port]`(protocol `ch32rv-ota`。ArduinoCore-CH32RV の UDP 方式。discovery が出す)と `espota://<host>[:port]`(espota 方式。`--device` / `--probe` で受けるだけで、discovery は出さない)。方式は住所で決まる。素の IP を住所にしないのは、mDNS の discovery が同じボードを同じ IP で出しても見分けられるように。port は 3232 なら省く。
 - 待つポート: `ch32rv-bootloader://WAIT_FOR_BOOT`(protocol `ch32rv-bootloader`、label "USB bootloader (waits for BOOT)")。discovery は、何もつながっていなくてもいつも出す。書き込むときにだけ現れるボードのブートローダーを、書き込みを押してから待つための住所で、`://` の後ろは個体でなく `WAIT_FOR_BOOT`(大小を問わない。ほかの語は exit 2)。どのブートローダー(工場の USB ISP か HID)かは、口と `--chip` で ch32rv が決める: `isp flash` は、USB の周辺を持つチップなら工場の USB ISP を、持たないチップならソフトウェア USB の HID ブートローダー(V003 の UIAPduino、V006 の rv003usb など)を待つ(HID の経路はチップを確かめない。2026-12-09 に ArduinoCore-CH32RV と合意。それまでは platform の道具で決め、HID のボードは boards.txt で `boot hid flash` に替え、`isp flash` は USB の無いチップを exit 24 で断っていた)。debug probe は候補にしない。ArduinoCore-CH32RV と合意(2026-11-10)。名前は、「auto」(1 台しか無いとそこに書くと読める)、「any」(住所はいつも全部を書く、の決まり)、経路ごとに 2 つ(一般の利用者は ISP と HID の違いを知らない)を避けて決めた。
 - monitor の `--port` はシリアルの口のパスだけで、どの Link かは `--probe` で選ぶ。
 
@@ -62,7 +63,7 @@ process の exit は tool のコードだけ。target の exit code を process 
 ## 7. JSON の契約
 
 - 契約の版は `CONTRACT_VERSION`。code・両 schema・README・cli.ja.md の例はこの値に揃える。
-- `flash` の結果は経路によらず `result.flash` の 1 つの形: `bytes`、`family`、`programmer`(`stub` / `controller` / `loader` / `oep-loader` / `hid` / `isp` / `dfu` / `weact-iap`)、`verified`(bool。検証しなかったら null)、`running`(bool / null)、`skipped`、`scope`、経路が持つもの(`pages`、`rewritten`、`chip_id`、`seconds` など)。形は `docs/contract/commands.schema.json` の `flash_result`。
+- `flash` の結果は経路によらず `result.flash` の 1 つの形: `bytes`、`family`、`programmer`(`stub` / `controller` / `loader` / `oep-loader` / `hid` / `isp` / `dfu` / `weact-iap` / `ota-udp` / `espota`)、`verified`(bool。検証しなかったら null)、`running`(bool / null)、`skipped`、`scope`、経路が持つもの(`pages`、`rewritten`、`chip_id`、`seconds` など)。形は `docs/contract/commands.schema.json` の `flash_result`。
 - 検証の結果は、どのコマンドでも `verified`(bool)。
 - 再試行は `retry` の event で出す(結果の field には持たない)。
 - firmware の版は、どこでも `"<major>.<minor>"` を 0 埋めしない形(例 "2.9"、"2.10")。
