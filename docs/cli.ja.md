@@ -107,6 +107,13 @@ ch32rv
 | `--dry-run` | | off | device を開かず計画のみ表示。対応は `probe firmware update`(image の版・USB id・frame 数を出して終了)、`boot hid flash`、`boot dfu flash`(書く byte 数と block 0 の番地)、`boot iap flash`、`ota flash`(`ch32rv-ota://` は HELLO だけ送り、型番・空き・パスワードの有無まで確かめる。`espota://` には何も送らない)だけ。**ほかのコマンドは device に触れる前に exit 2(usage)で断る** |
 | `-v` / `-q` | 重ね掛け | | 冗長度 |
 
+**像の対象**: ELF に `.ch32rv.info`(読み込まれない section。`名前=値` の行。ArduinoCore-CH32RV が入れる)があり、その `chip=<系列>/<型番>`(型番を選ばないボードは `<系列>/ANY`)で対象を名乗っていれば、像を書くコマンド(`flash`・`run`・`isp flash`・`boot hid|dfu|iap flash`・`ota flash`・`recover --image`)は書く前に照合し、合わなければ exit 23。
+
+- `--chip` があるとき: device を開く前に、像と `--chip` を family で比べる。実物は従来どおり `--chip` と照合する。
+- `--chip` が無いとき(`auto` も): 実物の chip id と、`--chip` と同じ規則で比べる(型番は device id、`ANY` と DB に無い型番は系列の family で)。UDP の OTA は HELLO の `系列/型番` と比べる(どちらかが `ANY` なら系列で)。
+- 実物が何かを知らせない経路(`boot dfu`・`boot iap`・espota)では、像と `--chip` の比較だけ。
+- `.bin`・`.hex`・`.uf2` と、section の無い ELF は対象を名乗らないので、照合しない。承知の上で書くときの抜け道でもある。系列も DB に無い ELF は `image-chip-unknown` の warning だけ。
+
 ### 3.2 環境変数
 
 | 変数 | 対応 flag |
@@ -834,8 +841,8 @@ ch32rv ota list [--port <PORT>] [--wait <MS>]
 - port は省くと 3232。`<host>` は IP アドレスか名前(IPv4 を先に使う)。
 - 像は code flash の先頭(0x08000000)から始まるもの。ほかの番地から始まる像は exit 2。
 - `--password` か環境変数 `CH32RV_OTA_PASSWORD`(プロセスの一覧に出ない)。空文字は「無し」(IDE の recipe が空の欄をそのまま渡せるように)。求められたのに無い、または違えば exit 15。
-- UDP 方式は、書く前に HELLO で型番・空き・パスワードの有無を聞く。`--chip` と型番が合わなければ exit 23、空きに入らなければ exit 24。`--chip` が無ければ型番は照合しない。espota はボードの型番が分からないので、`--chip` は `chip-unchecked` の warning を出して照合しない。
-- **像がどのチップ向けかは、どちらの方式でも確かめられない。** 別のチップ向けの像も受け取られて起動しなくなり、戻すには debug probe か工場の bootloader が要る。
+- UDP 方式は、書く前に HELLO で型番・空き・パスワードの有無を聞く。`--chip` と型番が合わなければ exit 23、空きに入らなければ exit 24。`--chip` が無ければ、像の ELF が名乗る対象(§3.1「像の対象」)と照合する(合わなければ exit 23)。どちらも無ければ(`.bin` など)`image-chip-unknown` の warning を出して書く。espota はボードの型番が分からないので、`chip-unchecked` の warning(像の対象が分かればそれも)を出して、ボードとは照合しない。
+- **ボードの側は、像がどのチップ向けかを確かめない。** 別のチップ向けの像も受け取られて起動しなくなり、戻すには debug probe か工場の bootloader が要る。通常は ELF を渡す(送るのは書く部分だけで、`.bin` と同じ量)。
 - UDP 方式の送り方: DATA を 3 個先まで送り、欠けたら(後の個への返事が前の offset のまま、または 150 ms 無応答)そこから送り直す。欠けた後は 1 個ずつに落とし、4 個通るごとに窓を 1 つ戻す(フラッシュの遅いボードの受信の待ち行列を、送り直しで埋め続けないため。CH32V307 で 45 KB に 135 秒かかったことがある)。DATA に 8 秒答えが無ければ exit 40(`transport-timeout`)。送り直した数は `resent`。最後の END の返事だけが来ないときは、入れ替わったかもしれないことを伝えて exit 40。
 - espota: PC の TCP の口は空いたもの。firewall のために決めたいときは `--host-port`。古い MD5 の認証(arduino-esp32 3.3.1 より前、arduino-pico)は話さない(exit 24)。
 - 失敗の exit code: 応答なし 10、パスワード 15、像の照合 30、フラッシュ・転送 40。失敗したボードは元のスケッチのまま動き続ける。

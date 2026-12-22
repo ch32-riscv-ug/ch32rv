@@ -177,3 +177,27 @@ pub fn envelope(stdout: &[u8]) -> Value {
     assert_envelope(&v);
     v
 }
+
+/// An ELF with 16 bytes at the start of flash that says it is built for `chip` (`.ch32rv.info`).
+#[allow(dead_code)]
+pub fn elf_for(name: &str, chip: &str) -> String {
+    let names = b"\0.ch32rv.info\0.shstrtab\0";
+    let note = format!("core=0.0.0\nchip={chip}\nf_cpu=1\n").into_bytes();
+    let w = |v: &[u32]| v.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>();
+    let (note_at, names_at) = (100, 100 + note.len() as u32);
+    let sections = names_at + names.len() as u32;
+    let mut e = b"\x7fELF\x01\x01\x01".to_vec();
+    e.resize(16, 0);
+    e.extend(w(&[0x00f3_0002, 1, 0x0800_0000, 52, sections, 0]));
+    e.extend(w(&[0x0020_0034, 0x0028_0001, 0x0002_0003]));
+    e.extend(w(&[1, 84, 0x0800_0000, 0x0800_0000, 16, 16, 5, 4]));
+    e.extend([0x13; 16]);
+    e.extend(&note);
+    e.extend(names);
+    e.extend(w(&[0; 10]));
+    e.extend(w(&[1, 1, 0, 0, note_at, note.len() as u32, 0, 0, 1, 0]));
+    e.extend(w(&[14, 3, 0, 0, names_at, names.len() as u32, 0, 0, 1, 0]));
+    let p = std::env::temp_dir().join(format!("ch32rv-elf-{}-{name}.elf", std::process::id()));
+    std::fs::write(&p, e).expect("written");
+    p.to_string_lossy().into_owned()
+}

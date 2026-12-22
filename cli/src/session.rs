@@ -50,6 +50,8 @@ pub enum SessionError {
     Attach(String),
     /// `--chip` conflicts with the detected target (exit 23).
     ChipMismatch(String),
+    /// The image's ELF says it is built for another chip (exit 23).
+    ImageMismatch(String),
     /// `--chip` names something the DB has never heard of, so it cannot be checked (exit 20).
     ChipNotInDb(String),
     /// The `--db` overlay could not be read or parsed (exit 2).
@@ -139,6 +141,7 @@ impl std::fmt::Display for SessionError {
             }
             SessionError::Attach(m)
             | SessionError::ChipMismatch(m)
+            | SessionError::ImageMismatch(m)
             | SessionError::ChipNotInDb(m)
             | SessionError::DbOverlay(m) => f.write_str(m),
             SessionError::Busy(e) => write!(f, "{e} (another ch32rv is using this probe)"),
@@ -203,6 +206,10 @@ impl Session {
         {
             let _ = link.detach_chip();
             return Err(e);
+        }
+        if let Err(m) = check_image_chip(&db, attach.chip_id) {
+            let _ = link.detach_chip();
+            return Err(SessionError::ImageMismatch(m));
         }
 
         // en: Read ChipInfo, recovering once from the known LinkE corrupted-readback state.
@@ -693,6 +700,44 @@ pub(crate) fn resume_running_harts(link: &mut WchLink, family_byte: u8) {
 fn resume_hart(link: &mut WchLink, hart: u32) -> Result<(), ch32rv_dmi::DmiError> {
     link.select_hart(hart)?;
     DebugModule::new(link).resume()
+}
+
+/// en: What the image this process writes is built for, as its ELF says (`.ch32rv.info`): a part, or
+/// a series when it names no part. Set by `main` for a command that writes an image, when `--chip`
+/// was not given (with it, `main` compares the two and the device is checked against `--chip`).
+/// ja: この process が書く像の対象(ELF の `.ch32rv.info`)。型番、型番が無ければ系列。`--chip` が
+/// 無いときだけ main が入れる(あれば main が像と `--chip` を比べ、実物は `--chip` と照合する)。
+pub(crate) static IMAGE_CHIP: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// The way out of a wrong refusal: only an ELF is checked.
+pub(crate) const IMAGE_CHIP_HINT: &str = "build it for this chip, or pick the other board; to write it anyway give its .bin or .hex, which name no chip";
+
+/// en: [`IMAGE_CHIP`] against the chip id read, as `--chip` is checked: by family, and a part by
+/// its device id. ja: 読んだ chip id と像の対象の照合(`--chip` と同じく family、型番は device id)。
+pub(crate) fn check_image_chip(db: &ch32rv_target::Db, chip_id: u32) -> Result<(), String> {
+    let Some(want) = IMAGE_CHIP.get() else {
+        return Ok(());
+    };
+    let detected = match db.resolve_by_chip_id(chip_id) {
+        ch32rv_target::Resolution::Sku(s) => s.family.clone(),
+        ch32rv_target::Resolution::Family(f, _) => f,
+        ch32rv_target::Resolution::Unknown => return Ok(()),
+    };
+    let other = if db
+        .families_for_chip_name(want)
+        .iter()
+        .any(|f| f.eq_ignore_ascii_case(&detected))
+    {
+        db.sku_conflict(want, chip_id)
+    } else {
+        Some(detected)
+    };
+    match other {
+        Some(o) => Err(format!(
+            "the image is built for {want} (its ELF says so); the chip here is {o} (chip id 0x{chip_id:08x})"
+        )),
+        None => Ok(()),
+    }
 }
 
 /// en: Check an explicit `--chip` against what AttachChip found: fail-closed on a name the DB

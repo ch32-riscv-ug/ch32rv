@@ -80,6 +80,88 @@ fn refused_before_anything_is_sent() {
     let _ = (std::fs::remove_file(small), std::fs::remove_file(big));
 }
 
+/// The board is a CH32V407WEU6: an ELF built for another chip is refused before anything is sent.
+#[test]
+fn an_elf_for_another_chip_is_refused() {
+    let at = format!("ch32rv-ota://{}", board());
+    let warned = |v: &serde_json::Value, code: &str| {
+        v["warnings"]
+            .as_array()
+            .is_some_and(|w| w.iter().any(|w| w["code"] == code))
+    };
+    // Past the check, the board asks for its password (15).
+    for (n, chip, more, code) in [
+        ("a", "CH32V203/CH32V203RBT6", &[][..], 23),
+        ("b", "CH32V203/ANY", &[][..], 23),
+        ("c", "CH32V407/CH32V407WEU6", &[][..], 15),
+        ("d", "CH32V407/ANY", &[][..], 15),
+        // A part the DB does not have goes by its series.
+        ("e", "CH32V203/CH32V203XXXX", &[][..], 23),
+        // The image against --chip, though the board is that chip.
+        (
+            "f",
+            "CH32V203/CH32V203RBT6",
+            &["--chip", "CH32V407WEU6"][..],
+            23,
+        ),
+        (
+            "g",
+            "CH32V407/CH32V407WEU6",
+            &["--chip", "CH32V407"][..],
+            15,
+        ),
+    ] {
+        let img = common::elf_for(n, chip);
+        let mut a = vec!["ota", "flash", &img, "--device", &at];
+        a.extend(more);
+        let (c, v) = run(&a);
+        assert_eq!(c, code, "{chip} {more:?}: {v}");
+        if code == 23 {
+            let m = v["error"]["msg"].as_str().unwrap();
+            assert!(m.contains("the image is built for CH32V203"), "{v}");
+        }
+        assert!(!warned(&v, "image-chip-unknown"), "{v}");
+        let _ = std::fs::remove_file(img);
+    }
+    // A .bin says nothing: told, unless --chip vouches for it.
+    let bin = image("mute", 1000);
+    let (_, v) = run(&["ota", "flash", &bin, "--device", &at]);
+    assert!(warned(&v, "image-chip-unknown"), "{v}");
+    let (_, v) = run(&[
+        "ota",
+        "flash",
+        &bin,
+        "--device",
+        &at,
+        "--chip",
+        "CH32V407WEU6",
+    ]);
+    assert!(!warned(&v, "image-chip-unknown"), "{v}");
+    // So does an ELF for a chip the DB does not have.
+    let odd = common::elf_for("odd", "CH32Z999/ANY");
+    let (_, v) = run(&["ota", "flash", &odd, "--device", &at]);
+    assert!(warned(&v, "image-chip-unknown"), "{v}");
+    // Every command that writes an image compares it with --chip before it opens a device.
+    let img = common::elf_for("all", "CH32V203/ANY");
+    for cmd in [
+        &["flash"][..],
+        &["run"],
+        &["isp", "flash"],
+        &["boot", "hid", "flash"],
+        &["boot", "dfu", "flash"],
+        &["boot", "iap", "flash"],
+        &["ota", "flash", "--device", "espota://127.0.0.1:9"],
+    ] {
+        let mut a = cmd.to_vec();
+        a.extend([img.as_str(), "--chip", "CH32V407"]);
+        let (c, v) = run(&a);
+        assert_eq!(c, 23, "{cmd:?}: {v}");
+    }
+    for f in [bin, odd, img] {
+        let _ = std::fs::remove_file(f);
+    }
+}
+
 #[test]
 fn listed_for_the_command_and_the_ide() {
     let addr = board();

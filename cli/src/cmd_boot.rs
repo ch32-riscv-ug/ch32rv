@@ -104,6 +104,20 @@ pub fn hid_flash(
         Ok(boot) => boot,
         Err(e) => return hid_error(cli, cmd, e),
     };
+    // An ELF built for another chip: nothing written, the application is started again.
+    if let Some(Err(m)) = boot
+        .chip_id()
+        .map(|id| crate::session::check_image_chip(&ch32rv_target::Db::builtin(), id))
+    {
+        let _ = boot.run_app();
+        return fail(
+            cli,
+            cmd,
+            ErrorKind::TargetAmbiguous,
+            m,
+            Some(crate::session::IMAGE_CHIP_HINT),
+        );
+    }
     // en: An ELF linked for more RAM than the part has would be written and then fail at its
     // first instruction (see `check_ram`). The chip id is the one the write reads anyway.
     // ja: 石の RAM より大きくリンクされた ELF は止める。chip id は書き込みでどのみち読むもの。

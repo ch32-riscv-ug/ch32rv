@@ -111,6 +111,74 @@ fn main() -> std::process::ExitCode {
     code
 }
 
+/// The image file of a command that writes one to a target.
+fn image_to_write(c: &Command) -> Option<&std::path::Path> {
+    Some(match c {
+        Command::Flash(a) => &a.file,
+        Command::Run(a) if !a.no_flash => &a.elf,
+        Command::Recover(a) => a.image.as_deref()?,
+        Command::Isp(a) => match &a.cmd {
+            args::IspCmd::Flash { file, .. } => file,
+            _ => return None,
+        },
+        Command::Boot(BootCmd::Hid(HidBootCmd::Flash { file, .. }))
+        | Command::Boot(BootCmd::Dfu(DfuCmd::Flash { file, .. }))
+        | Command::Boot(BootCmd::Iap(IapBootCmd::Flash { file, .. }))
+        | Command::Ota(OtaCmd::Flash { file, .. }) => file,
+        _ => return None,
+    })
+}
+
+/// en: An image that says what it is built for (an ELF's `.ch32rv.info`) is held to it: against
+/// `--chip` here, by family (exit 23), else against the chip found, on every route that learns it
+/// ([`session::IMAGE_CHIP`]). A V203 image sent to a CH32V407 left it unable to start (2026-12-23).
+/// ja: 対象を名乗る像(ELF の `.ch32rv.info`)の照合。`--chip` があればここで family を比べ(exit
+/// 23)、無ければ見つけた石と比べる。V203 用の像を CH32V407 に書いて起動しなくしたことがある。
+fn take_image_chip(cli: &Cli) -> Result<(), std::process::ExitCode> {
+    // An unreadable file, or a broken overlay, is the command's own error.
+    let Some((series, part)) = image_to_write(&cli.command)
+        .and_then(|f| std::fs::read(f).ok())
+        .and_then(|b| ch32rv_flash::built_for(&b))
+    else {
+        return Ok(());
+    };
+    let Ok(db) = cmd_db::db_for(cli) else {
+        return Ok(());
+    };
+    // A part the DB does not have is checked as its series.
+    let Some(name) = [&part, &series]
+        .into_iter()
+        .find(|n| !db.families_for_chip_name(n).is_empty())
+    else {
+        warn(
+            "image-chip-unknown",
+            format!(
+                "the image is built for {series}/{part}, which is not in the target DB: not checked against the chip"
+            ),
+        );
+        return Ok(());
+    };
+    let Some(chip) = cli.chip.as_deref() else {
+        let _ = session::IMAGE_CHIP.set(name.clone());
+        return Ok(());
+    };
+    let asked = db.families_for_chip_name(chip);
+    if db
+        .families_for_chip_name(name)
+        .iter()
+        .any(|f| asked.contains(f))
+    {
+        return Ok(());
+    }
+    Err(cmd_probe::fail(
+        cli,
+        canonical_name(&cli.command),
+        ch32rv_contract::ErrorKind::TargetAmbiguous,
+        format!("the image is built for {series}/{part} (its ELF says so), not for --chip {chip}"),
+        Some(session::IMAGE_CHIP_HINT),
+    ))
+}
+
 /// en: A command that opens a WCH-Link itself borrows it from the Link's broker when one runs
 /// (a monitor holds the Link through it), and hands it back when it returns. The commands that go
 /// through the broker on their own (flash, verify, read, reset, target info, the dmdata / dmseq /
@@ -322,6 +390,9 @@ fn run_command(cli: &Cli) -> std::process::ExitCode {
                 "name a family, series or SKU from `ch32rv db list`, or leave --chip out to detect the target",
             ),
         );
+    }
+    if let Err(c) = take_image_chip(cli) {
+        return c;
     }
     let _lend = match borrow_link(cli) {
         Ok(l) => l,

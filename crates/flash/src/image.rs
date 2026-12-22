@@ -427,6 +427,44 @@ pub fn ram_use(bytes: &[u8]) -> Option<RamUse> {
     best
 }
 
+/// en: What an ELF says it is built for, as (series, part): the `chip=<series>/<part>` line of its
+/// `.ch32rv.info` section, which ArduinoCore-CH32RV writes (lines of `name=value`, in any order,
+/// unknown names skipped; not loaded, so it takes no flash and is in no .bin / .hex). The part is
+/// `ANY` for a board with no part chosen. `None` for anything else.
+/// ja: ELF が名乗る対象。読み込まれない section `.ch32rv.info`(`名前=値` の行。順は問わず、
+/// 知らない名前は読み飛ばす)の `chip=<系列>/<型番>`。型番を選ばないボードは `ANY`。ほかは `None`。
+pub fn built_for(bytes: &[u8]) -> Option<(String, String)> {
+    if !bytes.starts_with(b"\x7fELF") || bytes.get(4) != Some(&1) || bytes.get(5) != Some(&1) {
+        return None;
+    }
+    let shoff = u32le(bytes, 0x20)? as usize;
+    let shentsize = u16le(bytes, 0x2e)? as usize;
+    let shnum = u16le(bytes, 0x30)? as usize;
+    let shstrndx = u16le(bytes, 0x32)? as usize;
+    if shentsize < 40 || shoff == 0 {
+        return None;
+    }
+    let sh = |i: usize| -> Option<usize> { shoff.checked_add(i.checked_mul(shentsize)?) };
+    let names = u32le(bytes, sh(shstrndx)?.checked_add(16)?)? as usize;
+    let h = (0..shnum).filter_map(sh).find(|&h| {
+        u32le(bytes, h)
+            .and_then(|n| names.checked_add(n as usize))
+            .and_then(|o| bytes.get(o..))
+            .is_some_and(|t| t.starts_with(b".ch32rv.info\0"))
+    })?;
+    let (off, len) = (
+        u32le(bytes, h.checked_add(16)?)? as usize,
+        u32le(bytes, h.checked_add(20)?)? as usize,
+    );
+    let text = bytes.get(off..off.checked_add(len)?)?;
+    let chip = std::str::from_utf8(text)
+        .ok()?
+        .lines()
+        .find_map(|l| l.strip_prefix("chip="))?;
+    let (series, part) = chip.split_once('/')?;
+    (!series.is_empty() && !part.is_empty()).then(|| (series.to_owned(), part.to_owned()))
+}
+
 /// A region named by a section, else by its start / end symbols.
 fn named_region(
     bytes: &[u8],
@@ -942,6 +980,42 @@ mod tests {
             None
         );
         assert_eq!(ram_use(&[0u8; 64]), None);
+    }
+
+    #[test]
+    fn built_for_from_the_section() {
+        let elf = |note: &[u8]| {
+            tiny_elf(&[
+                (".text", 1, 0, 0, 0, vec![0x13; 8]),
+                (".ch32rv.info", 1, 0, 0, 0, note.to_vec()),
+            ])
+        };
+        let is = |s: &str, p: &str| Some((s.to_owned(), p.to_owned()));
+        assert_eq!(
+            built_for(&elf(
+                b"core=0.37.0\nxchip=A/B\nchip=CH32V307/CH32V307VCT6\nuser.iwdg=1/1\n"
+            )),
+            is("CH32V307", "CH32V307VCT6")
+        );
+        assert_eq!(
+            built_for(&elf(b"chip=CH32V307/ANY\n")),
+            is("CH32V307", "ANY")
+        );
+        // Not the form agreed, no such section, not an ELF, a truncated one: says nothing.
+        assert_eq!(built_for(&elf(b"chip=CH32V307\n")), None);
+        assert_eq!(built_for(&elf(b"")), None);
+        assert_eq!(built_for(&elf(b"core=0.37.0\n")), None);
+        assert_eq!(
+            built_for(&tiny_elf(&[(".text", 1, 0, 0, 0, vec![1; 4])])),
+            None
+        );
+        assert_eq!(built_for(b"chip=CH32V307/ANY\n"), None);
+        let whole = elf(b"chip=CH32V307/ANY\n");
+        for n in 0..whole.len() {
+            // (The last section header's tail is not needed.)
+            let r = built_for(&whole[..n]);
+            assert!(r.is_none() || r == is("CH32V307", "ANY"), "{n}: {r:?}");
+        }
     }
 
     #[test]

@@ -1356,6 +1356,15 @@ fn family(cli: &Cli, cmd: &str, chip_id: Option<u32>) -> Result<String, ExitCode
         ch32rv_target::Resolution::Family(f, _) => Some(f),
         ch32rv_target::Resolution::Unknown => None,
     });
+    if let Some(Err(m)) = chip_id.map(|id| crate::session::check_image_chip(&db, id)) {
+        return Err(fail(
+            cli,
+            cmd,
+            ErrorKind::TargetAmbiguous,
+            m,
+            Some(crate::session::IMAGE_CHIP_HINT),
+        ));
+    }
     let requested = cli
         .chip
         .as_deref()
@@ -1590,6 +1599,7 @@ fn flash_in_session(
             crate::broker::log_path(&t.key()).display()
         )
     });
+    let mut begun = false;
     let r = flash_attached(
         cli,
         args,
@@ -1598,11 +1608,19 @@ fn flash_in_session(
         (at.connection, at.wch_chip_id),
         log_hint,
         warnings,
+        &mut begun,
     );
+    // en: Refused before the write (another chip, read protection, too large): the attach had
+    // halted the hart, and nothing after this would let it go on with its sketch.
+    // ja: 書く前に断ったとき。attach が hart を止めているので、元のスケッチの続きを走らせる。
+    if !begun && let Ok(mut t) = OepDtm::new(p, at.connection) {
+        resume_after(&mut t);
+    }
     let _ = detach(p, wire, at.connection);
     r
 }
 
+#[allow(clippy::too_many_arguments)]
 fn flash_attached(
     cli: &Cli,
     args: &FlashArgs,
@@ -1611,6 +1629,8 @@ fn flash_attached(
     (connection, chip_id): (u32, Option<u32>),
     log_hint: Option<String>,
     warnings: Vec<ch32rv_contract::Warning>,
+    // Set once the flash goes past its checks and takes the hart over.
+    begun: &mut bool,
 ) -> ExitCode {
     const CMD: &str = "flash";
     if !cli.json {
@@ -1725,6 +1745,7 @@ fn flash_attached(
     // loader の run の前に IWDG を再装填する。
     // `--before auto`: whether the target's USB is in use by a host (usb_host); a software USB's
     // D- is held low while it is halted. ja: USB がホストに使われているかで決める。
+    *begun = true;
     let stop = crate::usb_host::decide(&mut t, &family, args.before);
     crate::usb_host::note(cli, args.before, &stop);
     let stopped = match stop.mode {
@@ -1924,6 +1945,9 @@ fn check_family_text(chip_id: Option<u32>, chip: Option<&str>) -> Result<Option<
         return Err(format!(
             "--chip {c} conflicts with the detected {other} (chip id 0x{id:08x})"
         ));
+    }
+    if let Some(id) = chip_id {
+        crate::session::check_image_chip(&db, id)?;
     }
     Ok(detected)
 }

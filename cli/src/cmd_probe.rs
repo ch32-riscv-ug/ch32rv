@@ -811,6 +811,13 @@ pub(crate) fn session_error(cli: &Cli, cmd: &str, e: SessionError) -> ExitCode {
             msg,
             Some("pass the correct --chip, or omit it to use auto-detection"),
         ),
+        SessionError::ImageMismatch(msg) => fail(
+            cli,
+            cmd,
+            ErrorKind::TargetAmbiguous,
+            msg,
+            Some(crate::session::IMAGE_CHIP_HINT),
+        ),
         SessionError::DbOverlay(msg) => fail(
             cli,
             cmd,

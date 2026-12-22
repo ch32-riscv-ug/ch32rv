@@ -396,3 +396,32 @@ fn attach_wait_keeps_trying_and_then_writes() {
     let (ok, _, v) = run("swdio=0,swclk=1");
     assert!(ok, "{v}");
 }
+
+/// The virtual target is a CH32V203: an ELF that says it is built for another chip is not written.
+#[test]
+fn an_elf_for_another_chip_is_not_written() {
+    for (n, chip, written) in [
+        ("other", "CH32V407/CH32V407WEU6", false),
+        ("series", "CH32V307/ANY", false),
+        // The same family, another device id.
+        ("part", "CH32V203/CH32V203RBT6", false),
+        ("same", "CH32V203/CH32V203C8T6", true),
+        ("any", "CH32V203/ANY", true),
+    ] {
+        // One each: the virtual target takes one flash.
+        let Some(f) = fake(&["--tcp", "0", "--framing", "length", "--target-id", V203]) else {
+            return;
+        };
+        let port = f.at.strip_prefix("PORT ").unwrap();
+        let probe = format!("oep://{}/x035?via=tcp:127.0.0.1:{port}", f.unit);
+        let img = common::elf_for(n, chip);
+        let (ok, v) = run(&["flash", &img, "--probe", &probe, "--progress", "none"]);
+        assert_eq!(ok, written, "{chip}: {v}");
+        if !written {
+            assert_eq!(v["error"]["kind"], "target-ambiguous", "{chip}: {v}");
+            let m = v["error"]["msg"].as_str().unwrap();
+            assert!(m.contains("its ELF says so"), "{v}");
+        }
+        let _ = std::fs::remove_file(img);
+    }
+}

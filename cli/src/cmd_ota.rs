@@ -143,12 +143,15 @@ fn chip_agrees(db: &ch32rv_target::Db, want: &str, series: &str, part: &str) -> 
     let find = |n: &str| db.skus().iter().find(|s| s.sku.eq_ignore_ascii_case(n));
     let has = find(part);
     if find(want).is_some() {
-        // A part number: only one the device id does not tell apart from it.
-        return has.is_some_and(|h| {
-            db.families_for_chip_name(want).contains(&h.family)
-                && h.device_id
-                    .is_some_and(|id| db.sku_conflict(want, id).is_none())
-        });
+        // A part number: only one the device id does not tell apart from it. A sketch built for
+        // any part of its series (`ANY`) is checked by the series, below.
+        if !part.eq_ignore_ascii_case("ANY") {
+            return has.is_some_and(|h| {
+                db.families_for_chip_name(want).contains(&h.family)
+                    && h.device_id
+                        .is_some_and(|id| db.sku_conflict(want, id).is_none())
+            });
+        }
     }
     match has {
         Some(h) => h.family.eq_ignore_ascii_case(want) || h.series.eq_ignore_ascii_case(want),
@@ -298,6 +301,7 @@ pub fn flash(
         }
     };
 
+    let built_for = crate::session::IMAGE_CHIP.get().map(String::as_str);
     let mut board = None;
     let mut client = None;
     if way == Way::Udp {
@@ -329,6 +333,31 @@ pub fn flash(
                     Some("pass the correct --chip, or omit it"),
                 );
             }
+        } else if let Some(want) = built_for {
+            let agrees = match crate::cmd_db::db_for(cli) {
+                Ok(db) => chip_agrees(&db, want, &b.series, &b.part),
+                Err(e) => return usage(e.to_string()),
+            };
+            if !agrees {
+                return fail(
+                    cli,
+                    cmd,
+                    ErrorKind::TargetAmbiguous,
+                    format!(
+                        "the image is built for {want} (its ELF says so); the board at {addr} is {}/{}",
+                        b.series, b.part
+                    ),
+                    Some(crate::session::IMAGE_CHIP_HINT),
+                );
+            }
+        } else {
+            crate::warn(
+                "image-chip-unknown",
+                format!(
+                    "nothing says which chip this image is built for (only an ELF of a recent ArduinoCore-CH32RV does), and there is no --chip: check that it is for the board's {}; one built for another chip leaves the board unable to start",
+                    b.part
+                ),
+            );
         }
         if image.len() as u64 > u64::from(b.capacity) {
             return fail(
@@ -348,10 +377,14 @@ pub fn flash(
         }
         board = Some(b);
         client = Some(c);
-    } else if cli.chip.is_some() {
+    } else {
+        let image = match built_for {
+            Some(c) => format!("; the image is built for {c}"),
+            None => String::new(),
+        };
         crate::warn(
             "chip-unchecked",
-            "espota does not say which chip the board has: --chip was not checked",
+            format!("espota does not say which chip the board has: nothing was checked{image}"),
         );
     }
     if cli.dry_run {
@@ -467,6 +500,9 @@ mod tests {
             "CH32V203",
             "CH32V203ZZZZ"
         ));
+        // Built for any part of the series: a part number is checked by its series.
+        assert!(chip_agrees(&db, "CH32V203C8T6", "CH32V203", "ANY"));
+        assert!(!chip_agrees(&db, "CH32V307VCT6", "CH32V203", "ANY"));
     }
 
     #[test]
