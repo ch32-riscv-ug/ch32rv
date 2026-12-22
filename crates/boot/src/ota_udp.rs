@@ -24,8 +24,10 @@ use thiserror::Error;
 pub const DEFAULT_PORT: u16 = 3232;
 /// The most image bytes one DATA carries.
 pub const CHUNK: usize = 1024;
-/// DATA requests in flight.
+/// The most DATA requests in flight.
 const WINDOW: usize = 3;
+/// How many pieces have to go through after a loss before one more is let in flight.
+const WIDEN_AFTER: u32 = 4;
 const MAGIC: &[u8; 4] = b"CHO1";
 const HELLO: u8 = 0;
 const BEGIN: u8 = 1;
@@ -358,9 +360,13 @@ impl Client {
 
     /// en: DATA with [`WINDOW`] requests in flight. The board writes only the piece that is next
     /// and answers every one with the offset it wants: an answer to a later piece that still wants
-    /// an earlier one tells of a loss at once, a silence tells of it later; either way, go back.
+    /// an earlier one tells of a loss at once, a silence tells of it later; either way, go
+    /// back, and one piece at a time until some have gone through: a board busy with its flash has
+    /// room for few packets, and a window sent again at once keeps it full of pieces that are not
+    /// next (45 KB took a CH32V307 135 s).
     /// ja: 窓つきの DATA。ボードは次の 1 個だけ書き、いつも欲しい offset を返す。後の個への返事が
-    /// 前の offset のままなら、その場で欠落と分かる。
+    /// 前の offset のままなら、その場で欠落と分かる。欠落の後は、いくつか通るまで 1 個ずつ送る
+    /// (フラッシュを書いているボードの短い待ち行列を、次でない個で埋め続けないように)。
     fn data(
         &mut self,
         image: &[u8],
@@ -371,10 +377,11 @@ impl Client {
         let mut sent = acked;
         let mut heard = Instant::now();
         let mut wait = Duration::from_millis(150);
+        let (mut window, mut through) = (WINDOW, 0);
         // The requests sent since the last going back: tag and offset.
         let mut flying: Vec<(u8, usize)> = Vec::new();
         while acked < image.len() {
-            while sent < image.len() && sent < acked + WINDOW * CHUNK {
+            while sent < image.len() && sent < acked + window * CHUNK {
                 let piece = &image[sent..image.len().min(sent + CHUNK)];
                 self.tag = self.tag.wrapping_add(1);
                 let p = packet(DATA, self.tag, &[&(sent as u32).to_le_bytes(), piece]);
@@ -391,6 +398,7 @@ impl Client {
                     wait = (wait * 2).min(Duration::from_millis(600));
                     sent = acked;
                     flying.clear();
+                    (window, through) = (1, 0);
                 }
                 Some((tag, Status::Ok, body)) => {
                     heard = Instant::now();
@@ -401,10 +409,15 @@ impl Client {
                         sent = sent.max(acked);
                         flying.retain(|(_, at)| *at >= acked);
                         progress(acked);
+                        through += 1;
+                        if through >= WIDEN_AFTER && window < WINDOW {
+                            (window, through) = (window + 1, 0);
+                        }
                     } else if flying.iter().any(|(t, at)| *t == tag && *at > acked) {
                         self.resent += 1;
                         sent = acked;
                         flying.clear();
+                        (window, through) = (1, 0);
                     }
                 }
                 Some((_, Status::Flash, _)) => return Err(OtaError::Flash("DATA")),
@@ -466,6 +479,11 @@ mod tests {
         lose: usize,
         corrupt: bool,
         mute_end: bool,
+        /// Milliseconds a DATA takes to write, while at most `queue` packets wait; of more, the
+        /// new ones are lost, or with `newest` the ones waiting longest.
+        slow: u64,
+        queue: usize,
+        newest: bool,
     }
 
     /// The receiver of the core's prototype (OtaUdp.cpp), as far as an upload sees it. Sends the
@@ -481,7 +499,33 @@ mod tests {
             let mut open = false;
             let mut n = 0usize;
             let mut buf = [0u8; 2048];
-            while let Ok((l, from)) = s.recv_from(&mut buf) {
+            let mut waiting = std::collections::VecDeque::new();
+            loop {
+                if f.queue != 0 {
+                    // The sketch's loop comes round only now and then.
+                    std::thread::sleep(Duration::from_millis(1));
+                    s.set_nonblocking(true).unwrap();
+                    while let Ok((l, from)) = s.recv_from(&mut buf) {
+                        if waiting.len() == f.queue {
+                            if !f.newest {
+                                continue;
+                            }
+                            waiting.pop_front();
+                        }
+                        waiting.push_back((buf[..l].to_vec(), from));
+                    }
+                    s.set_nonblocking(false).unwrap();
+                }
+                let (l, from) = match waiting.pop_front() {
+                    Some((p, from)) => {
+                        buf[..p.len()].copy_from_slice(&p);
+                        (p.len(), from)
+                    }
+                    None => match s.recv_from(&mut buf) {
+                        Ok(r) => r,
+                        Err(_) => return,
+                    },
+                };
                 n += 1;
                 if f.lose != 0 && n.is_multiple_of(f.lose) {
                     continue;
@@ -526,6 +570,7 @@ mod tests {
                     }
                     DATA => {
                         if offset(p) == Some(got.len()) && !done {
+                            std::thread::sleep(Duration::from_millis(f.slow));
                             got.extend_from_slice(&p[4..]);
                         }
                         (0, next(&got))
@@ -590,6 +635,45 @@ mod tests {
             let (r, got) = run(f, password);
             r.unwrap();
             assert_eq!(got.unwrap(), image());
+        }
+    }
+
+    /// en: A board slower than the host, with room for few packets (a CH32V307 writing its flash):
+    /// sending again at once must not keep its queue full of what it cannot use (77885 requests
+    /// and 135 s for 45 KB, 2026-12-23).
+    /// ja: 受信の待ち行列の短い遅いボードを、送り直しで埋め続けない。
+    #[test]
+    fn a_slow_board_is_not_flooded() {
+        for (slow, queue, newest) in [
+            (0, 1, false),
+            (3, 1, false),
+            (3, 2, false),
+            (20, 2, false),
+            (0, 1, true),
+            (3, 1, true),
+            (3, 2, true),
+            (20, 2, true),
+        ] {
+            let (addr, rx) = board(Fake {
+                slow,
+                queue,
+                newest,
+                ..Default::default()
+            });
+            let mut c = Client::open(addr).unwrap();
+            let t = Instant::now();
+            c.upload(&image(), None, &mut |_| {}).unwrap();
+            println!(
+                "slow {slow} queue {queue} {newest}: resent {} in {:?}",
+                c.resent(),
+                t.elapsed()
+            );
+            assert_eq!(rx.recv().unwrap(), image());
+            assert!(
+                c.resent() <= 43,
+                "slow {slow}, queue {queue}: {}",
+                c.resent()
+            );
         }
     }
 
