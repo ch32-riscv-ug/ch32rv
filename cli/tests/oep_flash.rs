@@ -362,3 +362,37 @@ fn a_wire_the_host_picks_pins_for_without_labels_asks_for_them() {
     let msg = v["error"]["msg"].as_str().unwrap_or_default();
     assert!(msg.contains("names no ports"), "{v}");
 }
+
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "the virtual probe's serial port is a pty (Unix only)"
+)]
+fn attach_wait_keeps_trying_and_then_writes() {
+    // The virtual target answers on GP0 / GP1 only: on other pins the attach is tried until the
+    // time is up, on the right ones the flash goes on at once.
+    let Some(f) = fake(&["--pty", "--profile", "rp2350-pins", "--target-id", V203]) else {
+        return;
+    };
+    let probe = f.at.strip_prefix("PTY ").unwrap().to_owned();
+    let run = |pins: &str| {
+        let t = std::time::Instant::now();
+        let out = uv::with_runtime(Command::new(env!("CARGO_BIN_EXE_ch32rv")))
+            .arg("flash")
+            .arg(root().join("tests/fixtures/runtest-ch32v203.bin"))
+            .args(["--probe", &probe, "--pins", pins, "--attach-wait", "3"])
+            .args(["--json", "--non-interactive", "--progress", "none"])
+            .output()
+            .unwrap();
+        (
+            out.status.success(),
+            t.elapsed().as_secs(),
+            common::envelope(&out.stdout),
+        )
+    };
+    let (ok, took, v) = run("swdio=2,swclk=3");
+    assert!(!ok && took >= 3, "{took} s: {v}");
+    assert_eq!(v["error"]["kind"], "transfer-failed", "{v}");
+    let (ok, _, v) = run("swdio=0,swclk=1");
+    assert!(ok, "{v}");
+}

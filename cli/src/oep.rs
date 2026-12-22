@@ -1419,13 +1419,13 @@ fn family(cli: &Cli, cmd: &str, chip_id: Option<u32>) -> Result<String, ExitCode
 }
 
 /// en: The `flash` flags an OEP probe's path cannot honour (refused with exit 24 before it
-/// connects): the loader's ([`crate::cmd_flash::loader_refusals`]), an attach that waits (the
-/// flash attaches with a halt of its own), `--reset halt`, and `--repeat` (its wait
+/// connects): the loader's ([`crate::cmd_flash::loader_refusals`]), an attach that waits together
+/// with one under reset (which has its own retries), `--reset halt`, and `--repeat` (its wait
 /// for the next target looks through a WCH-Link only).
 /// ja: OEP の経路で守れない `flash` のフラグ(つなぐ前に exit 24 で断る)。
 pub(crate) fn flash_refusals(cli: &Cli, args: &FlashArgs) -> Vec<String> {
     let mut v = crate::cmd_flash::loader_refusals(args);
-    if cli.attach_wait.is_some() {
+    if cli.attach_wait.is_some() && cli.connect_under_reset {
         v.push("--attach-wait".to_owned());
     }
     if args.reset == ch32rv_contract::policy::ResetPolicy::Halt {
@@ -1520,6 +1520,8 @@ fn flash_in_session(
             }
         }
         attach_under_reset_retrying(p, wire, o)
+    } else if let Some(deadline) = crate::session::attach_wait_deadline() {
+        attach_waiting(p, wire, place.options(true, max_speed_hz), deadline)
     } else {
         attach_at(p, wire, place.options(true, max_speed_hz))
     };
@@ -1540,7 +1542,7 @@ fn flash_in_session(
                     e,
                     wire,
                     Some(
-                        "for firmware that sleeps or takes the debug pins, wire the target's NRST to the probe and label it `<port>.nrst` (or give --pins nrst=<pin>): the flash then attaches holding it in reset",
+                        "for firmware that sleeps, takes the debug pins or crashes at boot: --attach-wait 20, and power-cycle the target or press its RESET while it waits; or wire the target's NRST to the probe and label it `<port>.nrst` (or give --pins nrst=<pin>): the flash then attaches holding it in reset",
                     ),
                 );
             };

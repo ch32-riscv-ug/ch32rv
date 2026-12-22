@@ -41,7 +41,10 @@ fn an_oep_flash_refuses_what_its_loader_path_would_ignore() {
         (&["--monitor", "dmdata"][..], "--monitor"),
         (&["--reset", "halt"][..], "--reset halt"),
         (&["--repeat"][..], "--repeat"),
-        (&["--attach-wait", "3"][..], "--attach-wait"),
+        (
+            &["--attach-wait", "3", "--connect-under-reset"][..],
+            "--attach-wait",
+        ),
     ] {
         let mut args = vec!["flash", "Cargo.toml", "--probe", OEP];
         args.extend_from_slice(extra);
