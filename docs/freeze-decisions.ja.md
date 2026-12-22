@@ -1,12 +1,12 @@
 # v1 の契約の決まり(ch32rv)
 
 - この文書は、ch32rv の外の道具(ArduinoCore-CH32RV、pytest プラグイン、bench)が頼る契約の決まりを項目ごとに置く。コードのコメントは、この文書の節の番号で契約の元を指す。
-- v1 の凍結までは破壊的変更をし、関係するツールがまとめて一度に追従する。過去との互換は持たない。
+- この決まりは v1.0.0 以後は凍結する(変え方は §13)。それより前の版では破壊的変更をし、関係するツールがまとめて一度に追従する。過去との互換は持たない。
 - 契約の版は `ch32rv-contract` の `CONTRACT_VERSION`(JSON の封筒の `contract`)。コマンドの詳細は [cli.ja.md](cli.ja.md)。
 
 ## 1. `--chip` の語彙と照合
 
-- **語彙**: device-data の family / SKU / series 名。v1 の凍結の時に device-data の名前も一緒に凍結する。凍結後に device-data が名前を変えたら、ch32rv に別名の表を足して吸収する。
+- **語彙**: device-data の family / SKU / series 名。v1.0.0 以後は device-data の名前も一緒に凍結する。その後に device-data が名前を変えたら、ch32rv に別名の表を足して吸収する。
 - **照合**:
   - 完全一致だけ(大小は無視)。前方一致はしない。
   - family / series を指定したら family で照合する。SKU を指定したら、その SKU の chip id と照合する(DB に chip id が無い SKU は family で照合し、warning を出す)。
@@ -62,7 +62,7 @@ process の exit は tool のコードだけ。target の exit code を process 
 ## 7. JSON の契約
 
 - 契約の版は `CONTRACT_VERSION`。code・両 schema・README・cli.ja.md の例はこの値に揃える。
-- `flash` の結果は経路によらず `result.flash` の 1 つの形: `bytes`、`family`、`programmer`(`stub` / `controller` / `loader` / `oep-loader` / `hid` / `isp` / `dfu`)、`verified`(bool。検証しなかったら null)、`running`(bool / null)、`skipped`、`scope`、経路が持つもの(`pages`、`rewritten`、`chip_id`、`seconds` など)。形は `docs/contract/commands.schema.json` の `flash_result`。
+- `flash` の結果は経路によらず `result.flash` の 1 つの形: `bytes`、`family`、`programmer`(`stub` / `controller` / `loader` / `oep-loader` / `hid` / `isp` / `dfu` / `weact-iap`)、`verified`(bool。検証しなかったら null)、`running`(bool / null)、`skipped`、`scope`、経路が持つもの(`pages`、`rewritten`、`chip_id`、`seconds` など)。形は `docs/contract/commands.schema.json` の `flash_result`。
 - 検証の結果は、どのコマンドでも `verified`(bool)。
 - 再試行は `retry` の event で出す(結果の field には持たない)。
 - firmware の版は、どこでも `"<major>.<minor>"` を 0 埋めしない形(例 "2.9"、"2.10")。
@@ -93,7 +93,7 @@ process の exit は tool のコードだけ。target の exit code を process 
 
 ## 11. udev の規則
 
-- `doctor --emit-udev` が出す `60-ch32rv.rules` には、WCH-Link、WCH の IAP / ISP(`4348:55e0`、`1a86:55e0`)、HID bootloader(`1209:b803`、`1209:b003`。USB と hidraw)、OEP の probe(`1209:4F45`。USB と hidraw)が入る。
+- `doctor --emit-udev` が出す `60-ch32rv.rules` には、WCH-Link、WCH の IAP / ISP(`4348:55e0`、`1a86:55e0`)、WeAct のロジアナ V2(`1a86:fe17`、`1a86:5537`、`1a86:5540`)、HID bootloader(`1209:b803`、`1209:b003`。USB と hidraw)、OEP の probe(`1209:4F45`。USB と hidraw)が入る。
 - ArduinoCore-CH32RV の CI は `doctor --emit-udev` との byte 一致を見るので、規則を変えるときは core と同時に出す。
 
 ## 12. firmware の既知の不良
@@ -103,7 +103,7 @@ process の exit は tool のコードだけ。target の exit code を process 
 
 ## 13. 文書の状態と運用
 
-- contract の README と cli.ja.md は「凍結候補(v1 の凍結で確定)」。
-- 「2 minor の deprecation」と「release ごとの schema 固定」は凍結後の規則で、凍結までは適用しない(破壊的変更をまとめて入れる)。
+- この文書・contract の README・cli.ja.md は、v1.0.0 以後は凍結する。文書は「v1.0.0 以後」という条件で書き、タグの前でも後でも正しい文にする。
+- 「2 minor の deprecation」と「release ごとの schema 固定」は v1.0.0 以後の規則で、それより前の版には適用しない(破壊的変更をまとめて入れる)。
 - 凍結した後も、今ある形を変えない追加は minor で足せる: port の scheme と discovery / monitor の protocol(例: V003 のソフトウェア USB のスケッチの住所と、そこから `--entry auto` でブートローダーへ移す動き。ArduinoCore-CH32RV が試作中)、コマンドと flag、JSON の field と `kind`、終了コードの予約の中の割り当て。利用者は、知らない field・protocol・scheme を飛ばす。今ある scheme・protocol・flag・field の意味と形は変えない。
 - 版の付け方(2026-12-01 のユーザーの判断): 1.0 では library crate も CLI と同じ版にする(workspace は版が 1 つ)。library は今までどおり API も semver も約束せず、ch32rv は完全一致(`=X.Y.Z`)で固定する。契約の版 `CONTRACT_VERSION` は 1.0 でも "5" のまま続け、JSON の形を変えたときだけ上げる(§7)。

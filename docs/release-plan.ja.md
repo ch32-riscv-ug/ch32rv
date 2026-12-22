@@ -1,7 +1,7 @@
 # リリース計画・手順
 
 - 方針: ベンチで実機検証したものを、crates.io の crate、全対象 OS のバイナリ、Arduino 対応込みで配布する。
-- **0.x はβ位置づけ**: 依存プロジェクト(ArduinoCore-CH32RV 等)に先に使ってもらい、要望・不足機能を取り込んでから **1.0 で正式リリース**。CHANGELOG は版ごとの差分。
+- **0.x はβ、1.0.0 以後が正式リリース**: 0.x の間に依存プロジェクト(ArduinoCore-CH32RV 等)に使ってもらい、要望・不足機能を取り込む。CHANGELOG は版ごとの差分。
 
 ## 1. 配布する crate(crates.io、依存順に publish)
 
@@ -67,7 +67,7 @@ Rust/crates.io は、あなたの他プロジェクトの分類にこう対応�
 - main が **branch protection** だと Actions からの bump commit push がブロックされうる。bot に例外を許すか、専用リリースブランチ運用にする。
 - **cargo-dist は使わない**(タグ起点で UI-bump フローに噛み合わないため手書きにした)。
 - **`prepare` の Verify が `cargo deny check` で落ちたら yank を疑う**: 依存 crate が crates.io で yank されると `error[yanked]: detected yanked crate (try cargo update -p <crate>)` で止まる。直前までローカルで通っていても CI は最新 index を見るので起こる。対処は提案どおり `cargo update -p <crate>`(patch 版へ)→ ゲート再実行 → lock を commit → workflow 再起動。CI 側は `Commit, tag, push` に達していないので remote に半端な状態は残らない。
-- **注意**: 開発機は Linux(WSL2)+ usbipd 越しの Windows ネイティブ。**Linux x64 = verified**。**Windows x64 = verified**(WCH 純正ドライバ経路 `ch32rv-usb-wch-win` で全5 probe の flash 往復まで実機確認。Zadig 不要)。**macOS / arm = experimental**(未実機)。Release ノートにこの verified 状況を明記する。
+- **注意**: 開発機は Linux(WSL2)+ usbipd 越しの Windows ネイティブ。**Linux x64 = verified**。**Windows x64 = verified**(WCH 純正ドライバ経路 `ch32rv-usb-wch-win` で全5 probe の flash 往復まで実機確認。Zadig 不要)。**macOS = experimental**(USB ISP の BOOT とアプリ経由、HID bootloader の書き込みは実機で通った。DFU と WCH-Link は未確認)。**arm = experimental**(未実機)。Release ノートにこの verified 状況を明記する。
 
 ### 2.1 crates.io への公開が途中で止まったとき
 
@@ -97,7 +97,7 @@ binary と GitHub Release は揃っても、crates.io への公開が途中で�
 1. **未コミット分をコミット & push**(ワークフローは `main` の release.yml を使う)。
 2. **新規 crate があれば bootstrap**: `cargo login <token>` → `scripts/first-publish.sh`（既存 crate は skip）。
 3. **その crate の Trusted Publisher 登録**（§1手順2）。
-4. **リリース起動**: Actions「Release」を **`level=minor` / `publish_crates=true`** で起動 → version bump → 全 crate をトークンレスpublish → 全OSバイナリ添付。
+4. **リリース起動**: Actions「Release」を **`level=minor` / `publish_crates=true`** で起動(1.0.0 にするときは `version=1.0.0`)→ version bump → 全 crate をトークンレスpublish → 全OSバイナリ添付。
 5. これ以降は新規 crate を足さない限り **手順 4 だけ**(bootstrap 不要)。
 
 > メモ: 新規 crate を追加した回だけ手順 2・3 が要る(crates.io は新規 crate の初回 publish にトークンが要り、TP は後付けだから)。既存 crate の版上げは常にトークンレス。
@@ -109,17 +109,17 @@ binary と GitHub Release は揃っても、crates.io への公開が途中で�
 決めること:
 
 - [ ] 一緒に凍結するもの: device-data の名前(chip / family / variant)、ArduinoCore-CH32RV が渡す flag とアドレス(`ch32rv-bootloader://WAIT_FOR_BOOT`、`ch32rv-app://`、`--unprotect` など)、OEP host の版。どれかが動くなら ch32rv の 1.0 を待つ。
-- [ ] 文書の状態: `docs/cli.ja.md` と contract の README の「凍結候補(v1 の凍結で確定)」を「確定」にする(`docs/freeze-decisions.ja.md` §の記述も合わせる)。
 
 確かめること:
 
 - [ ] 実機で未確認の経路:
-  - [ ] rv003usb(`1209:b003`)への `boot hid flash`(UIAPduino の `1209:b803` では確認済み)。
   - [ ] アプリ経由の `isp` で、5 秒待っても bootloader が来ずアプリが同じ位置に残っているときの頼み直し(0.37.0)。
 - [ ] §3 のリリース前チェック(Windows の WCH 純正ドライバ経路を含む)を 1.0 の候補で一通り通す。
 
 済:
 
+- [x] 文書の状態(2026-12-22): README・cli.ja.md・freeze-decisions・contract の README を「v1.0.0 以後は凍結」という条件の文にした(タグの前でも後でも正しいので、1.0.0 の時に直す所は無い)。
+- [x] rv003usb(`1209:b003`)への `boot hid flash`: CH32V006 の rv003usb の bootloader で書いて照合まで通った(cli.ja.md §4.8 の `boot hid flash`)。
 - [x] library crate の版(2026-12-01、ユーザーの判断): 1.0 で library も同じ版にし、API と semver は今までどおり約束しない(ch32rv は完全一致で固定)。[freeze-decisions.ja.md](freeze-decisions.ja.md) §13。
 - [x] JSON の契約版(2026-12-01、ユーザーの判断): 1.0 でも `CONTRACT_VERSION = "5"` のまま。形を変えたときだけ上げる。
 - [x] 依存の版(2026-12-01): 直接の依存はすべて最新のメジャー版(`cargo update` で clap 4.6.10、toml 1.2.3、sha2 0.11.3 などのパッチ版へ)。使っていない依存を外し(rustc の `unused_crate_dependencies` と cargo-machete で 0 件)、中身の無い `ch32rv-monitor` を消した。`cargo deny check` は 4 項目とも ok(使われていない ISC の許可を外した)。1.0 の候補を切るときに、もう一度最新と比べる。

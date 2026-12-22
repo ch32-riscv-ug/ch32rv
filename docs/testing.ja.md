@@ -122,5 +122,5 @@ CH32V205RCT6 / CH32X315MCU6 は WCH-LinkE で、Flash の書き込み・ペー�
 - **probe のストリームは遅く、1 転送を timeout 内に収める**(2026-09-16 実測、usbipd 越し): LinkE ~56 KB/s、**CH549 ~11 KB/s**。`read_mem` は 16 KiB 窓で発行する。**transport(read/write)経路を変えたら、CH549 と LinkE の両方で `flash` を read を挟まず 3 回以上連続させ、成功/失敗が交互にならないこと**と、`read` の dump が元 image とバイト一致することを確認する(dump の先頭 64 byte が `0xff` / `0xe339e339` なら timeout で残ったストリームを拾っている)。診断用に `crates/wchlink/examples/read_limit.rs`(単発 read のサイズごとの所要時間と残骸)がある。
 - **(旧)CH549 の read 癖**(上の一断面):
 - **Windows**: WCH 純正ドライバ経路は動くが遅い(64B ioctl)。WinUSB があればそちら。`ch32rv doctor` で判別。
-- **macOS**: 未検証(experimental)。このテストで verified 昇格を狙う。
+- **macOS**: experimental。USB ISP と HID bootloader の書き込みは実機で通った。WCH-Link と DFU は未検証。このテストで verified 昇格を狙う。
 - 問題報告時は **`--capture <file>`** の NDJSON を添付すると Linux 側で replay 解析しやすい。

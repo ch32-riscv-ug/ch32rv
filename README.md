@@ -12,15 +12,18 @@ probe-rs, wlink, minichlink, WCH OpenOCD, WCH-LinkUtility, and wchisp into one t
 verify/read/write, erase, recovery, option bytes, run-control + a GDB server, runtime monitors, probe
 management, a built-in device database, and the Arduino IDE integration protocols.
 
-> **Beta.** The `0.x` line is a beta for downstream projects (e.g. ArduinoCore-CH32RV) to integrate
-> against; the CLI and library APIs may still change before the `1.0` formal release.
+> **Stability.** From `1.0.0` on, the CLI, the port addresses, the exit codes and the `--json` output
+> change by addition: a command or flag to be removed warns for two minor releases first, and a
+> breaking change of the JSON raises its own contract version. `0.x` releases are a beta and may
+> change anything. The library crates are parts of the CLI and promise no API or semver at any
+> version.
 >
 > **Verified scope.** Exercised end-to-end on the bench with CH32V003, V006, V103, V203, V205,
 > V307, X035, X315, L103 and H417. A family without WCH's flash loader stub is programmed with
 > ch32rv's own RAM loader (the same loader writes through OEP probes).
 > Prebuilt binaries are provided for Linux / macOS / Windows; **Linux x86_64 and Windows
-> x86_64 are verified**, macOS and the arm targets are **experimental** (not yet validated on real
-> hardware). On Windows it works with WCH's stock driver as installed by WCH-LinkUtility — **no Zadig
+> x86_64 are verified**, macOS and the arm targets are **experimental** (on macOS, writing through
+> the USB ISP and HID bootloaders has been run; the rest has not been validated on real hardware). On Windows it works with WCH's stock driver as installed by WCH-LinkUtility — **no Zadig
 > / WinUSB swap needed** (see [Windows](#windows-usb-driver)).
 
 ## Install
