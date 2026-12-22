@@ -76,7 +76,7 @@
         "properties": {
           "code": {
             "type": "string",
-            "description": "警告の名前。開いた語彙: 名前は凍結し(別の意味で使い回さない)、足すことはある。知らない名前は読み飛ばしてよい。警告があっても ok は変わらない(例: fw-known-bad, target-unverified, sku-provisional, speed-rounded)"
+            "description": "警告の名前。開いた語彙: 名前は変えず(別の意味で使い回さない)、足すことはある。知らない名前は読み飛ばしてよい。警告があっても ok は変わらない(例: fw-known-bad, target-unverified, sku-provisional, speed-rounded)"
           },
           "msg": { "type": "string", "description": "人向け。文面は約束しない" }
         }
@@ -93,7 +93,7 @@
         },
         "kind": {
           "type": "string",
-          "description": "機械可読の名前(例: device-not-found, target-no-response, transfer-failed)。開いた語彙: 名前は凍結し(別の意味で使い回さない)、足すことはある。知らない kind は同じ code の帯の意味で扱う"
+          "description": "機械可読の名前(例: device-not-found, target-no-response, transfer-failed)。開いた語彙: 名前は変えず(別の意味で使い回さない)、足すことはある。知らない kind は同じ code の帯の意味で扱う"
         },
         "msg": { "type": "string", "description": "人向け。文面は約束しない" },
         "hint": { "type": "string", "description": "次の一手 (人向け。文面は約束しない)" },

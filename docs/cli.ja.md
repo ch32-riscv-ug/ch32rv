@@ -1,6 +1,6 @@
 # ch32rv CLI 仕様: コマンド体系
 
-- 状態: ch32rv の v1.0.0 以後は凍結(変え方は §6)。それより前の版では変わりうる。契約は docs/freeze-decisions.ja.md が決める。ch32rv のコマンド体系、共通の契約(global、出力、exit)、コマンドごとの動きを書く。ここに書いたコマンドと flag は、すべて今の CLI にある
+- 状態: ch32rv の v1.0.0 からは互換を保つ(変え方は §6)。それより前の版では変わりうる。契約は docs/freeze-decisions.ja.md が決める。ch32rv のコマンド体系、共通の契約(global、出力、exit)、コマンドごとの動きを書く。ここに書いたコマンドと flag は、すべて今の CLI にある
 - 根拠: [requirements.ja.md](requirements.ja.md) の吸収マップ
 
 ## 1. 設計原則
@@ -204,7 +204,7 @@ chip = "CH32V203C8T6"
 
 - **語彙の約束**:
   - `error.code` と NDJSON の `ev` は開いている。値を足すことがあり、知らない `ev` の行は読み飛ばす。知らない `error.code` は §3.6 の帯の意味で扱う。
-  - `error.kind` と `warnings[].code` は開いた語彙として名前を約束する。名前は凍結し、別の意味で使い回さない。足すことはある。知らない `kind` は同じ `error.code` の帯の意味で扱う。
+  - `error.kind` と `warnings[].code` は開いた語彙として名前を約束する。名前は変えず、別の意味で使い回さない。足すことはある。知らない `kind` は同じ `error.code` の帯の意味で扱う。
   - warning は `ok` を変えない。`--json` では warning はすべて `warnings[]` に出し、stderr には出さない。
   - `msg` と `hint` は人向けで、文面は約束しない。
 
@@ -757,7 +757,7 @@ Arduino 専用の書き込みロジックは持たない。recipe は §5 の通
     - monitor(`--protocol ch32rv-hid`): source は `hid` だけ(ボーレートなどは出さない)。その位置の HID シリアルを開く。居ない間(bootloader の間、抜かれた間)は 300 ms ごとに探し直し、1 回だけ `[ch32rv monitor] waiting for the HID serial at <topology> …` の行を出す(その間の入力は捨てる)。応えなくなって 3 秒で落として探し直す。8-1 で、開いたまま `boot hid flash --device ch32rv-hid://…` をはさみ、書き込みの後も同じ monitor で echo が返った。
 - **monitor(ArduinoCore-CH32RV `docs/oep-workflow.ja.md` §6)**: platform.txt の `pluggable_monitor.pattern.<protocol>` に登録し、protocol を `--protocol` で渡す(既定 `serial`)。arduino-cli 1.3.1 は DESCRIBE の `protocol` を port の protocol と照合し、違うと OPEN の前に止まる(ArduinoCore-CH32RV の実測)。
   - **DESCRIBE**: キーは `port_description`、列挙の値は `value`(arduino-cli が読むキー)。設定は `source`(label「Monitor Source」)/ `baudrate`(「Baud Rate (UART)」)/ `dtr`(「DTR (UART)」)/ `rts`(「RTS (UART)」)の 4 つだけ(2026-11-26。label は ArduinoCore-CH32RV のツールメニューと利用者向けの表示にそろえた)。
-    - `source`(凍結の表、docs/freeze-decisions.ja.md §3。先頭が既定):
+    - `source`(表は docs/freeze-decisions.ja.md §3。先頭が既定):
 
       | protocol | source |
       |---|---|
@@ -843,7 +843,7 @@ ch32rv doctor                             # 動かない時の一手目
   - command と flag は追加のみ。廃止する場合は 2 minor 版の deprecation 警告を挟む。
   - exit code は追加のみ(§3.6 の帯を守る)。
   - `--json` の schema は `docs/contract/` に置き、release ごとに固定する。schema は知らない field を禁じない。実際の出力は試験(cli/tests/contract.rs、ほかの試験の `--json` も)で schema と照合する。
-  - `error.kind` と `warnings[].code` の名前は凍結する(§3.5)。
+  - `error.kind` と `warnings[].code` の名前は変えない(§3.5)。
 
 ## 7. 参照
 

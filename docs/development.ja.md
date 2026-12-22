@@ -55,4 +55,4 @@ OEP consumer tests の CI でも実行する。
 - **constructor 動詞**: HW を掴むものは `open`、lock は `acquire`、純粋/借用は `new`、名前付き生成は `builtin`/`parse`。
 - **pub フィールド**: plain data 構造体はフィールド公開でよいが、不変条件を持ちうる型(`FlashParams`/`FlashCtrlProfile` 等)は将来 accessor 化が破壊になる点に注意。UsbDeviceInfo 等 backend を包む型は accessor。
 - **timeout モデル**: `WchLink` はセッションに timeout を持つ(`set_timeout`)。`--timeout` は transport(1 転送)専用、`--duration` は streaming コマンドの実行長。
-- **contract**: JSON の envelope/キー/exit code は `ch32rv-contract`。`result` のキーは snake_case、同一概念は同名(`addr`/`family`/`scope`/`verified`/`firmware`/`firmware_mode`/`flash_bytes`)、二値は bool。exit code 数値は凍結(`exit.rs` の test が固定)。破壊時のみ `CONTRACT_VERSION` を上げる。
+- **contract**: JSON の envelope/キー/exit code は `ch32rv-contract`。`result` のキーは snake_case、同一概念は同名(`addr`/`family`/`scope`/`verified`/`firmware`/`firmware_mode`/`flash_bytes`)、二値は bool。exit code の数値は変えない(`exit.rs` の test が固定)。破壊時のみ `CONTRACT_VERSION` を上げる。
