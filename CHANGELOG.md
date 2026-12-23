@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- (EN) `arduino monitor --protocol` takes `ch32rv-ota` and `ch32rv-iap`, the two protocols `arduino discovery` lists that it refused. A `ch32rv-ota` port has no console: OPEN says so and names the ports that do. A `ch32rv-iap` port opens the CDC port of what runs there, if it has one. Requested by [core].
+- (JA) `arduino monitor --protocol` が `ch32rv-ota` と `ch32rv-iap` を受ける(`arduino discovery` が出すのに断っていた 2 つ)。`ch32rv-ota` の口には見るものが無いので、OPEN でそう伝え、どの口を選べばよいかを示す。`ch32rv-iap` の口は、そこで走っているものの CDC があれば開く。[core] の依頼。
+
 ## 0.66.0 - 2026-12-23
 
 - (EN) An image that says which chip it is built for is not written to another chip: `flash`, `run`, `isp flash`, `boot hid|dfu|iap flash`, `ota flash` and `recover --image` compare it with `--chip`, or without `--chip` with the chip found, and stop with exit 23 before writing. An ELF says it in `.ch32rv.info` (`chip=`, a section that takes no flash); a `.bin` / `.hex` in 8 bytes at 0x18 of the image, two reserved vector slots (`V307VCT6`, or `V307` and four zeros). ArduinoCore-CH32RV writes both. An image that says nothing, such as another tool's, is written as before; `ota flash` over UDP warns about one when there is no `--chip` (`image-chip-unknown`). `--allow-other-chip` writes an image for another chip anyway. DFU, IAP and espota do not tell the chip, so there only `--chip` is compared. A CH32V203 image sent to a CH32V407 over the network left it unable to start until its BOOT0 button was held at a reset.

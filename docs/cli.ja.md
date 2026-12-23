@@ -763,7 +763,7 @@ ch32rv arduino discovery       Pluggable Discovery protocol(stdio JSON)。WCH-Li
                                (protocol ch32rv-bootloader、label "USB bootloader (waits for BOOT)")をいつも出す
 ch32rv arduino monitor [--protocol <p>]
                                Pluggable Monitor protocol(stdio JSON)。--protocol は serial / wchlink / oep /
-                               ch32rv-app / ch32rv-isp / ch32rv-hid / ch32rv-bootloader。serial port・wchlink://・oep://・ch32rv-app:// の port を受け、
+                               ch32rv-app / ch32rv-isp / ch32rv-hid / ch32rv-iap / ch32rv-ota / ch32rv-bootloader。serial port・wchlink://・oep://・ch32rv-app:// の port を受け、
                                source を双方向に wrap する
 ```
 
@@ -787,7 +787,7 @@ Arduino 専用の書き込みロジックは持たない。recipe は §5 の通
       | `wchlink` | `auto`、`uart`、`dmdata`、`dmseq`、`sdi`、`rtt` |
       | `oep` | `auto`、`dmseq`、`dmdata`、`sdi`、`fixture-uart`、`rtt` |
 
-      `wchlink` の `uart`(既定)は、その Link の CDC(`probe list` の `ports` と同じ逆引き)を `serial` の `uart` と同じに開く(attach も lock もしない)。`fixture-uart` は無い。`ch32rv-app` / `ch32rv-isp` の source は `serial` と同じ並び。`ch32rv-hid` は `hid` だけ。`--protocol` はこの 6 つだけを受け、ほかは usage(exit 2)。
+      `wchlink` の `uart`(既定)は、その Link の CDC(`probe list` の `ports` と同じ逆引き)を `serial` の `uart` と同じに開く(attach も lock もしない)。`fixture-uart` は無い。`ch32rv-app` / `ch32rv-isp` / `ch32rv-iap` / `ch32rv-ota` / `ch32rv-bootloader` の source は `serial` と同じ並び。`ch32rv-hid` は `hid` だけ。`ch32rv-isp`・`ch32rv-ota`・`ch32rv-bootloader` の OPEN は、見るものが無いと断る。`--protocol` はこの 9 つだけを受け、ほかは usage(exit 2)。
     - `baudrate` / `dtr` / `rts`: `uart` 用。値と既定は組み込みの serial-monitor と同じ(9600、on、on)。他の source でも受けて無視する。開いたまま変えるとすぐ効く。
     - `chip` / `speed` は出さない(0.35.1 までは出していた)。IDE 2 は一度出された設定を pluggable-monitor-settings.json に値の一覧ごと保存し、開くたびに送り返して板の既定より優先する(arduino-ide#2988)。画面にも出ず、core も渡さない設定は、古い値で固まるだけだった(保存された型番は、板の Part Number を変えた後の OPEN を失敗させた)。CONFIGURE で送られてきた `chip` / `speed` は受けて無視する(そうした保存のファイルでも開ける)。照合と debug の速さには、コマンド行の `--chip` / `--speed` が効く。
   - **OPEN の address**: `wchlink://<serial>`、`oep://<probe>[/<port>[/<target>]][?via=<経路>]`(`--probe` と同じに解く)、または serial port の path(`--probe` と同じ逆引きで WCH probe を引く)。probe の無い素の serial port は `uart` だけが使え、他の source は OPEN が error。解決・source の open・TCP 接続までを OPEN の中で済ませ、失敗は OPEN の error(arduino-cli は exit 1 で message を出す)。

@@ -236,6 +236,46 @@ fn a_bin_for_another_chip_is_refused_unless_allowed() {
     let _ = std::fs::remove_file(img);
 }
 
+/// The IDE may open the monitor on the port it uploads through: told there is nothing to show.
+#[test]
+fn the_monitor_says_an_upload_port_has_no_console() {
+    use std::io::Write as _;
+    for (protocol, address, says) in [
+        (
+            "ch32rv-ota",
+            "ch32rv-ota://192.0.2.1",
+            "network upload port",
+        ),
+        ("ch32rv-iap", "ch32rv-iap://999-9", "no serial (CDC) port"),
+    ] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_ch32rv"))
+            .args(["arduino", "monitor", "--protocol", protocol])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // The monitor connects back here first, and stdin stays open until OPEN is answered.
+        let ide = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = ide.local_addr().unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        write!(stdin, "HELLO 1 \"t\"\nDESCRIBE\nOPEN {client} {address}\n").unwrap();
+        let mut said: Vec<serde_json::Value> = Vec::new();
+        for v in serde_json::Deserializer::from_reader(child.stdout.take().unwrap()).into_iter() {
+            said.push(v.unwrap());
+            if said.last().unwrap()["eventType"] == "open" {
+                break;
+            }
+        }
+        drop(stdin);
+        let _ = child.wait();
+        let of = |e: &str| said.iter().find(|v| v["eventType"] == e).unwrap();
+        assert_eq!(of("describe")["port_description"]["protocol"], protocol);
+        let open = of("open");
+        assert_eq!(open["error"], true, "{open}");
+        assert!(open["message"].as_str().unwrap().contains(says), "{open}");
+    }
+}
+
 #[test]
 fn listed_for_the_command_and_the_ide() {
     let addr = board();

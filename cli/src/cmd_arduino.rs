@@ -951,7 +951,7 @@ impl Settings {
             "wchlink" => &WCHLINK_SOURCES,
             "oep" => &OEP_SOURCES,
             "ch32rv-hid" => &HID_SOURCES,
-            // serial / ch32rv-app (its CDC) / ch32rv-isp / ch32rv-bootloader: the
+            // serial / ch32rv-app and ch32rv-iap (their CDC) / ch32rv-isp / ch32rv-ota / ch32rv-bootloader: the
             // UART source only.
             _ => &SERIAL_SOURCES,
         };
@@ -1355,6 +1355,12 @@ fn resolve_address(address: &str) -> Result<Resolved, String> {
             oep: None,
             hid: Some(t.to_owned()),
         });
+    }
+    if address.starts_with(crate::cmd_ota::OTA_SCHEME) {
+        return Err(
+            "this is the board's network upload port; it has no console to monitor (pick the board's serial or debug probe port)"
+                .to_owned(),
+        );
     }
     if address.starts_with(crate::cmd_isp::BOOTLOADER_SCHEME) {
         return Err(
