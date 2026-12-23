@@ -81,11 +81,70 @@ pub struct LoaderPlan {
     /// ja: モードのビットが立っているときの消去単位(DB の flash_mode_bit / page_erase_bytes_dual)。
     /// 消す前に target から読み、1 ならこちらを使う。
     pub page_dual: Option<PageDual>,
-    /// en: The IWDG key register to reload (0xAAAA) before each run, when the hart was halted in
-    /// place rather than reset (`flash --before halt`): a watchdog the sketch started keeps
-    /// counting while the loader runs. None after a reset-halt (the default).
-    /// ja: その場で止めたとき(`--before halt`)、run の前に IWDG を再装填する key レジスタ。
-    pub watchdog_kr: Option<u32>,
+    /// en: The family's IWDG: its timeout is stretched before the first run and it is reloaded
+    /// before each. A reset-halt does not stop one that starts by itself (USER IWDG_SW = 0), nor
+    /// a halt in place one the sketch started, and it counts while the loader runs.
+    /// ja: family の IWDG。最初の run の前に期限を延ばし、run ごとに再装填する。reset しても、自動で
+    /// 始まる IWDG(USER の IWDG_SW = 0)は止まらず、loader が走る間も数え続ける。
+    pub iwdg: Option<Iwdg>,
+}
+
+/// en: Where a family has its independent watchdog, and the RCC_RSTSCKR whose LSIRDY (bit 1) says
+/// that its clock runs. ja: IWDG の番地と、そのクロック(LSI)が動いているかを示す RCC_RSTSCKR。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Iwdg {
+    pub ctlr: u32,
+    pub rstsckr: u32,
+}
+
+/// en: The IWDG of a CH32 family: 0x4000_3000 on every CH32 but CH32M030, which has none (EVT
+/// `IWDG_BASE`); RCC_RSTSCKR is at 0x4002_1028 on CH32H41x (PLLCFGR before INTR), 0x4002_1024
+/// elsewhere. ja: CH32 の IWDG(M030 には無い)。
+pub fn iwdg(family: &str) -> Option<Iwdg> {
+    let f = family.to_ascii_uppercase();
+    (f.starts_with("CH32") && !f.starts_with("CH32M030")).then_some(Iwdg {
+        ctlr: 0x4000_3000,
+        rstsckr: if f.starts_with("CH32H41") {
+            0x4002_1028
+        } else {
+            0x4002_1024
+        },
+    })
+}
+
+/// en: Give a running IWDG its longest timeout (prescaler 256, reload 0xFFF: 26 s at the 40 kHz
+/// LSI, 8 s at 128 kHz) and reload it. It cannot be stopped, and by default one that starts by
+/// itself fires after about 0.4 s: less than WCH's stub takes to program an erased flash, which it
+/// does without reloading it (its erase loop does), so the part was reset mid-write (CH32V307,
+/// 2026-12-23). The next system reset puts the defaults back. Nothing is written when the LSI is
+/// off (no IWDG runs then). The hart must be halted. `Ok(true)`: stretched.
+/// ja: 動いている IWDG の期限を最長にして再装填する。IWDG は止められず、自動で始まるものは約 0.4 秒で
+/// reset する。WCH の stub は消去の待ちでしか再装填しないので、全消去の後の書き込みの途中で reset
+/// された。次の system reset で元に戻る。LSI が止まっていれば(IWDG は動いていない)何も書かない。
+pub fn stretch_iwdg<T: TargetAccess + ?Sized>(t: &mut T, w: Iwdg) -> Result<bool, DmiError> {
+    let word = |t: &mut T, a: u32| -> Result<u32, DmiError> {
+        Ok(t.read_words(a, 1)?.first().copied().unwrap_or(0))
+    };
+    if word(t, w.rstsckr)? & 0x2 == 0 {
+        return Ok(false);
+    }
+    t.write_words(w.ctlr, &[0xAAAA])?;
+    // PSCR and RLDR take a write only after the key, and only while STATR (PVU, RVU) is clear.
+    let settle = |t: &mut T| -> Result<(), DmiError> {
+        for _ in 0..50 {
+            if word(t, w.ctlr + 12)? & 0x3 == 0 {
+                break;
+            }
+        }
+        Ok(())
+    };
+    settle(t)?;
+    t.write_words(w.ctlr, &[0x5555])?;
+    t.write_words(w.ctlr + 4, &[6])?;
+    t.write_words(w.ctlr + 8, &[0xFFF])?;
+    settle(t)?;
+    t.write_words(w.ctlr, &[0xAAAA])?;
+    Ok(true)
 }
 
 /// The register bit that switches a family's erase page, and the page while it is set.
@@ -144,7 +203,7 @@ pub fn plan_for_family(family: &str) -> Option<LoaderPlan> {
                 SRAM
             },
             page_dual: dual,
-            watchdog_kr: None,
+            iwdg: iwdg(family),
         });
     }
     let page = geo.fast_program;
@@ -170,7 +229,7 @@ pub fn plan_for_family(family: &str) -> Option<LoaderPlan> {
         page,
         ram: SRAM,
         page_dual: None,
-        watchdog_kr: None,
+        iwdg: iwdg(family),
     })
 }
 
@@ -288,8 +347,8 @@ fn run_batch<T: TargetAccess + ?Sized>(
 ) -> Result<Run, LoaderError> {
     let buffer = plan.ram + BUFFER_OFFSET;
     t.write_words(buffer, &words(content))?;
-    if let Some(kr) = plan.watchdog_kr {
-        t.write_words(kr, &[0xAAAA])?;
+    if let Some(w) = plan.iwdg {
+        t.write_words(w.ctlr, &[0xAAAA])?;
     }
     let regs = [
         (regno::A0, addr),
@@ -337,7 +396,7 @@ fn batches(pages: &[(u32, Vec<u8>)], idx: &[usize], page: u32, max: usize) -> Ve
 }
 
 /// en: Program `segments` (flash addresses) with `plan`. The hart must be halted - reset-halt it
-/// first so a running watchdog cannot reset the part mid-write. `progress(done, total)` counts
+/// first, so what the sketch left running cannot touch the RAM; a running IWDG is stretched here. `progress(done, total)` counts
 /// pages. The FLASH controller is locked again at the end, on every path.
 /// ja: `segments` を `plan` で書く。hart は止めておくこと(走っている IWDG に途中で reset させない
 /// よう reset-halt してから)。最後に、どの経路でも FLASH controller を lock し直す。
@@ -354,7 +413,11 @@ pub fn program<T: TargetAccess + ?Sized>(
         plan.page = d.page;
     }
     unlock(t)?;
-    let r = program_unlocked(t, plan, segments, progress);
+    // After `unlock`: it resets the part when a key was lost, which ends the stretch.
+    let r = match plan.iwdg.map(|w| stretch_iwdg(t, w)) {
+        Some(Err(e)) => Err(e.into()),
+        _ => program_unlocked(t, plan, segments, progress),
+    };
     let relock = lock(t);
     let report = r?;
     relock?;
@@ -458,6 +521,11 @@ fn program_unlocked<T: TargetAccess + ?Sized>(
 mod tests {
     use super::*;
 
+    const IWDG: Option<Iwdg> = Some(Iwdg {
+        ctlr: 0x4000_3000,
+        rstsckr: 0x4002_1024,
+    });
+
     #[test]
     fn plans_come_from_the_db() {
         assert_eq!(
@@ -467,7 +535,7 @@ mod tests {
                 page: 256,
                 ram: SRAM,
                 page_dual: None,
-                watchdog_kr: None
+                iwdg: IWDG
             })
         );
         assert_eq!(
@@ -482,7 +550,7 @@ mod tests {
                 page: 256,
                 ram: SRAM,
                 page_dual: None,
-                watchdog_kr: None
+                iwdg: IWDG
             })
         );
         assert_eq!(
@@ -492,7 +560,7 @@ mod tests {
                 page: 4096,
                 ram: SRAM,
                 page_dual: None,
-                watchdog_kr: None
+                iwdg: IWDG
             })
         );
         assert_eq!(
@@ -502,7 +570,7 @@ mod tests {
                 page: 128,
                 ram: SRAM,
                 page_dual: None,
-                watchdog_kr: None
+                iwdg: IWDG
             })
         );
         // H417: the X315 mechanism, despite the row's `conflict` (RM text only), with the loader
@@ -518,7 +586,7 @@ mod tests {
                     bit: 28,
                     page: 8192
                 }),
-                watchdog_kr: None
+                iwdg: iwdg("CH32H417")
             })
         );
         // CH32M030 loads its buffer 64 bits at a time: its own mode, 128-byte pages.
@@ -529,7 +597,7 @@ mod tests {
                 page: 128,
                 ram: SRAM,
                 page_dual: None,
-                watchdog_kr: None
+                iwdg: None
             })
         );
         assert_eq!(
@@ -539,7 +607,7 @@ mod tests {
                 page: 4096,
                 ram: SRAM,
                 page_dual: None,
-                watchdog_kr: None
+                iwdg: IWDG
             })
         );
         assert_eq!(plan_for_family("CH32NOPE"), None);
@@ -671,5 +739,83 @@ mod tests {
         // j main ; ebreak at +4
         assert_eq!(&LOADER[4..8], &0x0010_0073u32.to_le_bytes());
         assert!(LOADER.len() < BUFFER_OFFSET as usize);
+    }
+
+    /// Register writes, over a part whose RCC_RSTSCKR reads `rstsckr`.
+    struct Regs {
+        rstsckr: u32,
+        writes: Vec<(u32, u32)>,
+    }
+
+    impl ch32rv_dmi::DtmAccess for Regs {
+        fn dmi_read(&mut self, _: u8) -> Result<u32, DmiError> {
+            unreachable!()
+        }
+        fn dmi_write(&mut self, _: u8, _: u32) -> Result<(), DmiError> {
+            unreachable!()
+        }
+        fn dmi_nop(&mut self) -> Result<(), DmiError> {
+            unreachable!()
+        }
+    }
+
+    impl TargetAccess for Regs {
+        fn max_block_words(&self) -> usize {
+            64
+        }
+        fn read_words(&mut self, addr: u32, count: usize) -> Result<Vec<u32>, DmiError> {
+            let v = if addr == 0x4002_1024 { self.rstsckr } else { 0 };
+            Ok(vec![v; count])
+        }
+        fn write_words(&mut self, addr: u32, words: &[u32]) -> Result<(), DmiError> {
+            self.writes.push((addr, words[0]));
+            Ok(())
+        }
+        fn run_until_halt(
+            &mut self,
+            _: u32,
+            _: &[(u16, u32)],
+            _: &[u16],
+            _: Duration,
+        ) -> Result<ch32rv_dmi::RunResult, DmiError> {
+            unreachable!()
+        }
+        fn halt(&mut self) -> Result<(), DmiError> {
+            Ok(())
+        }
+        fn resume_once(&mut self) -> Result<(), DmiError> {
+            Ok(())
+        }
+        fn reset(&mut self, _: ResetMode) -> Result<ch32rv_dmi::ResetResult, DmiError> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn a_running_iwdg_is_stretched_and_a_stopped_one_left_alone() {
+        let mut t = Regs {
+            rstsckr: 0x3000_0002,
+            writes: Vec::new(),
+        };
+        assert!(stretch_iwdg(&mut t, IWDG.unwrap()).unwrap());
+        assert_eq!(
+            t.writes,
+            [
+                (0x4000_3000, 0xAAAA),
+                (0x4000_3000, 0x5555),
+                (0x4000_3004, 6),
+                (0x4000_3008, 0xFFF),
+                (0x4000_3000, 0xAAAA),
+            ]
+        );
+        let mut t = Regs {
+            rstsckr: 0x1000_0000,
+            writes: Vec::new(),
+        };
+        assert!(!stretch_iwdg(&mut t, IWDG.unwrap()).unwrap());
+        assert!(t.writes.is_empty());
+        assert_eq!(iwdg("CH32M030"), None);
+        assert_eq!(iwdg("CH641"), None);
+        assert_eq!(iwdg("CH32H417").unwrap().rstsckr, 0x4002_1028);
     }
 }

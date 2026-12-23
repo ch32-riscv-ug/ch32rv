@@ -399,6 +399,15 @@ impl OnTarget<'_, '_> {
         }
     }
 
+    /// [`hold_watchdog`] on this connection.
+    fn hold_watchdog(&mut self, family: &str) {
+        match self {
+            OnTarget::Wch(s) => hold_watchdog(&mut ch32rv_dmi::DmTarget::new(s.link()), family),
+            OnTarget::Oep(x) => hold_watchdog(&mut x.t, family),
+            OnTarget::OepHart(..) => {}
+        }
+    }
+
     /// A system reset that applies new option bytes (the target runs after it).
     pub(crate) fn system_reset(&mut self) {
         match self {
@@ -707,29 +716,15 @@ pub(crate) fn watchdog_freeze(family: &str) -> Option<WatchdogFreeze> {
     }
 }
 
-/// en: IWDG_CTLR (the key register) where a family has an IWDG: 0x4000_3000 on every CH32 but
-/// CH32M030, which has none (EVT `IWDG_BASE`). Writing 0xAAAA reloads the counter; a stopped IWDG
-/// stays stopped. ja: IWDG の key レジスタ(M030 は IWDG が無い)。0xAAAA で再装填(止まっていれば
-/// そのまま)。
-pub(crate) fn iwdg_key_register(family: &str) -> Option<u32> {
-    let f = family.to_ascii_uppercase();
-    (f.starts_with("CH32") && !f.starts_with("CH32M030")).then_some(0x4000_3000)
-}
-
-/// en: `flash --before halt`: stop the hart where it runs - no reset, so a board whose reset its
-/// USB host sees (a USB device powered by its port: the hub took a reset for an unplug and cut
-/// the port's power) is left alone - and freeze the watchdogs while it is halted (best effort:
-/// set on what the family has, a failure is not reported - the loader also feeds the IWDG before
-/// each run, see [`iwdg_key_register`]).
-/// ja: `flash --before halt`: reset せずにその場で止める(reset を host が抜き差しと見る USB 給電の
-/// 板向け)。止まっている間の watchdog を止める(できるところだけ。loader も run の前に IWDG に餌をやる)。
-pub(crate) fn halt_in_place<T: ch32rv_dmi::TargetAccess>(
-    t: &mut T,
-    family: &str,
-) -> Result<(), ch32rv_dmi::DmiError> {
-    t.halt()?;
+/// en: Before a write, with the hart halted: freeze the watchdogs while it is halted (between a
+/// stub's packets too) and give a running IWDG its longest timeout for when a stub or loader runs
+/// (see [`ch32rv_flash::loader::stretch_iwdg`]). A reset-halt does not stop an IWDG that starts by
+/// itself. Best effort.
+/// ja: 書く前に(hart は止めておく)、止まっている間の watchdog を止め、stub や loader が走る間のために
+/// 動いている IWDG の期限を延ばす。自動で始まる IWDG は reset-halt では止まらない。できるところだけ。
+pub(crate) fn hold_watchdog<T: ch32rv_dmi::TargetAccess>(t: &mut T, family: &str) {
     if ch32rv_usb::replay::active() {
-        return Ok(());
+        return;
     }
     match watchdog_freeze(family) {
         Some(WatchdogFreeze::Csr(bits)) => {
@@ -748,6 +743,28 @@ pub(crate) fn halt_in_place<T: ch32rv_dmi::TargetAccess>(
         }
         None => {}
     }
+    if let Some(w) = ch32rv_flash::loader::iwdg(family) {
+        let _ = ch32rv_flash::loader::stretch_iwdg(t, w);
+    }
+}
+
+/// en: `flash --before halt`: stop the hart where it runs - no reset, so a board whose reset its
+/// USB host sees (a USB device powered by its port: the hub took a reset for an unplug and cut
+/// the port's power) is left alone - and freeze the watchdogs while it is halted (best effort:
+/// set on what the family has, a failure is not reported), and stretch a running IWDG, which
+/// counts again while a stub or loader runs.
+/// ja: `flash --before halt`: reset せずにその場で止める(reset を host が抜き差しと見る USB 給電の
+/// 板向け)。止まっている間の watchdog を止める(できるところだけ)。stub や loader が走る間はまた
+/// 数えるので、動いている IWDG の期限も延ばす。
+pub(crate) fn halt_in_place<T: ch32rv_dmi::TargetAccess>(
+    t: &mut T,
+    family: &str,
+) -> Result<(), ch32rv_dmi::DmiError> {
+    t.halt()?;
+    if ch32rv_usb::replay::active() {
+        return Ok(());
+    }
+    hold_watchdog(t, family);
     halve_hclk_for_flash(t, family);
     Ok(())
 }
@@ -1001,6 +1018,8 @@ fn program_option(cli: &Cli, cmd: &str, new: &[u8; 16]) -> ExitCode {
                 None,
             );
         }
+        // A reset between the erase and the write would leave the option bytes erased (protected).
+        t.hold_watchdog(db_family);
         let before = {
             let before = match t.read_mem(base, 16) {
                 Ok(v) => v,
@@ -1726,7 +1745,7 @@ mod ram_tests {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::{
-        BLANKET_FACTORY, WatchdogFreeze, iwdg_key_register, option_base, option_bytes_plausible,
+        BLANKET_FACTORY, WatchdogFreeze, option_base, option_bytes_plausible,
         option_method_warning, parse_hex16, reset_flags_register, reset_user_byte, unprotect_image,
         watchdog_freeze, writable_flash,
     };
@@ -1781,9 +1800,6 @@ mod tests {
             Some(WatchdogFreeze::Mmio(0xE000_D004, 0x2))
         );
         assert_eq!(watchdog_freeze("CH641"), None);
-        assert_eq!(iwdg_key_register("CH32V003"), Some(0x4000_3000));
-        assert_eq!(iwdg_key_register("CH32M030"), None);
-        assert_eq!(iwdg_key_register("CH641"), None);
     }
 
     #[test]

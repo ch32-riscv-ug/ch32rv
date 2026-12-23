@@ -1673,7 +1673,7 @@ fn flash_attached(
             .map_or_else(|| family.clone(), |p| p.sku);
         return crate::cmd_flash::protected_refusal(cli, CMD, &part);
     }
-    let Some(mut plan) = ch32rv_flash::loader::plan_for_family(&family) else {
+    let Some(plan) = ch32rv_flash::loader::plan_for_family(&family) else {
         return fail(
             cli,
             CMD,
@@ -1739,20 +1739,17 @@ fn flash_attached(
     // mid-write - or, `--before halt`, where it runs: no reset, which a USB host sees on a board
     // that is a USB device (UIAPduino: its D- dropped, the hub took it for an unplug, retried the
     // enumeration of the halted chip and cut the port's power, which is the board's: a POR
-    // mid-write); the watchdogs are frozen and the IWDG reloaded before each loader run.
+    // mid-write); the watchdogs are frozen while it is halted. A running IWDG is stretched.
     // ja: 最初の命令の前で止める(watchdog に途中で reset させない)。`--before halt` は reset せずに
     // その場で(USB の板では reset を host が抜き差しと見て、ハブが口の電源を切った)。watchdog は止め、
-    // loader の run の前に IWDG を再装填する。
+    // 動いている IWDG は期限を延ばす。
     // `--before auto`: whether the target's USB is in use by a host (usb_host); a software USB's
     // D- is held low while it is halted. ja: USB がホストに使われているかで決める。
     *begun = true;
     let stop = crate::usb_host::decide(&mut t, &family, args.before);
     crate::usb_host::note(cli, args.before, &stop);
     let stopped = match stop.mode {
-        crate::args::BeforeMode::Halt => {
-            plan.watchdog_kr = crate::cmd_target::iwdg_key_register(&family);
-            crate::cmd_target::halt_in_place(&mut t, &family)
-        }
+        crate::args::BeforeMode::Halt => crate::cmd_target::halt_in_place(&mut t, &family),
         _ => t.reset(ResetMode::HaltAtReset).map(|_| ()),
     };
     if let Err(e) = stopped {
@@ -1764,6 +1761,8 @@ fn flash_attached(
             None,
         );
     }
+    // A chip erase comes before the loader, which stretches it again.
+    crate::cmd_target::hold_watchdog(&mut t, &family);
     let parked = family == "CH32H417" && park_v5f(&mut t);
     if parked && cli.verbose > 0 {
         eprintln!("note: before writing: core 1 (V5F) was running; halted it for the write");

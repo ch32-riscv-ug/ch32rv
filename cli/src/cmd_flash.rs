@@ -155,6 +155,29 @@ fn stub_reset_halts(family_byte: u8) -> bool {
     matches!(family_byte, 0x01 | 0x05 | 0x06)
 }
 
+/// en: Run `f` (memory accesses over the Debug Module) right before the WCH-Link's own stub, and
+/// put back the program buffer the Link needs. Without it a CH32V103 is written and verified, but
+/// the Link also rewrites its option bytes (USER 0xff -> 0x3f, one memory read is enough; CH549
+/// Link 2.12, 2026-12-24), so a failure to put it back is an error.
+/// ja: WCH-Link の stub の直前に DM でメモリに触るとき、Link が使う PROGBUF を元に戻す。戻さないと
+/// V103 では書き込みも照合も通るのに、Link が option bytes を書き換える(読み 1 回で起きる)。
+fn keeping_link_buffer<R>(
+    session: &mut Session,
+    f: impl FnOnce(
+        &mut ch32rv_dmi::DmTarget<'_, ch32rv_wchlink::WchLink>,
+    ) -> Result<R, ch32rv_dmi::DmiError>,
+) -> Result<R, ch32rv_dmi::DmiError> {
+    // A replayed session predates this, and `hold_watchdog` touches nothing there.
+    let keep = !ch32rv_usb::replay::active()
+        && ch32rv_flash::erase_plan::link_uses_program_buffer(session.attach.family_byte);
+    let kept = keep.then(|| session.dm().program_buffer()).transpose()?;
+    let r = f(&mut ch32rv_dmi::DmTarget::new(session.link()));
+    if let Some(kept) = kept {
+        session.dm().put_program_buffer(kept)?;
+    }
+    r
+}
+
 fn verify_read(session: &mut Session, addr: u32, expected: &[u8]) -> Result<Vec<u8>, String> {
     let len = expected.len() as u32;
     match session.link().read_mem(addr, len) {
@@ -1288,6 +1311,12 @@ fn flash_once(cli: &Cli, args: &FlashArgs, addr: Option<crate::oep::OepAddr>) ->
                         Some(HALT_HINT),
                     );
                 }
+                // Halted where it ran: an IWDG its sketch started resets it mid-erase (CH32V103).
+                let family = crate::cmd_target::db_family_of(&mut session);
+                crate::cmd_target::hold_watchdog(
+                    &mut ch32rv_dmi::DmTarget::new(session.link()),
+                    &family,
+                );
                 // restore-unwritten: capture each page's current content (before it is erased)
                 // and overlay the image on it, so the program step rewrites whole pages and
                 // unwritten bytes survive.
@@ -1390,8 +1419,10 @@ fn flash_once(cli: &Cli, args: &FlashArgs, addr: Option<crate::oep::OepAddr>) ->
         && stub_reset_halts(session.attach.family_byte);
     if matches!(programmer, Programmer::Stub(_)) && stop.mode == crate::args::BeforeMode::Halt {
         let family = crate::cmd_target::db_family_of(&mut session);
-        let mut t = ch32rv_dmi::DmTarget::new(session.link());
-        if let Err(e) = crate::cmd_target::halt_in_place(&mut t, &family) {
+        let halted = keeping_link_buffer(&mut session, |t| {
+            crate::cmd_target::halt_in_place(t, &family)
+        });
+        if let Err(e) = halted {
             return fail(
                 cli,
                 CMD,
@@ -1408,6 +1439,26 @@ fn flash_once(cli: &Cli, args: &FlashArgs, addr: Option<crate::oep::OepAddr>) ->
             format!("could not reset and halt the target before writing its flash: {e}"),
             store_hint.as_deref(),
         );
+    }
+    // en: The stub reloads the IWDG only in its erase loop: on a chip just erased it programs for
+    // longer than the 0.4 s an IWDG that starts by itself allows, and the reset does not stop
+    // that one. ja: stub が IWDG を再装填するのは消去の待ちだけ。全消去の後は 0.4 秒を超えて書き続け、
+    // 自動で始まる IWDG は reset しても止まらないので、期限を延ばしておく。
+    if reset_halted {
+        let family = crate::cmd_target::db_family_of(&mut session);
+        let held = keeping_link_buffer(&mut session, |t| {
+            crate::cmd_target::hold_watchdog(t, &family);
+            Ok(())
+        });
+        if let Err(e) = held {
+            return fail(
+                cli,
+                CMD,
+                ErrorKind::TransferFailed,
+                format!("could not prepare the target for the WCH-Link's write: {e}"),
+                store_hint.as_deref(),
+            );
+        }
     }
     sink.event(&Event::Phase {
         name: "program".into(),
@@ -1888,7 +1939,7 @@ fn flash_via_loader(
     let family = crate::cmd_target::db_family_of(&mut session);
     let part =
         crate::cmd_target::flashed_part(session.db(), session.attach.chip_id, cli.chip.as_deref());
-    let Some(mut plan) = ch32rv_flash::loader::plan_for_family(&family) else {
+    let Some(plan) = ch32rv_flash::loader::plan_for_family(&family) else {
         return fail(
             cli,
             CMD,
@@ -1936,8 +1987,7 @@ fn flash_via_loader(
     // ja: H417 では reset-halt しない(リセット直後に止まらず、RAM に写したコードが走ってから止まる。
     // そのコードが PB8 / PB9 を USB にすると書き込みの途中で線が切れる)。今いる所で止める。
     let halted = if stop.mode == crate::args::BeforeMode::Halt {
-        // `--before halt`: in place, watchdogs frozen, the IWDG reloaded before each run.
-        plan.watchdog_kr = crate::cmd_target::iwdg_key_register(&family);
+        // `--before halt`: in place, watchdogs frozen.
         crate::cmd_target::halt_in_place(&mut ch32rv_dmi::DmTarget::new(session.link()), &family)
     } else if family.eq_ignore_ascii_case("CH32H417") {
         session.dm().halt()
@@ -1953,6 +2003,8 @@ fn flash_via_loader(
             Some(HALT_HINT),
         );
     }
+    // A chip erase comes before the loader, which stretches it again.
+    crate::cmd_target::hold_watchdog(&mut ch32rv_dmi::DmTarget::new(session.link()), &family);
     let started = std::time::Instant::now();
     if args.erase == EraseMode::Chip {
         // en: A family with no MER (CH32H417): the Link's own chip erase does it whole (0.3 s on
