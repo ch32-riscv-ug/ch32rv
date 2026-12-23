@@ -3147,49 +3147,52 @@ pub(crate) fn recover_unprotect(cli: &Cli) -> ExitCode {
                 Some(HALT_HINT),
             );
         }
-        let preserved = {
-            let mut d = t.dtm();
-            let mut dm = ch32rv_dmi::DebugModule::new(&mut d);
-            // Clear read protection without touching anything else the part carries: read the
-            // current bytes and replace only RDPR. A blanket USER=0xff would repartition SRAM on
-            // V20x/V307 (`RAM_CODE_MOD`) and change the NRST pin function on V003 (`RST_MODE`) -
-            // neither is part of "remove read protection". A protected part may not hand its
-            // option bytes back, so fall back to the blanket image and say so.
-            let (image, preserved) = match dm.read_mem(option_base, 16) {
-                Ok(v) if v.len() == 16 => {
-                    let mut cur = [0u8; 16];
-                    cur.copy_from_slice(&v);
-                    if crate::cmd_target::option_bytes_plausible(&cur) {
-                        (crate::cmd_target::unprotect_image(&cur), true)
-                    } else {
-                        (crate::cmd_target::BLANKET_FACTORY, false)
-                    }
-                }
-                _ => (crate::cmd_target::BLANKET_FACTORY, false),
-            };
-            if !preserved {
-                crate::warn(
-                    "option-defaults",
-                    "the target's current option bytes could not be read back, so family-specific USER bits (SRAM split, NRST mode) are set to 0xff rather than preserved",
-                );
-            }
-            if let Err(e) = dm.flash_program_option_bytes(option_base, &image) {
-                return fail(
-                    cli,
-                    CMD,
-                    ErrorKind::TransferFailed,
-                    format!("writing option bytes failed: {e}"),
-                    None,
-                );
-            }
-            preserved
+        t.hold_watchdog(db_family);
+        // Clear read protection without touching anything else the part carries: read the
+        // current bytes and replace only RDPR. A blanket USER=0xff would repartition SRAM on
+        // V20x/V307 (`RAM_CODE_MOD`) and change the NRST pin function on V003 (`RST_MODE`) -
+        // neither is part of "remove read protection". A protected part may not hand its
+        // option bytes back, so fall back to the blanket image and say so.
+        let cur = t
+            .read_mem(option_base, 16)
+            .ok()
+            .and_then(|v| <[u8; 16]>::try_from(v.as_slice()).ok())
+            .filter(crate::cmd_target::option_bytes_plausible);
+        let preserved = cur.is_some();
+        let image = match &cur {
+            Some(cur) => crate::cmd_target::unprotect_image(cur),
+            None => crate::cmd_target::BLANKET_FACTORY,
         };
-        // Apply the option change with a system reset.
+        if !preserved {
+            crate::warn(
+                "option-defaults",
+                "the target's current option bytes could not be read back, so family-specific USER bits (SRAM split, NRST mode) are set to 0xff rather than preserved",
+            );
+        }
+        if let Err(e) = t.with_flash_dm(|dm| dm.flash_program_option_bytes(option_base, &image)) {
+            return fail(
+                cli,
+                CMD,
+                ErrorKind::TransferFailed,
+                format!("writing option bytes failed: {e}"),
+                None,
+            );
+        }
+        // Apply the option change with a system reset, then see that it took.
         t.system_reset();
+        if let Err((kind, msg)) = unprotected(t, option_base) {
+            return fail(
+                cli,
+                CMD,
+                kind,
+                msg,
+                Some("power-cycle the target, then run `ch32rv recover` to see its state"),
+            );
+        }
         if cli.json {
             let mut env = ResultEnvelope::success(CMD);
             env.result = Some(serde_json::json!({
-                "method": "unprotect", "family": family, "preserved_user_bits": preserved, "note": "read protection cleared (RDPR=0xA5); applies after reset",
+                "method": "unprotect", "family": family, "preserved_user_bits": preserved, "verified": true, "note": "read protection cleared (RDPR=0xA5)",
             }));
             crate::print_envelope(&env)
         } else {
@@ -3198,6 +3201,45 @@ pub(crate) fn recover_unprotect(cli: &Cli) -> ExitCode {
             ExitCode::SUCCESS
         }
     })
+}
+
+/// en: After the option write and its reset: RDPR read back as 0xA5, tried for 3 s (the mass erase
+/// may still hold the bus). The write itself reports no error when the keys were ignored. The
+/// target runs on afterwards.
+/// ja: 書いて reset した後、RDPR が 0xA5 と読めるのを確かめる(全消去が残っていることがあるので 3 秒まで
+/// 読み直す)。キーが効いていなくても、書き込み自体は誤りを返さないことがある。
+fn unprotected(
+    t: &mut crate::cmd_target::OnTarget<'_, '_>,
+    option_base: u32,
+) -> Result<(), (ErrorKind, String)> {
+    let until = std::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        std::thread::sleep(Duration::from_millis(50));
+        let rdpr = match t.halt() {
+            Ok(()) => t.read_mem(option_base, 4).map_err(|e| e.to_string()),
+            Err(e) => Err(e.to_string()),
+        };
+        let done = matches!(&rdpr, Ok(v) if v.first() == Some(&0xA5));
+        if done || std::time::Instant::now() >= until {
+            let _ = t.resume();
+            return match rdpr {
+                _ if done => Ok(()),
+                Ok(v) => Err((
+                    ErrorKind::VerifyMismatch,
+                    format!(
+                        "the write did not take: RDPR reads 0x{:02x} after it, not 0xa5 - the target is still read-protected",
+                        v.first().copied().unwrap_or(0)
+                    ),
+                )),
+                Err(e) => Err((
+                    ErrorKind::TransferFailed,
+                    format!(
+                        "the option bytes were written but could not be read back, so it is not known whether read protection is off: {e}"
+                    ),
+                )),
+            };
+        }
+    }
 }
 
 /// en: `recover --method unbrick`: attach-based escalation. Attaches the target, then clears
@@ -3342,6 +3384,20 @@ fn recover_unbrick(cli: &Cli) -> ExitCode {
     };
     // Apply (a protection change needs a system reset; a plain erase just re-runs blank flash).
     let _ = session.link().soft_reset();
+    if protected
+        && let Err((kind, msg)) = unprotected(
+            &mut crate::cmd_target::OnTarget::Wch(&mut session),
+            option_base,
+        )
+    {
+        return fail(
+            cli,
+            CMD,
+            kind,
+            msg,
+            Some("power-cycle the target, then run `ch32rv recover` to see its state"),
+        );
+    }
 
     if cli.json {
         let mut env = ResultEnvelope::success(CMD);

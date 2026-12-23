@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- (EN) Fix: `recover --method unprotect` (and `unbrick` on a protected chip) said that read protection was cleared without looking. It now reads the option bytes back after the reset and fails if RDPR is not 0xa5 (exit 30) or cannot be read. The diagnosis (`recover` alone) says why it calls the option bytes unreadable, and when reading them failed it no longer recommends `unprotect`, which erases the chip; on a CH32H417 it reads them through core 1 where core 0 does not answer. Found by [core].
+- (JA) 修正: `recover --method unprotect`(保護のかかったチップでの `unbrick` も)が、確かめずに読み出し保護を外したと表示していた。reset の後に option bytes を読み戻し、RDPR が 0xa5 でなければ exit 30、読めなければエラーにする。`recover` だけの診断は、option bytes を読めないと判定した理由を出し、読むこと自体に失敗したときはチップを消す `unprotect` を勧めない。CH32H417 では core 0 が答えないとき core 1 から読む。[core] が見つけた。
+
+- (EN) Fix: `target protect on` on a CH32V103 reported a verify mismatch (exit 30) although protection had been set: under it the option bytes read back something else. FLASH_OBR now tells, and the result says that the bytes could not be read back (`verified` is false in the JSON).
+- (JA) 修正: CH32V103 の `target protect on` が、保護はかかっているのに照合の不一致(exit 30)を返していた。保護がかかると option bytes の番地から別の値が読めるため。FLASH_OBR で判定し、option bytes は読み戻せなかったと結果に出す(JSON の `verified` は false)。
+
 - (EN) Fix: with the independent watchdog set to start by itself (option `iwdg=hw`), writing failed part way (`WCH-Link reply 41 01 01 05`, or a verify mismatch with ch32rv's own loader): WCH's stub does not feed it while it programs an erased flash, and it resets the chip after about 0.4 s. Its timeout is now stretched to the longest before writing; the next reset puts it back. On a CH32V307 a sketch of 84 KB with a STORE failed 4 times of 4 and now goes through, as does a full 480 KiB. On a CH32V103 the page erase before writing was cut off the same way by a watchdog the sketch had started; that is covered too. Not yet on CH32V003 / X035 / L103 over a WCH-Link, except with `--before halt`. Reported by [core].
 - (JA) 修正: 独立ウォッチドッグが自動で始まる設定(option の `iwdg=hw`)だと、書き込みが途中で失敗していた(`WCH-Link reply 41 01 01 05`。ch32rv の loader では照合の不一致)。WCH の stub は消去済みの flash に書く間は餌をやらず、約 0.4 秒でチップが reset されるため。書く前に期限を最長に延ばすようにした(次の reset で元に戻る)。CH32V307 で、STORE のある 84 KB のスケッチが 4 回中 4 回失敗していたのが通るようになり、480 KiB 全体も通る。CH32V103 では、スケッチが始めたウォッチドッグが書く前のページ消去を同じように止めていたので、そこも直した。WCH-Link 越しの CH32V003・X035・L103 は `--before halt` のとき以外はまだ。[core] の報告。
 

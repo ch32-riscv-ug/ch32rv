@@ -400,7 +400,7 @@ impl OnTarget<'_, '_> {
     }
 
     /// [`hold_watchdog`] on this connection.
-    fn hold_watchdog(&mut self, family: &str) {
+    pub(crate) fn hold_watchdog(&mut self, family: &str) {
         match self {
             OnTarget::Wch(s) => hold_watchdog(&mut ch32rv_dmi::DmTarget::new(s.link()), family),
             OnTarget::Oep(x) => hold_watchdog(&mut x.t, family),
@@ -1112,6 +1112,21 @@ fn program_option(cli: &Cli, cmd: &str, new: &[u8; 16]) -> ExitCode {
                 break;
             }
         }
+        // en: With protection now in force the option area may read back something else: a
+        // CH32V103 gave the start of its code flash, and a write that took was reported as a
+        // mismatch (2026-12-24). FLASH_OBR.RDPRT says whether it is in force.
+        // ja: 保護がかかると option の番地から別の値が読めることがある(V103 は code flash の先頭)。
+        // かかったかどうかは FLASH_OBR.RDPRT で見る。
+        let mut unreadable = false;
+        if new[0] != 0xA5 && !matches(&after) {
+            unreadable = t.read_mem(crate::cmd_isp::FLASH_OBR, 4).is_ok_and(|v| {
+                v.first()
+                    .is_some_and(|b| u32::from(*b) & crate::cmd_isp::OBR_RDPRT != 0)
+            });
+            if unreadable {
+                after = new.to_vec();
+            }
+        }
         // The option bytes are in place: let the target run its (possibly erased) program.
         let _ = t.resume();
         if let Some(i) = (0..16).step_by(2).find(|&i| after.get(i) != Some(&new[i])) {
@@ -1135,8 +1150,12 @@ fn program_option(cli: &Cli, cmd: &str, new: &[u8; 16]) -> ExitCode {
                 "family": family,
                 "before": hex(&before),
                 "after": hex(&after),
-                "verified": true,
-                "note": "option bytes take effect after a power-on / system reset",
+                "verified": !unreadable,
+                "note": if unreadable {
+                    "read protection is in force; the option bytes do not read back under it, so \"after\" is what was written"
+                } else {
+                    "option bytes take effect after a power-on / system reset"
+                },
             }));
             crate::print_envelope(&env)
         } else {
@@ -1145,7 +1164,13 @@ fn program_option(cli: &Cli, cmd: &str, new: &[u8; 16]) -> ExitCode {
                 hex(&before),
                 hex(&after)
             );
-            println!("note: option bytes take effect after a power-on / system reset");
+            if unreadable {
+                println!(
+                    "note: read protection is in force; the option bytes do not read back under it, so the second value is what was written"
+                );
+            } else {
+                println!("note: option bytes take effect after a power-on / system reset");
+            }
             ExitCode::SUCCESS
         }
     })

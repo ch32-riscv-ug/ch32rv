@@ -95,6 +95,55 @@ pub(crate) fn classify(db_family: &str, first: &[u8; 16], second: &[u8; 16]) -> 
     State::Healthy
 }
 
+/// en: The state from two reads of the option bytes, and what to add to its notes: why a read
+/// failed, or in what way the bytes are not to be trusted. A read that failed says nothing about
+/// the bytes, so it does not recommend a write that erases the chip.
+/// ja: 2 回の読みから状態と注記を決める。読めなかったときは中身について何も言えないので、全消去を伴う
+/// 書き込みは勧めない。
+fn judge(
+    db_family: &str,
+    reads: &Result<[[u8; 16]; 2], String>,
+    power_capable: bool,
+) -> (State, Action, Vec<String>) {
+    let r = match reads {
+        Ok(r) => r,
+        Err(e) => {
+            return (
+                State::OptionUnreadable,
+                Action::Manual,
+                vec![format!("reading the option bytes failed: {e}")],
+            );
+        }
+    };
+    let state = classify(db_family, &r[0], &r[1]);
+    let mut notes = user_notes(db_family, state, r[0][2]);
+    if state == State::OptionUnreadable {
+        notes.push(if r[0] != r[1] {
+            format!(
+                "two reads of the option bytes differ: {} and {}",
+                crate::cmd_target::hex(&r[0]),
+                crate::cmd_target::hex(&r[1])
+            )
+        } else {
+            "an option byte and its complement do not match".to_owned()
+        });
+    }
+    (state, recommend(state, power_capable), notes)
+}
+
+/// Read the option bytes twice with `read`.
+fn read_twice<E: std::fmt::Display>(
+    mut read: impl FnMut() -> Result<Vec<u8>, E>,
+) -> Result<[[u8; 16]; 2], String> {
+    let mut one = || -> Result<[u8; 16], String> {
+        let v = read().map_err(|e| e.to_string())?;
+        v.as_slice()
+            .try_into()
+            .map_err(|_| format!("{} bytes came back, not 16", v.len()))
+    };
+    Ok([one()?, one()?])
+}
+
 /// en: What to say of the USER byte: the documented fields away from their reset values, and the
 /// bits that read 0 where the DB knows no reset value (reserved ones, `RAM_CODE_MOD`). Those are
 /// not judged, only told: an erased byte reads 1, so on a part that has just lost its settings -
@@ -190,38 +239,24 @@ fn diagnose_oep(cli: &Cli) -> Result<Diagnosis, ExitCode> {
             Ok(b) => b,
             Err(msg) => return fail(cli, CMD, ErrorKind::CapabilityUnsupported, msg, None),
         };
-        let mut reads = [[0u8; 16]; 2];
-        let mut read_ok = true;
-        {
-            let mut d = t.dtm();
-            let mut dm = ch32rv_dmi::DebugModule::new(&mut d);
-            for r in &mut reads {
-                match dm.read_mem(base, 16) {
-                    Ok(v) if v.len() == 16 => r.copy_from_slice(&v),
-                    _ => read_ok = false,
-                }
-            }
-        }
+        // Core 1 reads for core 0 where that fails (CH32H417), as in `target option get`.
+        let halted = t.halt();
+        let reads = match halted {
+            Ok(()) => read_twice(|| t.read_mem(base, 16)),
+            Err(e) => Err(format!("the target did not halt: {e}")),
+        };
         // Leave the target running as it was found: the diagnosis only looks.
         let _ = t.resume();
-        let state = if read_ok {
-            classify(db_family, &reads[0], &reads[1])
-        } else {
-            State::OptionUnreadable
-        };
-        let mut notes = Vec::new();
-        if read_ok {
-            notes.extend(user_notes(db_family, state, reads[0][2]));
-        }
+        let (state, action, notes) = judge(db_family, &reads, false);
         out = Some(Diagnosis {
             state,
-            action: recommend(state, false),
+            action,
             probe: "OEP".to_owned(),
             speed: Some("high"),
             family: Some(family.to_owned()),
             db_family: Some(db_family.to_owned()),
             chip_id: t.chip_id(),
-            option_bytes: read_ok.then_some(reads[0]),
+            option_bytes: reads.ok().map(|r| r[0]),
             notes,
             warnings: Vec::new(),
         });
@@ -395,33 +430,20 @@ fn diagnose(cli: &Cli) -> Result<Diagnosis, ExitCode> {
             None,
         )
     })?;
-    let mut reads = [[0u8; 16]; 2];
-    let mut read_ok = true;
-    for r in &mut reads {
-        match dm.read_mem(base, 16) {
-            Ok(v) if v.len() == 16 => r.copy_from_slice(&v),
-            _ => read_ok = false,
-        }
-    }
+    let reads = read_twice(|| dm.read_mem(base, 16));
     // Leave the target running as it was found: the diagnosis only looks.
     let _ = dm.resume();
-    let state = if read_ok {
-        classify(&db_family, &reads[0], &reads[1])
-    } else {
-        State::OptionUnreadable
-    };
-    if read_ok {
-        notes.extend(user_notes(&db_family, state, reads[0][2]));
-    }
+    let (state, action, found) = judge(&db_family, &reads, true);
+    notes.extend(found);
     Ok(Diagnosis {
         state,
-        action: recommend(state, true),
+        action,
         probe,
         speed: Some(speed),
         family: Some(family),
         db_family: Some(db_family),
         chip_id: Some(chip_id),
-        option_bytes: read_ok.then_some(reads[0]),
+        option_bytes: reads.ok().map(|r| r[0]),
         notes,
         warnings,
     })
@@ -524,7 +546,9 @@ fn render(cli: &Cli, d: &Diagnosis) -> ExitCode {
         ),
         (Action::Manual, _) => println!(
             "recommended: {}",
-            if d.probe == "unknown" {
+            if d.chip_id.is_some() {
+                "the target attaches but its option bytes could not be read, so its state is not known: power-cycle it and run this again. If you know it is read-protected, `ch32rv recover --method unprotect` clears that and erases all flash"
+            } else if d.probe == "unknown" {
                 "the probe could not be identified; if it is a WCH-LinkE / LinkW, try `ch32rv recover --method power-off --chip <family>`, otherwise power-cycle the target by hand, or wire NRST and use --method nrst"
             } else {
                 "this probe cannot switch the target's power; retry with --attach-wait 10 and power-cycle the target or press its RESET by hand while it waits, or wire NRST and use --method nrst"
@@ -646,6 +670,26 @@ mod tests {
             classify("CH32X035", &erased, &erased),
             State::OptionNonstandard
         );
+    }
+
+    #[test]
+    fn a_failed_read_recommends_no_erase_and_says_why() {
+        let failed = read_twice(|| Err::<Vec<u8>, _>("cmderr 4"));
+        let (state, action, notes) = judge("CH32H417", &failed, true);
+        assert_eq!((state, action), (State::OptionUnreadable, Action::Manual));
+        assert!(notes[0].contains("cmderr 4"), "{notes:?}");
+
+        let short = read_twice(|| Ok::<_, String>(vec![0xA5; 4]));
+        assert!(matches!(short, Err(e) if e.contains("4 bytes")));
+
+        let mut other = HEALTHY;
+        other[8] = 0;
+        let (state, action, notes) = judge("CH32H417", &Ok([HEALTHY, other]), true);
+        assert_eq!(
+            (state, action),
+            (State::OptionUnreadable, Action::Unprotect)
+        );
+        assert!(notes[0].contains("differ"), "{notes:?}");
     }
 
     #[test]
