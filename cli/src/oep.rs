@@ -3074,6 +3074,17 @@ fn resume_after(t: &mut OepDtm<'_>) {
     });
 }
 
+/// The part of an attached target, or its family when the id leaves several.
+fn part_label(cli: &Cli, x: &Attached<'_>) -> String {
+    x.chip_id
+        .and_then(|id| {
+            crate::cmd_target::flashed_part(&ch32rv_target::Db::builtin(), id, cli.chip.as_deref())
+        })
+        .map(|p| p.sku)
+        .or_else(|| x.family.clone())
+        .unwrap_or_else(|| "unknown".to_owned())
+}
+
 /// `verify` on an OEP probe: read the image's ranges back and compare.
 pub(crate) fn verify(
     cli: &Cli,
@@ -3100,6 +3111,15 @@ pub(crate) fn verify(
         Err(e) => return fail(cli, CMD, ErrorKind::Usage, e.to_string(), None),
     };
     with_attached(cli, CMD, a, true, |x| {
+        let in_flash = image
+            .segments
+            .iter()
+            .any(|s| crate::cmd_flash::touches_code_flash(s.addr, s.data.len() as u32));
+        if in_flash && x.read_protected() {
+            resume_after(&mut x.t);
+            let part = part_label(cli, x);
+            return crate::cmd_flash::protected_read_refusal(cli, CMD, &part);
+        }
         let mut first_bad = None;
         for seg in &image.segments {
             let (lo, hi) = (
@@ -3173,6 +3193,11 @@ pub(crate) fn read(cli: &Cli, args: &crate::args::ReadArgs, a: &OepAddr) -> Exit
                     return fail(cli, CMD, ErrorKind::Usage, m, None);
                 }
             };
+        if crate::cmd_flash::touches_code_flash(start, len) && x.read_protected() {
+            resume_after(&mut x.t);
+            let part = part_label(cli, x);
+            return crate::cmd_flash::protected_read_refusal(cli, CMD, &part);
+        }
         let lo = start & !3;
         let words = (start + len - lo).div_ceil(4) as usize;
         let data = match x.read_words_any(lo, words) {
@@ -3625,6 +3650,15 @@ impl Attached<'_> {
             }
             Err(e) => Err(e.to_string()),
         }
+    }
+
+    /// FLASH_OBR.RDPRT, as [`crate::cmd_flash::read_protected`] over a WCH-Link.
+    fn read_protected(&mut self) -> bool {
+        self.read_words_any(crate::cmd_isp::FLASH_OBR, 1)
+            .is_ok_and(|w| {
+                w.first()
+                    .is_some_and(|v| v & crate::cmd_isp::OBR_RDPRT != 0)
+            })
     }
 
     fn write_words_any(&mut self, addr: u32, words: &[u32]) -> Result<(), String> {

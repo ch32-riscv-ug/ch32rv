@@ -72,7 +72,7 @@ process の exit は tool のコードだけ。target の exit code を process 
 
 ## 8. 終了コードの文書と予約
 
-- 終了コードの表は cli.ja.md §3.6 だけ。20 は 1 つ(`target-no-response` と `target-not-in-db` は kind で分ける)。21(target-protected)は、`--unprotect` 無しで読み出し保護に当たった debug probe の `flash` と `isp flash`、HID の読み出し保護、loader の書き込み保護で出す。24 は、各コマンドがその操作に要るものが無いと分かった所で出す。
+- 終了コードの表は cli.ja.md §3.6 だけ。20 は 1 つ(`target-no-response` と `target-not-in-db` は kind で分ける)。21(target-protected)は、`--unprotect` 無しで読み出し保護に当たった debug probe の `flash` と `isp flash`、保護された code flash の `read` / `verify`、HID の読み出し保護、loader の書き込み保護で出す。24 は、各コマンドがその操作に要るものが無いと分かった所で出す。
 - 71 は欠番で、使い回さない。
 - 予約だけのコマンドは持たない。知らないコマンドは usage の誤り(exit 2)。
 - crates.io の `ch32rv-contract` の `ExitCode` は `#[non_exhaustive]`(番号を足しても利用者の match が壊れない)。

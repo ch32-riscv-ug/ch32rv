@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- (EN) Fix: `read` of a read-protected chip's code flash returned the erased value without a word (`39 e3 39 e3 ...` on a CH32V307VCT6 over a WCH-LinkE), so a backup came out empty and `--blank-check` said BLANK. `read` and `verify` now look at FLASH_OBR first and refuse (exit 21, `target-protected`), over a WCH-Link and an OEP probe. The option bytes, RAM and peripherals are read as before.
+- (JA) 修正: 読み出し保護されたチップの code flash を `read` すると、何も言わずに消去済みの値を返していた(CH32V307VCT6 + WCH-LinkE で `39 e3 39 e3 ...`)。backup は中身の無いものになり、`--blank-check` は BLANK と答えた。`read` と `verify` は先に FLASH_OBR を見て断る(exit 21、`target-protected`)。WCH-Link でも OEP の probe でも同じ。option bytes・RAM・周辺は今までどおり読む。
+
 - (EN) `recover --method unbrick` works through an OEP probe: for a chip that attaches but cannot be written because what its flash starts with traps and resets it over and over (`the FLASH controller stayed locked after the unlock keys`, `cmderr 4`). It keeps the halt requested through the reset, erases the whole code flash (or clears read protection) without letting the chip run, and checks that it is blank; no NRST wire is needed. On a CH32H417 made that way three times, an ordinary `flash` failed each time, this took 44 s, and `flash` then worked. `flash` now names it when the controller stays locked. Found by [core].
 - (JA) `recover --method unbrick` が OEP の probe で使えるようになった。フラッシュの先頭が例外になって reset を繰り返し、attach はできるのに書けない(`the FLASH controller stayed locked after the unlock keys`、`cmderr 4`)チップのためのもの。halt の要求を保ったまま reset し、チップを走らせずに code flash 全体を消して(または読み出し保護を外して)、空になったことを確かめる。NRST の配線は要らない。CH32H417 をわざとその状態にして 3 回試し、3 回とも普通の `flash` は失敗、このコマンドは 44 秒で終わり、その後の `flash` が通った。解錠できないとき `flash` がこれを案内する。[core] が見つけた。
 

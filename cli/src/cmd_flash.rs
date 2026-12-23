@@ -178,6 +178,46 @@ fn keeping_link_buffer<R>(
     r
 }
 
+/// en: Whether `[start, start + len)` touches the code flash or its boot alias at 0: what read
+/// protection hides. The option bytes, SRAM and peripherals stay readable.
+/// ja: 範囲が code flash(0 番地の alias も)に掛かるか。読み出し保護が隠すのはここ。
+pub(crate) fn touches_code_flash(start: u32, len: u32) -> bool {
+    len > 0 && start < 0x1000_0000
+}
+
+/// en: Whether read protection is in force (FLASH_OBR.RDPRT), on the halted hart. Under it the
+/// code flash reads as if erased with no error anywhere (`39 e3 39 e3` on a CH32V307VCT6 over a
+/// WCH-LinkE, 2026-12-24). A failed read is "not known to be": the caller's own read goes on.
+/// Not under --replay (the recordings predate it).
+/// ja: 読み出し保護が効いているか。効いていると code flash は、どこにもエラーが出ないまま消去済みの
+/// 値で読める(V307 + LinkE)。読めなければ「分からない」として先へ進む。--replay では読まない。
+pub(crate) fn read_protected(session: &mut Session) -> bool {
+    use ch32rv_dmi::TargetAccess;
+    !ch32rv_usb::replay::active()
+        && keeping_link_buffer(session, |t| t.read_words(crate::cmd_isp::FLASH_OBR, 1)).is_ok_and(
+            |w| {
+                w.first()
+                    .is_some_and(|v| v & crate::cmd_isp::OBR_RDPRT != 0)
+            },
+        )
+}
+
+/// en: `read` / `verify` of a read-protected chip's code flash: refused, as what comes back is not
+/// its contents. ja: 保護されたチップの code flash の `read` / `verify` は断る(返る値は中身でない)。
+pub(crate) fn protected_read_refusal(cli: &Cli, cmd: &str, part: &str) -> ExitCode {
+    fail(
+        cli,
+        cmd,
+        ErrorKind::TargetProtected,
+        format!(
+            "the chip ({part}) is read-protected: its code flash cannot be read (what comes back is not its contents)"
+        ),
+        Some(
+            "the contents cannot be recovered: turning the protection off (`ch32rv target protect off`) erases all of code flash",
+        ),
+    )
+}
+
 fn verify_read(session: &mut Session, addr: u32, expected: &[u8]) -> Result<Vec<u8>, String> {
     let len = expected.len() as u32;
     match session.link().read_mem(addr, len) {
@@ -865,14 +905,7 @@ fn flash_once(cli: &Cli, args: &FlashArgs, addr: Option<crate::oep::OepAddr>) ->
             .read_mem32(crate::cmd_isp::FLASH_OBR)
             .is_ok_and(|v| v & crate::cmd_isp::OBR_RDPRT != 0)
     {
-        // The part as the summary line names it (the family when the id leaves several).
-        let family = session.family();
-        let part = crate::cmd_target::flashed_part(
-            session.db(),
-            session.attach.chip_id,
-            cli.chip.as_deref(),
-        )
-        .map_or(family, |p| p.sku);
+        let part = part_name(cli, &mut session);
         return protected_refusal(cli, CMD, &part);
     }
 
@@ -2735,6 +2768,13 @@ pub fn reset(cli: &Cli, args: &crate::args::ResetArgs) -> ExitCode {
     }
 }
 
+/// The part as the summary line names it (the family when the id leaves several).
+pub(crate) fn part_name(cli: &Cli, session: &mut Session) -> String {
+    let family = session.family();
+    crate::cmd_target::flashed_part(session.db(), session.attach.chip_id, cli.chip.as_deref())
+        .map_or(family, |p| p.sku)
+}
+
 pub fn verify(cli: &Cli, args: &crate::args::VerifyArgs) -> ExitCode {
     const CMD: &str = "verify";
     let bytes = match std::fs::read(&args.file) {
@@ -2785,6 +2825,15 @@ pub fn verify(cli: &Cli, args: &crate::args::VerifyArgs) -> ExitCode {
             format!("could not halt the target: {e}"),
             Some(HALT_HINT),
         );
+    }
+    if image
+        .segments
+        .iter()
+        .any(|s| touches_code_flash(s.addr, s.data.len() as u32))
+        && read_protected(&mut session)
+    {
+        let part = part_name(cli, &mut session);
+        return protected_read_refusal(cli, CMD, &part);
     }
     for seg in &image.segments {
         // Fast bulk read via the WCH-Link; fall back to DMI word reads on error.

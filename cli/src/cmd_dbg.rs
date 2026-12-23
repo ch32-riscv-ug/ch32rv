@@ -355,6 +355,15 @@ pub fn read(cli: &Cli, args: &ReadArgs) -> ExitCode {
             None,
         );
     }
+    if crate::cmd_flash::touches_code_flash(start, len)
+        && crate::cmd_flash::read_protected(&mut session)
+    {
+        if was_running {
+            let _ = session.dm().resume();
+        }
+        let part = crate::cmd_flash::part_name(cli, &mut session);
+        return crate::cmd_flash::protected_read_refusal(cli, CMD, &part);
+    }
     let data = read_chunks(cli, &mut session, start, len);
     if was_running {
         let _ = session.dm().resume();

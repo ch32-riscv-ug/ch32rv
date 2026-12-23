@@ -250,7 +250,7 @@ NDJSON event(stderr)の例。**再試行は必ず event として可視化する
 | 14 | device が一意に解決されない(fail-closed) |
 | 15 | device がパスワードを求めたが渡されていない、または違う(`auth-failed`。`ota flash`) |
 | 20 | target を特定できない。detail で `target-no-response`(無応答)と `target-not-in-db`(DB に無い `--chip` / 未収載 SKU)を区別する |
-| 21 | target が protected(明示 unprotect が必要)。`--unprotect` 無しで読み出し保護に当たった debug probe の `flash` と `isp flash`、HID bootloader の読み出し保護、RAM loader の書き込み保護で出す |
+| 21 | target が protected(明示 unprotect が必要)。`--unprotect` 無しで読み出し保護に当たった debug probe の `flash` と `isp flash`、保護された code flash の `read` / `verify`、HID bootloader の読み出し保護、RAM loader の書き込み保護で出す |
 | 22 | attach 失敗(配線、電源、BOOT)。無応答は 20(`target-no-response`)で区別 |
 | 23 | target 曖昧(複数候補 / `--chip` と検出の矛盾) |
 | 24 | capability 不足(probe×FW×target×operation で不可)。各コマンドが、その操作に要るものが無いと分かった所で出す |
@@ -359,6 +359,8 @@ ch32rv erase (--all | --region <r> | --range <a>..<b>)                範囲指�
 **OEP の probe の `erase --all`**: WCH-Link の chip erase は無いので、Debug Module 越しに FLASH controller の MER + STRT で一度に全消去する(WCH-Link の chip erase と同じ速さ。実機: CH32V006 + ESP32-P4 の OEP probe で 0.23 秒。以前の page を順に消す方法では 128 page で 5 秒以上)。CH32H417(MER が無い)は 32 KiB の block 消去(CTLR.BER、RM §46.2.1。DBMODE では 64 KiB)を code flash 全体に掛ける(実機: 960 KiB で 0.9〜2 秒。以前の page を順に消す方法では約 6 秒)。`flash --erase chip` の DM での全消去(OEP と、WCH の stub が無い WCH-Link の経路)も同じ。
 
 **`read --blank-check`**: 全部 0xff か、code flash なら DB の消去後の値(`db info` の `erased:`。V20x / V30x / X315 / V407 / H417 は `0xe339e339`)なら空とする。
+
+**読み出し保護されたチップの `read` / `verify`**: code flash(0 番地の alias も)に掛かる範囲は、FLASH_OBR.RDPRT を見て exit 21(`target-protected`)で断る。保護中の code flash は、どこにもエラーが出ないまま消去済みの値で読める(CH32V307VCT6 + WCH-LinkE で `39 e3 39 e3…`、2026-12-24)ので、そのまま通すと中身の無い backup ができ、`--blank-check` は空と答えてしまう。option / RAM / 周辺は今までどおり読む。
 
 #### reset / run / recover
 
