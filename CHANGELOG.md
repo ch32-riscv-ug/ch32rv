@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.66.0 - 2026-12-23
+
 - (EN) An image that says which chip it is built for is not written to another chip: `flash`, `run`, `isp flash`, `boot hid|dfu|iap flash`, `ota flash` and `recover --image` compare it with `--chip`, or without `--chip` with the chip found, and stop with exit 23 before writing. An ELF says it in `.ch32rv.info` (`chip=`, a section that takes no flash); a `.bin` / `.hex` in 8 bytes at 0x18 of the image, two reserved vector slots (`V307VCT6`, or `V307` and four zeros). ArduinoCore-CH32RV writes both. An image that says nothing, such as another tool's, is written as before; `ota flash` over UDP warns about one when there is no `--chip` (`image-chip-unknown`). `--allow-other-chip` writes an image for another chip anyway. DFU, IAP and espota do not tell the chip, so there only `--chip` is compared. A CH32V203 image sent to a CH32V407 over the network left it unable to start until its BOOT0 button was held at a reset.
 - (JA) どのチップ向けかを名乗る像を、別のチップに書かないようにした。`flash`・`run`・`isp flash`・`boot hid|dfu|iap flash`・`ota flash`・`recover --image` が、`--chip` と、無ければ見つけたチップと比べ、違えば書く前に exit 23 で止まる。ELF は `.ch32rv.info` の `chip=`(フラッシュを使わない section)、`.bin` / `.hex` は像の先頭から 0x18 の 8 バイト(ベクター表の予約欄 2 つ。`V307VCT6`、または `V307` と 0 が 4 つ)で名乗る。どちらも ArduinoCore-CH32RV が入れる。名乗らない像(ほかの道具のものなど)は今までどおり書き、UDP の `ota flash` は `--chip` も無ければ warning(`image-chip-unknown`)を出す。別のチップ向けの像を承知の上で書くときは `--allow-other-chip`。DFU・IAP・espota はチップを知らせないので、`--chip` との比較だけ。CH32V203 用の像をネットワーク越しに CH32V407 へ書いて起動しなくし、BOOT0 を押したままのリセットが要ったため。
 
