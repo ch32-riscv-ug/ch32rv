@@ -32,8 +32,8 @@ pub mod loader;
 pub mod stub;
 
 pub use image::{
-    Image, ImageError, RAM_START, RamUse, Segment, StoreRegion, built_for, far_store_region,
-    marked_for, ram_use, store_region,
+    Image, ImageError, RAM_START, RamUse, Segment, SketchSize, StoreRegion, built_for,
+    far_store_region, marked_for, ram_use, sketch_size, store_region,
 };
 
 /// en: Lay the bytes of `segments` that fall inside the page at `page_addr` over `content` (the

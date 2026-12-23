@@ -921,4 +921,14 @@ pub enum ArduinoCmd {
         #[arg(long, default_value = "serial", value_parser = ["serial", "wchlink", "oep", "ch32rv-app", "ch32rv-isp", "ch32rv-hid", "ch32rv-iap", "ch32rv-ota", "ch32rv-bootloader"])]
         protocol: String,
     },
+    /// Sketch size for `recipe.advanced_size.pattern`: one JSON line from the ELF's
+    /// `_ch32rv_size_*` symbols (no device needed)
+    Size {
+        /// The linked sketch (ELF)
+        elf: std::path::PathBuf,
+        /// Warn when global variables take more than this share of the RAM limit
+        /// (`build.warn_data_percentage`)
+        #[arg(long, value_name = "PERCENT", default_value_t = 75)]
+        warn_data_percentage: u32,
+    },
 }

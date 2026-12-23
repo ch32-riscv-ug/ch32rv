@@ -461,6 +461,10 @@ fn run_command(cli: &Cli) -> std::process::ExitCode {
         Command::Write(args) => cmd_write::write(cli, args),
         Command::Arduino(ArduinoCmd::Discovery) => cmd_arduino::discovery(cli),
         Command::Arduino(ArduinoCmd::Monitor { protocol }) => cmd_arduino::monitor(cli, protocol),
+        Command::Arduino(ArduinoCmd::Size {
+            elf,
+            warn_data_percentage,
+        }) => cmd_arduino::size(cli, elf, *warn_data_percentage),
         Command::Run(args) => cmd_run::run(cli, args),
         Command::Broker(BrokerCmd::Serve) => broker::serve(cli),
         Command::Broker(BrokerCmd::Endpoint) => broker::endpoint(cli),
@@ -749,6 +753,7 @@ pub(crate) fn canonical_name(cmd: &Command) -> &'static str {
         Command::Arduino(a) => match a {
             ArduinoCmd::Discovery => "arduino.discovery",
             ArduinoCmd::Monitor { .. } => "arduino.monitor",
+            ArduinoCmd::Size { .. } => "arduino.size",
         },
     }
 }

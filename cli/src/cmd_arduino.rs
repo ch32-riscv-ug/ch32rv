@@ -807,6 +807,127 @@ fn emit(out: &mut impl Write, v: &Value) {
     let _ = out.flush();
 }
 
+// ---- arduino size (recipe.advanced_size.pattern) ----
+
+/// en: `arduino size <elf>`: what arduino-cli's `recipe.advanced_size.pattern` reads. The core's
+/// linker script puts the used bytes and the limits into the ELF as absolute symbols; nothing is
+/// worked out here. A failure (no such symbols) fails the build, so it says why on stderr.
+/// ja: arduino-cli の `recipe.advanced_size.pattern` 用。使用量と上限は core の linker script が
+/// 絶対シンボルで ELF に置き、ここでは計算しない。
+pub fn size(cli: &Cli, elf: &std::path::Path, warn_data_percentage: u32) -> ExitCode {
+    const CMD: &str = "arduino.size";
+    let usage = |m: String, hint: Option<&str>| {
+        crate::cmd_probe::fail(cli, CMD, ch32rv_contract::ErrorKind::Usage, m, hint)
+    };
+    let bytes = match std::fs::read(elf) {
+        Ok(b) => b,
+        Err(e) => return usage(format!("cannot read {}: {e}", elf.display()), None),
+    };
+    match ch32rv_flash::sketch_size(&bytes) {
+        Ok(s) => {
+            emit(
+                &mut std::io::stdout(),
+                &size_report(&s, warn_data_percentage),
+            );
+            ExitCode::SUCCESS
+        }
+        Err(why) => usage(
+            format!("{}: {why}", elf.display()),
+            Some("the sketch must be linked with an ArduinoCore-CH32RV that sets _ch32rv_size_*"),
+        ),
+    }
+}
+
+/// en: The answer, worded and judged as arduino-cli 1.5.1's own size check (sizer.go), which an
+/// advanced recipe replaces. ja: arduino-cli 自身の大きさの検査と同じ文言・同じ判定の返事。
+fn size_report(s: &ch32rv_flash::SketchSize, warn_data_percentage: u32) -> Value {
+    let percent = |n: u32, max: u32| u64::from(n) * 100 / u64::from(max);
+    let mut output = format!(
+        "Sketch uses {} bytes ({}%) of program storage space. Maximum is {} bytes.\n\
+         Global variables use {} bytes ({}%) of dynamic memory, leaving {} bytes for local \
+         variables. Maximum is {} bytes.",
+        s.program,
+        percent(s.program, s.program_max),
+        s.program_max,
+        s.data,
+        percent(s.data, s.data_max),
+        i64::from(s.data_max) - i64::from(s.data),
+        s.data_max
+    );
+    const TIPS: &str = "https://support.arduino.cc/hc/en-us/articles/360013825179";
+    let mut error = None;
+    let severity = if s.program > s.program_max {
+        output += &format!("\nSketch too big; see {TIPS} for tips on reducing it.");
+        error = Some("text section exceeds available space in board");
+        "error"
+    } else if s.data > s.data_max {
+        output += &format!("\nNot enough memory; see {TIPS} for tips on reducing your footprint.");
+        error = Some("data section exceeds available space in board");
+        "error"
+    } else if u64::from(s.data) > u64::from(s.data_max) * u64::from(warn_data_percentage) / 100 {
+        output += "\nLow memory available, stability problems may occur.";
+        "warning"
+    } else {
+        "info"
+    };
+    let mut v = json!({
+        "output": output,
+        "severity": severity,
+        "sections": [
+            {"name": "text", "size": s.program, "max_size": s.program_max},
+            {"name": "data", "size": s.data, "max_size": s.data_max},
+        ],
+    });
+    if let Some(e) = error {
+        v["error"] = json!(e);
+    }
+    v
+}
+
+#[cfg(test)]
+mod size_tests {
+    use super::size_report;
+    use ch32rv_flash::SketchSize;
+
+    #[test]
+    fn the_size_report_judges_as_arduino_cli() {
+        let at = |program, data| {
+            let s = SketchSize {
+                program,
+                program_max: 61440,
+                data,
+                data_max: 20480,
+            };
+            size_report(&s, 75)
+        };
+        let v = at(10728, 1234);
+        assert_eq!(v["severity"], "info");
+        assert_eq!(v.get("error"), None);
+        assert_eq!(
+            v["output"],
+            "Sketch uses 10728 bytes (17%) of program storage space. Maximum is 61440 bytes.\n\
+             Global variables use 1234 bytes (6%) of dynamic memory, leaving 19246 bytes for local \
+             variables. Maximum is 20480 bytes."
+        );
+        assert_eq!(v["sections"][0]["max_size"], 61440);
+        assert_eq!(v["sections"][1]["size"], 1234);
+        // The limits themselves still fit; 75 % is not "more than" 75 %.
+        assert_eq!(at(61440, 15360)["severity"], "info");
+        assert_eq!(at(61440, 15361)["severity"], "warning");
+        assert_eq!(at(61440, 20480)["severity"], "warning");
+        let v = at(61441, 20481);
+        assert_eq!(v["severity"], "error");
+        assert_eq!(v["error"], "text section exceeds available space in board");
+        let v = at(1, 20481);
+        assert_eq!(v["error"], "data section exceeds available space in board");
+        assert!(
+            v["output"]
+                .as_str()
+                .is_some_and(|o| o.contains("leaving -1 bytes"))
+        );
+    }
+}
+
 // ---- arduino monitor (Pluggable Monitor protocol) ----
 
 /// en: `CH32RV_MONITOR_LOG=<file>`: the monitor appends what it is told, what it answers and what

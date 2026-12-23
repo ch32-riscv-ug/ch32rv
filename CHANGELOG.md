@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- (EN) `arduino size <elf>`: the sketch size as the JSON arduino-cli's `recipe.advanced_size.pattern` reads, from four symbols the core's linker script sets (`_ch32rv_size_program`, `_ch32rv_size_data`, and `_max` of each). The limits shown are then the linker's own, whatever the menus. Wording and checks are those of arduino-cli's own size check, in English only; the low-memory warning comes above 75 % of RAM (`--warn-data-percentage`). An ELF without the symbols is an error, which stops the build. No device is needed. Requested by [core].
+- (JA) `arduino size <elf>`: スケッチの大きさを、arduino-cli の `recipe.advanced_size.pattern` が読む JSON で出す。値は core の linker script が置く 4 つのシンボル(`_ch32rv_size_program`・`_ch32rv_size_data` と、それぞれの `_max`)から取るので、メニューの組み合わせによらず、リンカが決めた上限が出る。文言と判定は arduino-cli 自身の検査と同じで、英語だけ。RAM が 75 % を超えると警告する(`--warn-data-percentage`)。シンボルの無い ELF はエラーで、ビルドが止まる。device は要らない。[core] の依頼。
+
 - (EN) Fix: `read` of the code flash past the zero-wait part (CH32V20x / V30x / V407 / X315, e.g. 0x08077D00 on a CH32V307VCT6) warned `read-outside-memory-map` although the data was real. Reported by [core].
 - (JA) 修正: zero-wait より後ろの code flash(CH32V20x / V30x / V407 / X315。例: CH32V307VCT6 の 0x08077D00)を `read` すると、正しく読めているのに警告 `read-outside-memory-map` が出ていた。[core] の報告。
 

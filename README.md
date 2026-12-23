@@ -108,7 +108,7 @@ a device. Exit codes and the JSON envelope are defined by the `ch32rv-contract` 
 | `monitor` | Runtime I/O: uart / sdi / dmdata / dmseq / rtt (stdin goes to the target on uart / dmdata / dmseq / rtt) |
 | `db` / `capabilities` | Inspect the built-in device DB · probe×firmware×target capability matrix |
 | `doctor` / `version` / `complete` | Environment diagnosis · versions · shell completions |
-| `arduino` | Arduino IDE integration (`discovery` / `monitor` Pluggable protocols) |
+| `arduino` | Arduino IDE integration (`discovery` / `monitor` Pluggable protocols, `size` for `recipe.advanced_size`) |
 
 `isp` writes through the chip's factory bootloader (USB or UART); `isp enter --via probe` puts
 CH32X03x / CH32H417 in it over the debug wire. `boot` writes through custom bootloaders (DFU, HID).

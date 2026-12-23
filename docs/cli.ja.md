@@ -74,7 +74,8 @@ ch32rv
 │
 ├─ arduino                     Arduino IDE 統合(machine 向け)
 │  ├─ discovery                Pluggable Discovery(stdio JSON)
-│  └─ monitor                  Pluggable Monitor(stdio JSON)
+│  ├─ monitor                  Pluggable Monitor(stdio JSON)
+│  └─ size <elf>               スケッチの大きさ(recipe.advanced_size 用の JSON)
 │
 └─ broker                      probe ごとのブローカー(§4.12)
    └─ endpoint                 ブローカーの待ち受けの場所(--json)
@@ -766,10 +767,15 @@ ch32rv arduino monitor [--protocol <p>]
                                Pluggable Monitor protocol(stdio JSON)。--protocol は serial / wchlink / oep /
                                ch32rv-app / ch32rv-isp / ch32rv-hid / ch32rv-iap / ch32rv-ota / ch32rv-bootloader。serial port・wchlink://・oep://・ch32rv-app:// の port を受け、
                                source を双方向に wrap する
+ch32rv arduino size <elf> [--warn-data-percentage <N>]
+                               platform.txt の recipe.advanced_size.pattern 用。ELF を読むだけで、probe も target も要らない
 ```
 
 Arduino 専用の書き込みロジックは持たない。recipe は §5 の通常 command を呼ぶ。
 
+- **size**: スケッチの使用量と上限を 1 行の JSON で stdout に出す(arduino-cli 1.5.1 の `sizer.go` が読む形)。値は core の linker script が ELF に置く絶対シンボル `_ch32rv_size_program` / `_ch32rv_size_program_max`(flash)、`_ch32rv_size_data` / `_ch32rv_size_data_max`(RAM の静的な使用量)で、ch32rv は計算しない。arduino-cli は、2 つのメニューが同じ `upload.maximum_size` を設定するとどちらが勝つかがビルドごとに変わる([core] の実測)ため、リンカの決めた上限をそのまま出す。
+  - `output` の文言と `severity` の判定は arduino-cli の標準の検査と同じ: 上限を超えたら `error`(`error` に 1 行の理由)、RAM が `--warn-data-percentage`(既定 75。`build.warn_data_percentage` を渡す)% を超えたら `warning`、ほかは `info`。文言は英語だけ(標準は arduino-cli の言語に従う)。`error` でも JSON を出して exit 0(ビルドは arduino-cli が止める)。
+  - シンボルが 1 つでも無い、上限が 0、ELF でない、読めないときは exit 2 で理由を stderr に出す。標準の検査は大きさが取れなくてもビルドを通すが、advanced では道具の失敗がそのままビルドの失敗になる。
 - **discovery**: HELLO/START/LIST/START_SYNC/STOP/QUIT。**START_SYNC は増減を知らせる**: 何も開かずに分かるポート(WCH-Link、HID / ISP の bootloader、CH32RV のアプリ、待つポート)をすぐに `add` で出し(arduino-cli は書き込みの port を 1 秒しか待たず、知らない port は protocol `serial` で出ていくため)、OEP の probe のポートはラベルを読めたら足す。その後 1 秒ごとに USB を列挙し直して、来たポートを `add`、消えたポートを `remove` で出す(説明が変わったポートは `remove` して `add`)。STOP / QUIT で止める。arduino-cli と IDE 2 は sync mode では LIST し直さないので、0.35.4 までは開始の後に現れた device(BOOT で出した ISP / HID の bootloader、挿した probe)が IDE に出なかった。USB の列挙は何も開かない。USB の OEP の probe のラベルは、現れたときに 1 回だけ読む(serial port を開くので)。ネットワークの OEP の probe は 15 秒ごとに探す。CH32X035 を ISP に入れて確かめた(開始の後に `ch32rv-isp://3-3.2` が `add`、bootloader が抜けると `remove`)。**USB descriptor だけから列挙**し AttachChip しない(同一 probe への upload/monitor 中でも乱さない。LinkE の attach は target のクロックを組み替える)。**普通の serial port は開かない**(組み込みの serial discovery が出す)。START_SYNC は現在の port を `add` で一度出す(hotplug の監視は持たず、IDE の再 LIST に委ねる)。**IDE より長く残らない**: stdin は別の thread で読む。stdin が閉じても(arduino-cli が終わったか落ちた)読んだ行には答えるが、閉じた後に 1 つのコマンドが 30 秒を超えて終わらなければ(probe や USB で止まった LIST)、プロセスを終える。arduino-cli 自身は QUIT の 5 秒後に kill するので、これは arduino-cli が kill せずに消えたときのため。止まった LIST が port を持ったまま何時間も残った(serial の `flush()` の `tcdrain()` が戻らなかった、979c41e)。**一覧の USB の列挙は 1 回**: LIST と `probe list` は 1 回の列挙を使い回す(USB の device が約 200 台の台で、1 回の LIST が 49 回列挙して 18〜30 秒かかり、arduino-cli の LIST の待ち 10 秒を超えていた)。
 - **ネットワーク越しに書けるボード**(`ch32rv-ota://<ip>[:port]`、protocol `ch32rv-ota`、label `<名前> at <ip>`、properties の `name`・`series`・`chip`・`auth`(yes / no)・`capacity`): `ota list` と同じ HELLO で探す(300 ms)。START_SYNC では、開始の時に USB の列挙と並行に 1 回、その後は 5 秒ごと。3 回続けて答えなければ `remove`(書き込みの後の再起動は約 4 秒)。espota のボードは arduino-cli の mDNS の discovery が protocol `network` で出す。
   - `wchlink://<serial>`: protocol `wchlink`、properties に serial / vid / pid / mode。Windows で device に ch32rv が開けない driver が付いている Link(usbipd の stub など)は、label を `WCH-Link <serial> (cannot open: driver <name>)` にし、properties に `driver` を足す(一覧からは消さない)。実機確認(Windows): usbipd で WSL に attach 中の LinkE 7 台がすべて `WCH-Link <sn> (cannot open: driver VBoxUSB)`(usbipd-win の stub は `VBoxUSB` の名で見える)。 列挙は USB を開かないので、udev のルールの無い Linux でも `wchlink://` は出る。OEP の probe は口のラベルを読むのに serial port を開くので、この利用者に読み書きの権限が無ければ(開かずに `access(2)` で調べる)、unit だけを `oep://<unit>` で label `OEP probe <unit> (no permission: udev rules missing)`、properties の `error` を `permission`、`fix` に直し方(下)を入れて出す(以前は一覧から消え、probe が無いように見えた)。

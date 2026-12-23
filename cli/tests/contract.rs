@@ -283,11 +283,12 @@ fn command_names() -> BTreeSet<String> {
 
 #[test]
 fn every_command_with_a_result_has_a_schema() {
-    // Commands that print no `result`: gdb / broker serve / the arduino tools serve a protocol,
-    // complete prints a script, isp reset only says ok.
+    // Commands that print no `result`: gdb / broker serve / the arduino tools serve a protocol
+    // (arduino size prints what arduino-cli's advanced size recipe reads), complete prints a script, isp reset only says ok.
     const NO_RESULT: &[&str] = &[
         "arduino.discovery",
         "arduino.monitor",
+        "arduino.size",
         "broker.serve",
         "complete",
         "gdb",

@@ -540,7 +540,30 @@ fn named_region(
         }
     }
     // The symbols (a linker script that names the bounds without the section).
-    let (mut start, mut end) = (None, None);
+    let [start, end] = symbol_values(bytes, [start_sym, end_sym])?;
+    let (s, e) = (start?, end?);
+    region(s, e.checked_sub(s)?)
+}
+
+/// en: The values of the named symbols of a 32-bit little-endian ELF, `None` for one that is not
+/// there. `None` in all when it is no such ELF or its tables are malformed.
+/// ja: ELF の、名前で引いたシンボルの値。
+fn symbol_values<const N: usize>(bytes: &[u8], names: [&[u8]; N]) -> Option<[Option<u32>; N]> {
+    if !bytes.starts_with(b"\x7fELF") || bytes.get(4) != Some(&1) || bytes.get(5) != Some(&1) {
+        return None;
+    }
+    let shoff = u32le(bytes, 0x20)? as usize;
+    let shentsize = u16le(bytes, 0x2e)? as usize;
+    let shnum = u16le(bytes, 0x30)? as usize;
+    if shentsize < 40 || shoff == 0 {
+        return None;
+    }
+    let sh = |i: usize| -> Option<usize> { shoff.checked_add(i.checked_mul(shentsize)?) };
+    let cstr = |off: usize| -> Option<&[u8]> {
+        let tail = bytes.get(off..)?;
+        Some(&tail[..tail.iter().position(|&b| b == 0)?])
+    };
+    let mut values = [None; N];
     for i in 0..shnum {
         let h = sh(i)?;
         if u32le(bytes, h + 4)? != 2 {
@@ -552,16 +575,52 @@ fn named_region(
         let str_off = u32le(bytes, sh(link)? + 16)? as usize;
         for s in (off..off.checked_add(size)?).step_by(16) {
             let name = cstr(str_off.checked_add(u32le(bytes, s)? as usize)?)?;
-            let value = u32le(bytes, s + 4)?;
-            if name == start_sym {
-                start = Some(value);
-            } else if name == end_sym {
-                end = Some(value);
+            if let Some(k) = names.iter().position(|&n| n == name) {
+                values[k] = Some(u32le(bytes, s + 4)?);
             }
         }
     }
-    let (s, e) = (start?, end?);
-    region(s, e.checked_sub(s)?)
+    Some(values)
+}
+
+/// en: What a sketch takes and may take, as ArduinoCore-CH32RV's linker script says it in absolute
+/// symbols (`_ch32rv_size_program[_max]`, `_ch32rv_size_data[_max]`): flash bytes and static RAM.
+/// ja: スケッチの使用量と上限(core の linker script が置く絶対シンボル)。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SketchSize {
+    pub program: u32,
+    pub program_max: u32,
+    pub data: u32,
+    pub data_max: u32,
+}
+
+/// The [`SketchSize`] an ELF names, or why it names none.
+pub fn sketch_size(bytes: &[u8]) -> Result<SketchSize, String> {
+    const NAMES: [&str; 4] = [
+        "_ch32rv_size_program",
+        "_ch32rv_size_program_max",
+        "_ch32rv_size_data",
+        "_ch32rv_size_data_max",
+    ];
+    let values = symbol_values(bytes, NAMES.map(str::as_bytes))
+        .ok_or_else(|| "not a 32-bit little-endian ELF, or a malformed one".to_owned())?;
+    let missing: Vec<&str> = NAMES
+        .iter()
+        .zip(values)
+        .filter_map(|(n, v)| v.is_none().then_some(*n))
+        .collect();
+    let [Some(program), Some(program_max), Some(data), Some(data_max)] = values else {
+        return Err(format!("no symbol {}", missing.join(", ")));
+    };
+    if program_max == 0 || data_max == 0 {
+        return Err("_ch32rv_size_program_max / _ch32rv_size_data_max is 0".to_owned());
+    }
+    Ok(SketchSize {
+        program,
+        program_max,
+        data,
+        data_max,
+    })
 }
 
 // ---- Intel HEX ----
@@ -1175,5 +1234,56 @@ mod tests {
                 len: 0x400
             })
         );
+    }
+
+    #[test]
+    fn sketch_size_from_the_symbols() {
+        let elf = |syms: &[(&str, u32)]| {
+            let mut strtab = vec![0u8];
+            let mut symtab = vec![0u8; 16];
+            for (name, value) in syms {
+                let mut e = [0u8; 16];
+                e[..4].copy_from_slice(&(strtab.len() as u32).to_le_bytes());
+                e[4..8].copy_from_slice(&value.to_le_bytes());
+                symtab.extend_from_slice(&e);
+                strtab.extend_from_slice(name.as_bytes());
+                strtab.push(0);
+            }
+            tiny_elf(&[
+                (".symtab", 2, 0, 0, 2, symtab),
+                (".strtab", 3, 0, 0, 0, strtab),
+            ])
+        };
+        let all = [
+            ("_ch32rv_size_program", 10728),
+            ("_ch32rv_size_program_max", 61440),
+            ("_ch32rv_size_data", 0),
+            ("_ch32rv_size_data_max", 20480),
+        ];
+        assert_eq!(
+            sketch_size(&elf(&all)),
+            Ok(SketchSize {
+                program: 10728,
+                program_max: 61440,
+                data: 0,
+                data_max: 20480
+            })
+        );
+        assert_eq!(
+            sketch_size(&elf(&all[..2])),
+            Err("no symbol _ch32rv_size_data, _ch32rv_size_data_max".to_owned())
+        );
+        let mut zero = all;
+        zero[3].1 = 0;
+        assert!(sketch_size(&elf(&zero)).is_err());
+        assert!(sketch_size(b"not an ELF").is_err());
+        // Cut short anywhere, it does not panic: an error, or the same values when only the
+        // unread end of the last section header is gone.
+        let whole = elf(&all);
+        for n in 0..whole.len() {
+            if let Ok(got) = sketch_size(&whole[..n]) {
+                assert_eq!(Ok(got), sketch_size(&whole), "{n}");
+            }
+        }
     }
 }

@@ -98,7 +98,7 @@ ch32rv capabilities                     # この probe + target の組で何が�
 | `monitor` | runtime I/O: uart / sdi / dmdata / dmseq / rtt(uart / dmdata / dmseq / rtt は stdin を target へ) |
 | `db` / `capabilities` | 内蔵デバイス DB の閲覧 · probe×firmware×target の可否マトリクス |
 | `doctor` / `version` / `complete` | 環境診断 · バージョン · shell 補完 |
-| `arduino` | Arduino IDE 統合(`discovery` / `monitor` Pluggable プロトコル) |
+| `arduino` | Arduino IDE 統合(`discovery` / `monitor` Pluggable プロトコル、`recipe.advanced_size` 用の `size`) |
 
 `isp` はチップの factory bootloader(USB または UART)で書く。`isp enter --via probe` は CH32X03x / CH32H417 を debug 線から bootloader へ入れる。`boot` は独自 bootloader(DFU、HID)で書く。`ota` は、自分の置き換えを受けるスケッチへネットワーク越しに書く(ArduinoCore-CH32RV の UDP 方式、または espota)。`broker` は 1 つの probe(OEP か WCH-Link)を開いたまま、複数の ch32rv のコマンドに使わせる。ほかの OEP の道具も、それを見つけて相乗りできる(OEP の host ガイド §7.2: `oep/brokers/<unit_id>.json`、`oep.probe.share`)。
 
