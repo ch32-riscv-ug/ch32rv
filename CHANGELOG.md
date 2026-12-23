@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.67.0 - 2026-12-23
+
 - (EN) Fix: `read` of a read-protected chip's code flash returned the erased value without a word (`39 e3 39 e3 ...` on a CH32V307VCT6 over a WCH-LinkE), so a backup came out empty and `--blank-check` said BLANK. `read` and `verify` now look at FLASH_OBR first and refuse (exit 21, `target-protected`), over a WCH-Link and an OEP probe. The option bytes, RAM and peripherals are read as before.
 - (JA) 修正: 読み出し保護されたチップの code flash を `read` すると、何も言わずに消去済みの値を返していた(CH32V307VCT6 + WCH-LinkE で `39 e3 39 e3 ...`)。backup は中身の無いものになり、`--blank-check` は BLANK と答えた。`read` と `verify` は先に FLASH_OBR を見て断る(exit 21、`target-protected`)。WCH-Link でも OEP の probe でも同じ。option bytes・RAM・周辺は今までどおり読む。
 
