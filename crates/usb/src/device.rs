@@ -54,6 +54,22 @@ pub(crate) fn classify_open_error(e: impl Into<io::Error>) -> UsbError {
     }
 }
 
+/// How long [`UsbDeviceInfo::dfu_detach`] waits for an interface something else holds.
+const DETACH_BUSY_WAIT: Duration = Duration::from_secs(8);
+
+/// en: A failed control transfer. Linux refuses one to an interface that another driver or process
+/// holds with EBUSY (16), before anything goes out; nusb has no name for it.
+/// ja: control 転送の失敗。Linux は、ほかが持つ interface への転送を送る前に EBUSY で断る。
+fn classify_control_error(e: nusb::transfer::TransferError) -> UsbError {
+    match e {
+        #[cfg(target_os = "linux")]
+        nusb::transfer::TransferError::Unknown(16) => {
+            UsbError::Busy("the interface is in use (errno 16)".into())
+        }
+        e => UsbError::Transfer(e.to_string()),
+    }
+}
+
 /// en: Claim `interface`, giving a device that has just appeared time to settle. macOS (nusb's
 /// IOKit backend) finds an interface only once the OS has published its IOUSBHostInterface,
 /// which a device that has just enumerated - a bootloader ch32rv was waiting for - may not have
@@ -347,10 +363,13 @@ impl UsbDeviceInfo {
     /// = `interface`, no data) to a DFU run-time interface. The interface is claimed for it where
     /// it can be (Windows needs that, through WinUSB); on Linux / macOS a device-level control
     /// transfer is the fallback. A device may detach before it completes the status stage, so the
-    /// caller decides whether an error here matters.
+    /// caller decides whether an error here matters. While something else holds the interface (a
+    /// device that has just enumerated: EBUSY on 7 of 24 CH32H417 at SuperSpeed, once for over
+    /// 2 s) nothing goes out: that is waited out for up to [`DETACH_BUSY_WAIT`], then `Busy`.
     /// ja: DFU run-time interface へ DFU_DETACH を送る。claim できればその interface で(Windows は
     /// WinUSB で必須)、Linux / macOS は device の control 転送に退く。status stage の前に切れる device
-    /// があるので、ここのエラーを気にするかは呼び出し側が決める。
+    /// があるので、ここのエラーを気にするかは呼び出し側が決める。ほかが interface を持っている間(列挙
+    /// 直後)は何も出ていかないので、空くまで待ち、空かなければ `Busy`。
     pub fn dfu_detach(&self, interface: u8, timeout_ms: u16) -> Result<(), UsbError> {
         use nusb::transfer::{ControlOut, ControlType, Recipient};
         let Inner::Nusb(info) = &self.inner else {
@@ -366,14 +385,22 @@ impl UsbDeviceInfo {
             data: &[],
         };
         let timeout = Duration::from_millis(1000);
-        let r = match device.claim_interface(interface).wait() {
-            Ok(iface) => iface.control_out(req, timeout).wait(),
-            #[cfg(not(windows))]
-            Err(_) => device.control_out(req, timeout).wait(),
-            #[cfg(windows)]
-            Err(e) => return Err(classify_open_error(e)),
-        };
-        r.map_err(|e| UsbError::Transfer(e.to_string()))
+        let deadline = std::time::Instant::now() + DETACH_BUSY_WAIT;
+        loop {
+            let r = match device.claim_interface(interface).wait() {
+                Ok(iface) => iface.control_out(req, timeout).wait(),
+                #[cfg(not(windows))]
+                Err(_) => device.control_out(req, timeout).wait(),
+                #[cfg(windows)]
+                Err(e) => return Err(classify_open_error(e)),
+            };
+            match r.map_err(classify_control_error) {
+                Err(UsbError::Busy(_)) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                r => return r,
+            }
+        }
     }
 
     /// en: The serial ports with the name of the USB interface each belongs to (Linux reads it from

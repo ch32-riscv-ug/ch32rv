@@ -596,6 +596,51 @@ fn dfu_device(
     }
 }
 
+/// How long an application that still runs after DFU_DETACH is left before it is asked again (it
+/// may take the request's `wValue`, 1 s, to leave), and how often it is asked in all.
+const DETACH_AGAIN: Duration = Duration::from_secs(2);
+const DETACH_SENDS: u32 = 3;
+
+/// en: Send DFU_DETACH to `dev`'s run-time interface and say so. `Ok` is what the device
+/// answered (`ok`, or how the transfer failed): it may leave before the status stage, so a failed
+/// transfer is no error. An `Err` means
+/// the device could not be opened and nothing was sent. A device that has just enumerated is not
+/// ours until udev has granted its node: that is waited out (3 s; a busy one in `dfu_detach`).
+/// ja: DFU_DETACH を送り、相手の答えと一緒に伝える。status stage の前に切れることがあるので、転送の
+/// 失敗はエラーにしない。`Err` は開けず何も送っていないとき。列挙直後の権限待ちは 3 秒待つ(使用中は `dfu_detach` が待つ)。
+pub(crate) fn send_detach(
+    cli: &Cli,
+    dev: &ch32rv_usb::UsbDeviceInfo,
+    intf: u8,
+) -> Result<String, String> {
+    use ch32rv_usb::UsbError;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let answer = loop {
+        match dev.dfu_detach(intf, crate::cmd_isp::DETACH_TIMEOUT_MS) {
+            Ok(()) => break "ok".to_owned(),
+            Err(UsbError::AccessDenied(_)) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(e @ (UsbError::Open(_) | UsbError::AccessDenied(_) | UsbError::Busy(_))) => {
+                let udev = if cfg!(target_os = "linux") && matches!(e, UsbError::AccessDenied(_)) {
+                    " (install the udev rules: ch32rv doctor --emit-udev)"
+                } else {
+                    ""
+                };
+                return Err(format!("DFU_DETACH not sent: {e}{udev}"));
+            }
+            Err(e) => break e.to_string(),
+        }
+    };
+    if !cli.json {
+        eprintln!(
+            "sent DFU_DETACH to topology:{} (interface {intf}; answer: {answer})",
+            dev.topology()
+        );
+    }
+    Ok(answer)
+}
+
 /// en: The device in DFU mode: `dev` itself, or - after DFU_DETACH to its run-time interface -
 /// the device that comes back with a DFU-mode interface, matched by serial (else by VID:PID),
 /// opened once the OS lets us (udev grants the new node a moment later).
@@ -616,34 +661,47 @@ fn enter_dfu_mode(
                 format!("topology:{} has no DFU interface", dev.topology()),
             ));
         };
-        // The device may leave before the status stage: an error here is not a failure.
-        let _ = dev.dfu_detach(intf, 1000);
-        if !cli.json {
-            eprintln!(
-                "sent DFU_DETACH to topology:{} (interface {intf})",
-                dev.topology()
-            );
-        }
+        let mut answer =
+            send_detach(cli, &dev, intf).map_err(|e| err(ErrorKind::DeviceOpenFailed, e))?;
+        let mut sent = 1;
         let (serial, id) = (dev.serial().map(str::to_owned), (dev.vid(), dev.pid()));
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let same = |d: &ch32rv_usb::UsbDeviceInfo| match &serial {
+            Some(s) => d.serial() == Some(s.as_str()),
+            None => (d.vid(), d.pid()) == id,
+        };
+        let mut again = Instant::now() + DETACH_AGAIN;
+        let mut deadline = Instant::now() + Duration::from_secs(10);
         loop {
             std::thread::sleep(Duration::from_millis(200));
-            let found = ch32rv_usb::enumerate().ok().and_then(|all| {
-                all.into_iter().find(|d| {
-                    d.dfu_mode_interface().is_some()
-                        && match &serial {
-                            Some(s) => d.serial() == Some(s.as_str()),
-                            None => (d.vid(), d.pid()) == id,
-                        }
-                })
-            });
-            if let Some(d) = found {
-                break d;
+            let all = ch32rv_usb::enumerate().unwrap_or_default();
+            if let Some(d) = all
+                .iter()
+                .find(|d| d.dfu_mode_interface().is_some() && same(d))
+            {
+                break d.clone();
+            }
+            // en: Still the application, where it was: the request did not reach it, so ask again.
+            // ja: まだ同じ位置にアプリのまま居る = 要求が届いていない。もう一度頼む。
+            if sent < DETACH_SENDS
+                && Instant::now() > again
+                && let Some((d, i)) = all
+                    .iter()
+                    .filter(|d| same(d) && d.topology() == dev.topology())
+                    .find_map(|d| Some((d, d.dfu_runtime_interface()?)))
+            {
+                if let Ok(a) = send_detach(cli, d, i) {
+                    answer = a;
+                    sent += 1;
+                    deadline = Instant::now() + Duration::from_secs(10);
+                }
+                again = Instant::now() + DETACH_AGAIN;
             }
             if Instant::now() > deadline {
                 return Err(err(
                     ErrorKind::DeviceNotFound,
-                    "no DFU-mode device came back within 10 s of DFU_DETACH".to_owned(),
+                    format!(
+                        "no DFU-mode device came back within 10 s of DFU_DETACH (sent {sent} time(s), last answer: {answer})"
+                    ),
                 ));
             }
         }

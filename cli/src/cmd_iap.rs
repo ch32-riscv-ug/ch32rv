@@ -234,9 +234,9 @@ fn ask(cli: &Cli, cmd: &str, dev: &UsbDeviceInfo, port: Option<&str>) -> Result<
                     ),
                 ));
             };
-            // It may leave before the status stage: an error here is not a failure.
-            let _ = dev.dfu_detach(intf, crate::cmd_isp::DETACH_TIMEOUT_MS);
-            format!("sent DFU_DETACH to topology:{at}")
+            return crate::cmd_boot::send_detach(cli, dev, intf)
+                .map(|_| ())
+                .map_err(|e| err(ErrorKind::DeviceOpenFailed, e));
         }
     };
     if !cli.json {
