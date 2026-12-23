@@ -857,8 +857,12 @@ Arduino recipe(platform.txt、ArduinoCore-CH32RV の upload)。port は discover
 "{path}/{cmd}" flash "{build.path}/{build.project_name}.elf" --format elf --chip {build.ch32rv_chip} --reset run --confirm-run --non-interactive --progress none {upload.verbose} --probe "{upload.port.address}"
 "{path}/{cmd}" --non-interactive --progress none isp flash "{build.path}/{build.project_name}.elf" --chip {build.ch32rv_chip} --entry auto --device "{upload.port.address}" {upload.verbose}
 "{path}/{cmd}" --non-interactive --progress none boot dfu flash "{build.path}/{build.project_name}.bin" --format bin --device "{upload.port.address}" {upload.verbose}
-"{path}/{cmd}" --non-interactive --progress none boot hid flash "{build.path}/{build.project_name}.bin" --device "{upload.port.address}" {upload.verbose}
+"{path}/{cmd}" --non-interactive --progress none boot hid flash "{build.path}/{build.project_name}.elf" --device "{upload.port.address}" {upload.verbose}
+"{path}/{cmd}" --non-interactive --progress none ota flash "{build.path}/{build.project_name}.elf" --chip {build.ch32rv_chip} --device "{upload.port.address}" "--password={upload.field.password}" {upload.verbose}
 ```
+
+- 像は ELF を渡す(像の対象を照合できる。§3.1)。
+- パスワードは `"--password={upload.field.password}"` と 1 つの引数にする。`--password "{…}"` と分けると、欄が空のとき arduino-cli(1.5.1 で確認)が空の引数を落とし、値の無い `--password` になって exit 2。
 
 CI / HIL:
 
