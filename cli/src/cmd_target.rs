@@ -332,6 +332,68 @@ impl ch32rv_dmi::DtmAccess for DynDtm<'_> {
     }
 }
 
+/// en: Hart 0 under a halt request that is never lowered. A chip whose first instruction traps
+/// (its trap vector 0, so the trap traps) goes from one LOCKUP reset to the next; a halt holds only
+/// while DMCONTROL.haltreq stays set through them, and a [`ch32rv_dmi::DebugModule`] lowers it when
+/// it looks for other harts before an abstract command. Those are not looked for here: after the
+/// reset that starts this, the CH32H417's core 1 sleeps. (CH32H417, 2026-12-24: without it no
+/// register or memory access got through, so the flash could not be unlocked.)
+/// ja: haltreq を下ろさずに持つ hart 0。最初の命令が例外になり、例外の先も例外のチップは LOCKUP の
+/// reset を繰り返し、haltreq を立てたままの間しか止まらない。`DebugModule` はほかの hart を探すときに
+/// 下ろすので、ここでは探させない(始めの reset の後、H417 の core 1 は眠っている)。
+pub(crate) struct HeldHalt<'a>(&'a mut dyn ch32rv_dmi::DtmAccess);
+
+const DMCONTROL: u8 = 0x10;
+const HALTREQ: u32 = 0x8000_0000;
+
+impl<'a> HeldHalt<'a> {
+    /// Reset the chip (ndmreset) with the halt requested, and keep the request.
+    pub(crate) fn reset(
+        d: &'a mut dyn ch32rv_dmi::DtmAccess,
+    ) -> Result<Self, ch32rv_dmi::DmiError> {
+        d.dmi_write(DMCONTROL, HALTREQ | 0x3)?;
+        std::thread::sleep(Duration::from_millis(5));
+        d.dmi_write(DMCONTROL, HALTREQ | 0x1)?;
+        // ackhavereset, so that a later reset shows.
+        d.dmi_write(DMCONTROL, HALTREQ | 0x1000_0001)?;
+        let mut held = HeldHalt(d);
+        for _ in 0..64 {
+            if ch32rv_dmi::DebugModule::new(&mut held).is_halted()? {
+                return Ok(held);
+            }
+        }
+        Err(ch32rv_dmi::DmiError::OperationFailed(
+            "hart did not halt out of reset".to_owned(),
+        ))
+    }
+}
+
+impl ch32rv_dmi::DtmAccess for HeldHalt<'_> {
+    fn hart_count(&self) -> Option<u32> {
+        Some(1)
+    }
+    fn dmi_read(&mut self, addr: u8) -> Result<u32, ch32rv_dmi::DmiError> {
+        self.0.dmi_read(addr)
+    }
+    fn dmi_write(&mut self, addr: u8, value: u32) -> Result<(), ch32rv_dmi::DmiError> {
+        let value = if addr == DMCONTROL {
+            value | HALTREQ
+        } else {
+            value
+        };
+        self.0.dmi_write(addr, value)
+    }
+    fn dmi_nop(&mut self) -> Result<(), ch32rv_dmi::DmiError> {
+        self.0.dmi_nop()
+    }
+    fn dmi_sequence(
+        &mut self,
+        ops: &[ch32rv_dmi::DmiOp],
+    ) -> Result<Vec<u32>, ch32rv_dmi::DmiError> {
+        self.0.dmi_sequence(ops)
+    }
+}
+
 /// en: The target as the option-byte and recover commands use it, whichever probe holds it: a
 /// WCH-Link session, or an OEP connection (directly, or a WCH-Link behind its broker).
 /// ja: option bytes と recover が使う target。WCH-Link の session か OEP の接続のどちらか。
@@ -1769,6 +1831,52 @@ mod ram_tests {
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
+
+    /// A debug module in a reset loop: halted only while haltreq has never been lowered.
+    #[derive(Default)]
+    struct Looping {
+        held: bool,
+    }
+
+    impl ch32rv_dmi::DtmAccess for Looping {
+        fn hart_count(&self) -> Option<u32> {
+            Some(2)
+        }
+        fn dmi_read(&mut self, addr: u8) -> Result<u32, ch32rv_dmi::DmiError> {
+            Ok(match addr {
+                0x11 if self.held => 0x0040_0382,
+                0x11 => 0x004c_0c82,
+                0x16 if !self.held => 0x0800_0402,
+                0x16 => 0x0800_0002,
+                _ => 0,
+            })
+        }
+        fn dmi_write(&mut self, addr: u8, value: u32) -> Result<(), ch32rv_dmi::DmiError> {
+            if addr == 0x10 {
+                self.held = value & 0x8000_0000 != 0;
+            }
+            Ok(())
+        }
+        fn dmi_nop(&mut self) -> Result<(), ch32rv_dmi::DmiError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_held_halt_survives_register_access() {
+        let pc = ch32rv_dmi::RegName::Csr(0x7b1);
+        let mut d = Looping { held: true };
+        assert!(
+            ch32rv_dmi::DebugModule::new(&mut d).read_reg(pc).is_err(),
+            "the usual access lowers the request"
+        );
+        let mut held = super::HeldHalt::reset(&mut d).unwrap();
+        let mut dm = ch32rv_dmi::DebugModule::new(&mut held);
+        dm.read_reg(pc).unwrap();
+        dm.halt().unwrap();
+        dm.read_reg(pc).unwrap();
+    }
+
     use super::{
         BLANKET_FACTORY, WatchdogFreeze, option_base, option_bytes_plausible,
         option_method_warning, parse_hex16, reset_flags_register, reset_user_byte, unprotect_image,

@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- (EN) `recover --method unbrick` works through an OEP probe: for a chip that attaches but cannot be written because what its flash starts with traps and resets it over and over (`the FLASH controller stayed locked after the unlock keys`, `cmderr 4`). It keeps the halt requested through the reset, erases the whole code flash (or clears read protection) without letting the chip run, and checks that it is blank; no NRST wire is needed. On a CH32H417 made that way three times, an ordinary `flash` failed each time, this took 44 s, and `flash` then worked. `flash` now names it when the controller stays locked. Found by [core].
+- (JA) `recover --method unbrick` が OEP の probe で使えるようになった。フラッシュの先頭が例外になって reset を繰り返し、attach はできるのに書けない(`the FLASH controller stayed locked after the unlock keys`、`cmderr 4`)チップのためのもの。halt の要求を保ったまま reset し、チップを走らせずに code flash 全体を消して(または読み出し保護を外して)、空になったことを確かめる。NRST の配線は要らない。CH32H417 をわざとその状態にして 3 回試し、3 回とも普通の `flash` は失敗、このコマンドは 44 秒で終わり、その後の `flash` が通った。解錠できないとき `flash` がこれを案内する。[core] が見つけた。
+
+- (EN) Fix: a write with ch32rv's own loader (OEP probes, `--programmer loader`) whose loader never finished went on through every page three times, more than 20 minutes on a CH32H417, without a word. It now stops after four timeouts in a row (about 10 s) and says so.
+- (JA) 修正: ch32rv の loader での書き込み(OEP の probe、`--programmer loader`)で、loader が一度も終わらないとき、全ページを 3 回ずつ、CH32H417 では 20 分を超えて黙ったままやり直していた。4 回続けて時間切れになったら(約 10 秒)止まり、そう伝える。
+
 - (EN) Fix: `recover --method unprotect` (and `unbrick` on a protected chip) said that read protection was cleared without looking. It now reads the option bytes back after the reset and fails if RDPR is not 0xa5 (exit 30) or cannot be read. The diagnosis (`recover` alone) says why it calls the option bytes unreadable, and when reading them failed it no longer recommends `unprotect`, which erases the chip; on a CH32H417 it reads them through core 1 where core 0 does not answer. Found by [core].
 - (JA) 修正: `recover --method unprotect`(保護のかかったチップでの `unbrick` も)が、確かめずに読み出し保護を外したと表示していた。reset の後に option bytes を読み戻し、RDPR が 0xa5 でなければ exit 30、読めなければエラーにする。`recover` だけの診断は、option bytes を読めないと判定した理由を出し、読むこと自体に失敗したときはチップを消す `unprotect` を勧めない。CH32H417 では core 0 が答えないとき core 1 から読む。[core] が見つけた。
 

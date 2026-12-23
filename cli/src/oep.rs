@@ -1825,6 +1825,14 @@ fn flash_attached(
                     kind,
                     hint.as_deref(),
                 );
+                // en: Locked whatever is tried: what the flash starts with resets the chip over
+                // and over. ja: 何度やっても解錠できないなら、flash の先頭が reset を繰り返させている。
+                let hint = match e {
+                    ch32rv_flash::loader::LoaderError::StillLocked(_) => {
+                        Some("if this repeats, the program in the flash may be resetting the chip over and over: `ch32rv recover --method unbrick` stops that, and erases all flash".to_owned())
+                    }
+                    _ => hint,
+                };
                 return fail(cli, CMD, kind, e.to_string(), hint.as_deref());
             }
         }

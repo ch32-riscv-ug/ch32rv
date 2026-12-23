@@ -2864,14 +2864,20 @@ pub fn recover(cli: &Cli, args: &RecoverArgs) -> ExitCode {
             Ok(Some(a)) if args.method == Some(RecoverMethod::Nrst) => {
                 return recover_nrst_oep(cli, &a, args.image.as_deref());
             }
+            Ok(Some(a))
+                if args.method == Some(RecoverMethod::Unbrick)
+                    && !matches!(a, crate::oep::OepAddr::Wch(_)) =>
+            {
+                return recover_unbrick_oep(cli, &a);
+            }
             Ok(Some(_)) => {
                 return fail(
                     cli,
                     "recover",
                     ErrorKind::CapabilityUnsupported,
-                    "power-off and unbrick use a WCH-Link's own commands; an OEP probe has none of them",
+                    "power-off uses a WCH-Link's own command; an OEP probe has none",
                     Some(
-                        "on an OEP probe: `ch32rv recover` (diagnose), `--method nrst`, `--method unprotect`, or `target protect off`",
+                        "on an OEP probe: `ch32rv recover` (diagnose), `--method unbrick`, `--method nrst`, `--method unprotect`, or `target protect off`",
                     ),
                 );
             }
@@ -2952,15 +2958,7 @@ fn recover_nrst_oep(
             ));
         }
         let family = x.family.clone().unwrap_or_else(|| "unknown".to_owned());
-        let flash_bytes = x
-            .chip_id
-            .and_then(
-                |id| match ch32rv_target::Db::builtin().resolve_by_chip_id(id) {
-                    ch32rv_target::Resolution::Sku(s) => Some(s.flash_bytes),
-                    _ => None,
-                },
-            )
-            .unwrap_or(0);
+        let flash_bytes = known_flash_bytes(x.chip_id);
         let option_base = match crate::cmd_target::option_base(&family) {
             Ok(b) => b,
             Err(msg) => return fail(cli, CMD, ErrorKind::CapabilityUnsupported, msg, None),
@@ -3040,41 +3038,10 @@ fn recover_nrst_oep(
         // en: The rest through the RAM loader, which erases and writes whole pages and reads
         // them back: the image given, else the erased word over the whole code flash.
         // ja: 残りは RAM loader で(ページを消して書き、読み返す)。イメージか、消去済みの値。
-        if !protected {
-            let Some(plan) = ch32rv_flash::loader::plan_for_family(&family) else {
-                return fail(
-                    cli,
-                    CMD,
-                    ErrorKind::CapabilityUnsupported,
-                    format!("the device DB has no loader plan for {family}"),
-                    None,
-                );
-            };
-            let segments = match &image {
-                Some(i) => i.segments.clone(),
-                None => {
-                    let word = ch32rv_target::flash_geometry(&family)
-                        .and_then(|g| g.erased_word)
-                        .unwrap_or(0xFFFF_FFFF);
-                    vec![ch32rv_flash::Segment {
-                        addr: CODE_FLASH_START,
-                        data: word.to_le_bytes().repeat(flash_bytes as usize / 4),
-                    }]
-                }
-            };
-            let crate::cmd_target::OnTarget::Oep(x) = &mut t else {
-                unreachable!("an OEP connection");
-            };
-            if let Err(e) = ch32rv_flash::loader::program(&mut x.t, plan, &segments, &mut |_, _| {})
-            {
-                return fail(
-                    cli,
-                    CMD,
-                    loader_error_kind(&e),
-                    format!("writing the code flash failed: {e}"),
-                    None,
-                );
-            }
+        if !protected
+            && let Err(c) = fill_code_flash(cli, &mut t, &family, flash_bytes, image.as_ref())
+        {
+            return c;
         }
         t.system_reset();
         let how = match (protected, image.is_some()) {
@@ -3105,6 +3072,224 @@ fn recover_nrst_oep(
                 eprintln!("warning[nrst-not-at-reset-vector]: {w}");
             }
             println!("recover nrst: {how} on {family} (attached under NRST)");
+            ExitCode::SUCCESS
+        }
+    })
+}
+
+/// The code flash size the DB has for a chip id, 0 when it does not know.
+fn known_flash_bytes(chip_id: Option<u32>) -> u32 {
+    chip_id
+        .and_then(
+            |id| match ch32rv_target::Db::builtin().resolve_by_chip_id(id) {
+                ch32rv_target::Resolution::Sku(s) => Some(s.flash_bytes),
+                _ => None,
+            },
+        )
+        .unwrap_or(0)
+}
+
+/// en: The last step of an OEP recovery, through the RAM loader (it erases, writes and reads back
+/// whole pages): `image`, else the erased word over the whole code flash.
+/// ja: OEP の復旧の最後。RAM loader で、イメージか、消去済みの値を code flash 全体に書く。
+fn fill_code_flash(
+    cli: &Cli,
+    t: &mut crate::cmd_target::OnTarget<'_, '_>,
+    family: &str,
+    flash_bytes: u32,
+    image: Option<&Image>,
+) -> Result<(), ExitCode> {
+    const CMD: &str = "recover";
+    let Some(plan) = ch32rv_flash::loader::plan_for_family(family) else {
+        return Err(fail(
+            cli,
+            CMD,
+            ErrorKind::CapabilityUnsupported,
+            format!("the device DB has no loader plan for {family}"),
+            None,
+        ));
+    };
+    let segments = match image {
+        Some(i) => i.segments.clone(),
+        None => {
+            let word = ch32rv_target::flash_geometry(family)
+                .and_then(|g| g.erased_word)
+                .unwrap_or(0xFFFF_FFFF);
+            vec![ch32rv_flash::Segment {
+                addr: CODE_FLASH_START,
+                data: word.to_le_bytes().repeat(flash_bytes as usize / 4),
+            }]
+        }
+    };
+    let crate::cmd_target::OnTarget::Oep(x) = t else {
+        unreachable!("an OEP connection");
+    };
+    ch32rv_flash::loader::program(&mut x.t, plan, &segments, &mut |_, _| {})
+        .map(|_| ())
+        .map_err(|e| {
+            fail(
+                cli,
+                CMD,
+                loader_error_kind(&e),
+                format!("writing the code flash failed: {e}"),
+                None,
+            )
+        })
+}
+
+/// en: `recover --method unbrick` through an OEP probe: for a chip that attaches but does not stay
+/// halted, because what its flash starts with traps and resets it over and over (`cmderr 4`; FLASH
+/// keys without effect). It is reset with the halt held throughout ([`HeldHalt`]), read protection
+/// is cleared (mass erase) or every page of the code flash erased, all without letting the hart run:
+/// neither a loader, nor the boot ROM a blank CH32H417 starts, which takes the FLASH keys itself
+/// (`stayed locked after the unlock keys`, 2026-12-24). No NRST wire is needed.
+/// ja: OEP の probe での `recover --method unbrick`。attach はできるが、flash の先頭が例外になって reset
+/// を繰り返し、止めておけないチップ用。halt の要求を保ったまま reset し、保護を外すか code flash の
+/// 全ページを消す。その間 hart は走らせない(loader も、空の H417 が起動して自分で FLASH のキーを使う
+/// boot ROM も)。NRST の線は要らない。
+///
+/// [`HeldHalt`]: crate::cmd_target::HeldHalt
+fn recover_unbrick_oep(cli: &Cli, a: &crate::oep::OepAddr) -> ExitCode {
+    const CMD: &str = "recover";
+    if let Err(why) = confirm_destructive(
+        cli,
+        "Unbrick this target? This ERASES ALL FLASH (and clears read protection if set).",
+    ) {
+        return fail(
+            cli,
+            CMD,
+            ErrorKind::Usage,
+            why,
+            Some("pass --yes to confirm"),
+        );
+    }
+    crate::oep::with_attached(cli, CMD, a, true, |x| {
+        let family = x.family.clone().unwrap_or_else(|| "unknown".to_owned());
+        let flash_bytes = known_flash_bytes(x.chip_id);
+        let option_base = match crate::cmd_target::option_base(&family) {
+            Ok(b) => b,
+            Err(msg) => return fail(cli, CMD, ErrorKind::CapabilityUnsupported, msg, None),
+        };
+        // Everything that can be refused is, before the first write.
+        let Some(profile) = ch32rv_flash::flash_controller_profile_for(&family) else {
+            return fail(
+                cli,
+                CMD,
+                ErrorKind::CapabilityUnsupported,
+                format!("erasing {family} through the FLASH controller is not supported yet"),
+                None,
+            );
+        };
+        if flash_bytes == 0 {
+            return fail(
+                cli,
+                CMD,
+                ErrorKind::TargetNotInDb,
+                "the code flash size is not known for this chip id",
+                None,
+            );
+        }
+        let mut t = crate::cmd_target::OnTarget::Oep(x);
+        let first = (|| {
+            let mut d = t.dtm();
+            let mut held = crate::cmd_target::HeldHalt::reset(&mut d)?;
+            crate::cmd_target::hold_watchdog(&mut ch32rv_dmi::DmTarget::new(&mut held), &family);
+            let mut dm = ch32rv_dmi::DebugModule::new(&mut held);
+            let v = dm.read_mem(option_base, 16)?;
+            let cur = <[u8; 16]>::try_from(v.as_slice()).map_err(|_| {
+                ch32rv_dmi::DmiError::OperationFailed("short read of the option bytes".into())
+            })?;
+            if cur[0] == 0xA5 {
+                // The reset vector's page first: whatever happens next, the chip starts again.
+                for page in (0..flash_bytes).step_by(profile.page_size as usize) {
+                    dm.flash_page_erase(CODE_FLASH_START + page, profile.mode)?;
+                }
+                return Ok(false);
+            }
+            let image = if crate::cmd_target::option_bytes_plausible(&cur) {
+                crate::cmd_target::unprotect_image(&cur)
+            } else {
+                crate::cmd_target::BLANKET_FACTORY
+            };
+            dm.flash_program_option_bytes(option_base, &image)?;
+            Ok::<bool, ch32rv_dmi::DmiError>(true)
+        })();
+        let protected = match first {
+            Ok(p) => p,
+            Err(e) => {
+                return fail(
+                    cli,
+                    CMD,
+                    ErrorKind::TransferFailed,
+                    format!("erasing the flash with the halt held failed: {e}"),
+                    Some("with the probe wired to the target's NRST, try `--method nrst`"),
+                );
+            }
+        };
+        t.system_reset();
+        if protected {
+            if let Err((kind, msg)) = unprotected(&mut t, option_base) {
+                return fail(
+                    cli,
+                    CMD,
+                    kind,
+                    msg,
+                    Some("power-cycle the target, then run `ch32rv recover` to see its state"),
+                );
+            }
+        } else {
+            std::thread::sleep(Duration::from_millis(50));
+            let word = ch32rv_target::flash_geometry(&family)
+                .and_then(|g| g.erased_word)
+                .unwrap_or(0xFFFF_FFFF)
+                .to_le_bytes();
+            let read = t
+                .halt()
+                .map_err(|e| e.to_string())
+                .and_then(|()| t.read_mem(CODE_FLASH_START, flash_bytes));
+            let _ = t.resume();
+            let bad = match read {
+                Ok(v) if v.len() == flash_bytes as usize => {
+                    v.chunks(4).position(|c| c != word).map(|i| {
+                        (
+                            ErrorKind::VerifyMismatch,
+                            format!(
+                                "the flash is not blank after the erase, from 0x{:08x}",
+                                CODE_FLASH_START + 4 * i as u32
+                            ),
+                        )
+                    })
+                }
+                Ok(v) => Some((
+                    ErrorKind::TransferFailed,
+                    format!(
+                        "{} of {flash_bytes} bytes came back to check the erase",
+                        v.len()
+                    ),
+                )),
+                Err(e) => Some((
+                    ErrorKind::TransferFailed,
+                    format!("the flash was erased but could not be read back: {e}"),
+                )),
+            };
+            if let Some((kind, msg)) = bad {
+                return fail(cli, CMD, kind, msg, Some("run the same command again"));
+            }
+        }
+        let action = if protected {
+            "read protection cleared (RDPR=0xA5, mass erase)"
+        } else {
+            "whole-chip erase"
+        };
+        if cli.json {
+            let mut env = ResultEnvelope::success(CMD);
+            env.result = Some(serde_json::json!({
+                "method": "unbrick", "family": family, "protected": protected, "action": action,
+            }));
+            crate::print_envelope(&env)
+        } else {
+            println!("recover unbrick: {action} on {family}");
+            println!("note: flash is now blank; re-flash your firmware");
             ExitCode::SUCCESS
         }
     })

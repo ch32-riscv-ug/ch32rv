@@ -48,6 +48,8 @@ const CTLR_FLOCK: u32 = 1 << 15;
 /// ja: 1 回の run(最大 [`MAX_BATCH_PAGES`] page)の上限。V103 は 1 page 約 0.2 s なので 8 page で
 /// 約 1.6 s。run の間 probe は答えないので、3 s の lease より短く。
 const RUN_TIMEOUT: Duration = Duration::from_millis(2500);
+/// Runs in a row that may time out before the write is given up.
+const MAX_TIMEOUTS: u32 = 4;
 /// Normal batch budget (SRAM is 2 KiB on the smallest part); larger erase pages run singly.
 const BATCH_BYTES: usize = 1024;
 const MAX_BATCH_PAGES: usize = 8;
@@ -240,6 +242,10 @@ pub enum LoaderError {
     #[error("the FLASH controller stayed locked after the unlock keys (CTLR 0x{0:08x})")]
     StillLocked(u32),
     #[error(
+        "the loader in RAM did not finish {runs} times in a row, last for the page at 0x{addr:08x} (pc 0x{dpc:08x})"
+    )]
+    Stuck { runs: u32, addr: u32, dpc: u32 },
+    #[error(
         "the flash loader written to the target's RAM did not read back as written after 3 tries"
     )]
     LoaderGarbled,
@@ -326,6 +332,8 @@ fn place_loader<T: TargetAccess + ?Sized>(t: &mut T, ram: u32) -> Result<(), Loa
 
 /// The outcome of one run.
 enum Run {
+    /// It did not stop in time; where it was halted.
+    TimedOut(u32),
     Ok,
     /// Did not complete (timeout, stopped elsewhere): write again.
     Retry,
@@ -374,7 +382,11 @@ fn run_batch<T: TargetAccess + ?Sized>(
             report.restarted_runs += 1;
             continue;
         }
-        return Ok(Run::Retry);
+        return Ok(if r.stopped {
+            Run::Retry
+        } else {
+            Run::TimedOut(r.dpc)
+        });
     }
     Ok(Run::Retry)
 }
@@ -471,6 +483,7 @@ fn program_unlocked<T: TargetAccess + ?Sized>(
     let per_run = (BATCH_BYTES / page as usize).clamp(1, MAX_BATCH_PAGES);
     let mut todo: Vec<usize> = (0..total).collect();
     let mut done = 0;
+    let mut timeouts = 0;
     for pass in 0..3 {
         if pass > 0 {
             report.rewritten += todo.len();
@@ -480,9 +493,23 @@ fn program_unlocked<T: TargetAccess + ?Sized>(
         for b in batches(&pages, &todo, page, per_run) {
             let first = pages[b[0]].0;
             let content: Vec<u8> = b.iter().flat_map(|&i| pages[i].1.iter().copied()).collect();
-            match run_batch(t, plan, first, &content, b.len() as u32, &mut report)? {
+            let run = run_batch(t, plan, first, &content, b.len() as u32, &mut report)?;
+            // en: Each takes RUN_TIMEOUT: over a whole CH32H417, three passes of them were more
+            // than 20 minutes without a word (2026-12-24). ja: 1 回 2.5 秒。全体では 20 分を超えた。
+            timeouts = match run {
+                Run::TimedOut(_) => timeouts + 1,
+                _ => 0,
+            };
+            match run {
                 Run::Ok => {}
-                Run::Retry => again.extend(&b),
+                Run::TimedOut(dpc) if timeouts >= MAX_TIMEOUTS => {
+                    return Err(LoaderError::Stuck {
+                        runs: timeouts,
+                        addr: first,
+                        dpc,
+                    });
+                }
+                Run::Retry | Run::TimedOut(_) => again.extend(&b),
                 Run::WriteProtected(statr) => {
                     return Err(LoaderError::WriteProtected { addr: first, statr });
                 }
@@ -817,5 +844,82 @@ mod tests {
         assert_eq!(iwdg("CH32M030"), None);
         assert_eq!(iwdg("CH641"), None);
         assert_eq!(iwdg("CH32H417").unwrap().rstsckr, 0x4002_1028);
+    }
+
+    /// RAM that keeps what is written, unlocked FLASH, and a hart that never finishes a run.
+    #[derive(Default)]
+    struct Endless {
+        mem: std::collections::HashMap<u32, u32>,
+        runs: u32,
+    }
+
+    impl ch32rv_dmi::DtmAccess for Endless {
+        fn dmi_read(&mut self, _: u8) -> Result<u32, DmiError> {
+            unreachable!()
+        }
+        fn dmi_write(&mut self, _: u8, _: u32) -> Result<(), DmiError> {
+            unreachable!()
+        }
+        fn dmi_nop(&mut self) -> Result<(), DmiError> {
+            unreachable!()
+        }
+    }
+
+    impl TargetAccess for Endless {
+        fn max_block_words(&self) -> usize {
+            64
+        }
+        fn read_words(&mut self, addr: u32, count: usize) -> Result<Vec<u32>, DmiError> {
+            Ok((0..count as u32)
+                .map(|i| self.mem.get(&(addr + 4 * i)).copied().unwrap_or(0))
+                .collect())
+        }
+        fn write_words(&mut self, addr: u32, words: &[u32]) -> Result<(), DmiError> {
+            for (i, w) in words.iter().enumerate() {
+                self.mem.insert(addr + 4 * i as u32, *w);
+            }
+            Ok(())
+        }
+        fn run_until_halt(
+            &mut self,
+            pc: u32,
+            _: &[(u16, u32)],
+            _: &[u16],
+            _: Duration,
+        ) -> Result<ch32rv_dmi::RunResult, DmiError> {
+            self.runs += 1;
+            Ok(ch32rv_dmi::RunResult {
+                stopped: false,
+                dpc: pc + 8,
+                elapsed_us: 0,
+                outs: vec![0],
+            })
+        }
+        fn halt(&mut self) -> Result<(), DmiError> {
+            Ok(())
+        }
+        fn resume_once(&mut self) -> Result<(), DmiError> {
+            Ok(())
+        }
+        fn reset(&mut self, _: ResetMode) -> Result<ch32rv_dmi::ResetResult, DmiError> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn a_loader_that_never_finishes_is_given_up_early() {
+        let mut t = Endless::default();
+        let mut plan = plan_for_family("CH32H417").unwrap();
+        plan.page_dual = None;
+        let image = [Segment {
+            addr: 0x0800_0000,
+            data: vec![0x55; 960 * 1024],
+        }];
+        let e = program_unlocked(&mut t, plan, &image, &mut |_, _| {}).unwrap_err();
+        assert!(
+            matches!(e, LoaderError::Stuck { runs, .. } if runs == MAX_TIMEOUTS),
+            "{e}"
+        );
+        assert_eq!(t.runs, MAX_TIMEOUTS);
     }
 }
