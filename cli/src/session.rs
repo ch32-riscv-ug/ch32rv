@@ -940,7 +940,26 @@ fn attach_once(link: &mut WchLink, speed: Speed) -> Result<AttachInfo, SessionEr
     if let Some(deadline) = attach_wait_deadline() {
         return attach_waiting(link, deadline);
     }
-    link.attach_chip().map_err(|e| match e {
+    // en: Once more when nothing answered (0x55) or the chip id read 0: an AttachChip that meets the
+    // target erasing its own flash ends so and can leave the hart stopped. DetachChip did not free
+    // it; another AttachChip, with no DetachChip between, does. Measured on a CH32V307 rewriting its
+    // flash, LinkE 2.23 (2026-12-23, 40 updates): 88 of the 91 such attaches answered the second
+    // one (docs/cli.ja.md). Costs 0.6 s when no target is there.
+    // ja: 答えが無い(0x55)か chip id が 0 なら、もう 1 回だけ。target が自分の flash を消している間の
+    // AttachChip はこう終わり、hart を止めたまま残すことがある。DetachChip では動かず、間に
+    // DetachChip をはさまない次の AttachChip で戻る(V307 で実測)。
+    let mut attached = link.attach_chip();
+    let again = match &attached {
+        Err(WchLinkError::Protocol { reason: 0x55, .. }) => true,
+        Ok(a) => a.chip_id == 0,
+        Err(_) => false,
+    };
+    if again {
+        // A page erase takes 17 ms at 8 MHz.
+        std::thread::sleep(Duration::from_millis(30));
+        attached = link.attach_chip();
+    }
+    attached.map_err(|e| match e {
         // No response on the debug pins - a distinct, common case worth its own exit code (20).
         WchLinkError::Protocol { reason: 0x55, .. } | WchLinkError::UnexpectedResponse(_) => {
             SessionError::NoTarget

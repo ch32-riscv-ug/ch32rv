@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- (EN) Fix: a command over a WCH-Link that attached while the target was erasing its own flash (an update being installed, a sketch saving data) failed with exit 20 or, with `--chip`, a wrong exit 23 (`chip_id 0x00000000`), and could leave the target stopped. It now attaches once more. On a CH32V307 rewriting its flash, 88 of 91 such attaches then went through; the other 3 left the chip answering nothing until its power was cycled, its flash intact. With no target connected, exit 20 comes about 0.6 s later. Found by [core].
+- (JA) 修正: target が自分のフラッシュを消している間(更新の入れ替え中、スケッチの保存中)に WCH-Link でつないだコマンドが、exit 20 か、`--chip` があると誤った exit 23(`chip_id 0x00000000`)で失敗し、target を止めたままにすることがあった。もう 1 回つなぎ直すようにした。フラッシュを書き換え中の CH32V307 では、こうした接続 91 回のうち 88 回がこれで通った。残りの 3 回は、電源を入れ直すまで何にも答えなくなった(フラッシュの中身は無事)。target がつながっていないときの exit 20 は約 0.6 秒遅くなる。[core] が見つけた。
+
 - (EN) `arduino monitor --protocol` takes `ch32rv-ota` and `ch32rv-iap`, the two protocols `arduino discovery` lists that it refused. A `ch32rv-ota` port has no console: OPEN says so and names the ports that do. A `ch32rv-iap` port opens the CDC port of what runs there, if it has one. Requested by [core].
 - (JA) `arduino monitor --protocol` が `ch32rv-ota` と `ch32rv-iap` を受ける(`arduino discovery` が出すのに断っていた 2 つ)。`ch32rv-ota` の口には見るものが無いので、OPEN でそう伝え、どの口を選べばよいかを示す。`ch32rv-iap` の口は、そこで走っているものの CDC があれば開く。[core] の依頼。
 
