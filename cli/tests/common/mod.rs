@@ -178,6 +178,16 @@ pub fn envelope(stdout: &[u8]) -> Value {
     v
 }
 
+/// A .bin that says what it is built for: `mark` (8 bytes) at 0x18, in the reserved vectors.
+#[allow(dead_code)]
+pub fn bin_for(name: &str, mark: &[u8; 8]) -> String {
+    let mut b = vec![0x13u8; 64];
+    b[0x18..0x20].copy_from_slice(mark);
+    let p = std::env::temp_dir().join(format!("ch32rv-mark-{}-{name}.bin", std::process::id()));
+    std::fs::write(&p, b).expect("written");
+    p.to_string_lossy().into_owned()
+}
+
 /// An ELF with 16 bytes at the start of flash that says it is built for `chip` (`.ch32rv.info`).
 #[allow(dead_code)]
 pub fn elf_for(name: &str, chip: &str) -> String {

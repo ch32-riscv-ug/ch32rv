@@ -111,45 +111,56 @@ fn main() -> std::process::ExitCode {
     code
 }
 
-/// The image file of a command that writes one to a target.
-fn image_to_write(c: &Command) -> Option<&std::path::Path> {
+/// The image file of a command that writes one to a target, and its `--format`.
+fn image_to_write(c: &Command) -> Option<(&std::path::Path, ch32rv_contract::policy::ImageFormat)> {
+    use ch32rv_contract::policy::ImageFormat::Auto;
     Some(match c {
-        Command::Flash(a) => &a.file,
-        Command::Run(a) if !a.no_flash => &a.elf,
-        Command::Recover(a) => a.image.as_deref()?,
+        Command::Flash(a) => (a.file.as_path(), a.format),
+        Command::Run(a) if !a.no_flash => (&a.elf, Auto),
+        Command::Recover(a) => (a.image.as_deref()?, Auto),
         Command::Isp(a) => match &a.cmd {
-            args::IspCmd::Flash { file, .. } => file,
+            args::IspCmd::Flash { file, .. } => (file.as_path(), Auto),
             _ => return None,
         },
-        Command::Boot(BootCmd::Hid(HidBootCmd::Flash { file, .. }))
-        | Command::Boot(BootCmd::Dfu(DfuCmd::Flash { file, .. }))
-        | Command::Boot(BootCmd::Iap(IapBootCmd::Flash { file, .. }))
-        | Command::Ota(OtaCmd::Flash { file, .. }) => file,
+        Command::Boot(BootCmd::Hid(HidBootCmd::Flash { file, .. })) => (file, Auto),
+        Command::Boot(BootCmd::Dfu(DfuCmd::Flash { file, format, .. }))
+        | Command::Boot(BootCmd::Iap(IapBootCmd::Flash { file, format, .. }))
+        | Command::Ota(OtaCmd::Flash { file, format, .. }) => (file.as_path(), *format),
         _ => return None,
     })
 }
 
-/// en: An image that says what it is built for (an ELF's `.ch32rv.info`) is held to it: against
-/// `--chip` here, by family (exit 23), else against the chip found, on every route that learns it
-/// ([`session::IMAGE_CHIP`]). A V203 image sent to a CH32V407 left it unable to start (2026-12-23).
-/// ja: 対象を名乗る像(ELF の `.ch32rv.info`)の照合。`--chip` があればここで family を比べ(exit
-/// 23)、無ければ見つけた石と比べる。V203 用の像を CH32V407 に書いて起動しなくしたことがある。
+/// en: An image that says what it is built for (an ELF's `.ch32rv.info`, else the mark at 0x18,
+/// which a .bin / .hex keeps) is held to it: against `--chip` here, by family (exit 23), else
+/// against the chip found, on every route that learns it ([`session::IMAGE_CHIP`]).
+/// `--allow-other-chip` skips both. An image that says nothing (other tools') is written as before.
+/// A V203 image sent to a CH32V407 left it unable to start (2026-12-23).
+/// ja: 対象を名乗る像(ELF の `.ch32rv.info`、無ければ 0x18 の印。.bin / .hex にも残る)の照合。
+/// `--chip` があればここで family を比べ(exit 23)、無ければ見つけた石と比べる。
+/// `--allow-other-chip` ならどちらもしない。名乗らない像(ほかの道具のもの)は今までどおり書く。
+/// V203 用の像を CH32V407 に書いて起動しなくしたことがある。
 fn take_image_chip(cli: &Cli) -> Result<(), std::process::ExitCode> {
+    if cli.allow_other_chip {
+        return Ok(());
+    }
     // An unreadable file, or a broken overlay, is the command's own error.
-    let Some((series, part)) = image_to_write(&cli.command)
-        .and_then(|f| std::fs::read(f).ok())
-        .and_then(|b| ch32rv_flash::built_for(&b))
-    else {
+    let Some((file, format)) = image_to_write(&cli.command) else {
         return Ok(());
     };
-    let Ok(db) = cmd_db::db_for(cli) else {
+    let (Ok(bytes), Ok(db)) = (std::fs::read(file), cmd_db::db_for(cli)) else {
+        return Ok(());
+    };
+    let known = |n: &str| !db.families_for_chip_name(n).is_empty();
+    let Some((series, part)) = ch32rv_flash::built_for(&bytes).or_else(|| {
+        let base = ch32rv_flash::CODE_FLASH_START;
+        let image = cmd_flash::parse_image(&bytes, format, file, None, base).ok()?;
+        // Eight bytes that only look like a mark name no series of the DB.
+        ch32rv_flash::marked_for(&image).filter(|(series, _)| known(series))
+    }) else {
         return Ok(());
     };
     // A part the DB does not have is checked as its series.
-    let Some(name) = [&part, &series]
-        .into_iter()
-        .find(|n| !db.families_for_chip_name(n).is_empty())
-    else {
+    let Some(name) = [&part, &series].into_iter().find(|n| known(n)) else {
         warn(
             "image-chip-unknown",
             format!(
@@ -174,7 +185,9 @@ fn take_image_chip(cli: &Cli) -> Result<(), std::process::ExitCode> {
         cli,
         canonical_name(&cli.command),
         ch32rv_contract::ErrorKind::TargetAmbiguous,
-        format!("the image is built for {series}/{part} (its ELF says so), not for --chip {chip}"),
+        format!(
+            "the image is built for {series}/{part} (it says so itself), not for --chip {chip}"
+        ),
         Some(session::IMAGE_CHIP_HINT),
     ))
 }

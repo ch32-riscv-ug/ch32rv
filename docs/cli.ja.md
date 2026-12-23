@@ -88,6 +88,7 @@ ch32rv
 |---|---|---|---|
 | `--probe <selector>` | §3.4 | (一意なら自動) | probe の選択。複数一致は exit 14 |
 | `--chip <SKU\|family>` | 例 `CH32V203C8T6` | 自動検出 | 検出と矛盾したら exit 23(fail-closed)。`Session::attach` が chip_id と `--chip` 名を DB family へ解決し、要求名が DB にあり検出 family と不一致なら `target-ambiguous`(23)。**名前は SKU / family / series の完全一致(大小無視)だけ**(docs/freeze-decisions.ja.md §1。型番の前方一致はしない)。family / series は family で、SKU はその SKU の device id で照合する(DB に device id の無い SKU は family で)。**空の `--chip` は usage(exit 2)**。**`--chip auto`(大小無視)は「`--chip` 無し」と同じ**(常に `--chip {build.ch32rv_chip}` を渡す recipe が、DB に無い板で自動判定を値として頼めるように。`CH32RV_CHIP` と config の `[defaults] chip` でも同じ)。自動判定での失敗: debug の pin に何も居ない → `target-no-response`(20)、読んだ chip id が DB に無い → `target-not-in-db`(20)、見つけた family を書く手段が無い → `capability-unsupported`(24)。monitor の `chip` 設定も同じ照合(`auto` が既定)。**DB に無い名前は `target-not-in-db`(exit 20)で停止する**(検証できない名前を受理すると、`--chip` を付けたのに刺さっている別チップへ黙って書くことになるため)。未発売の gap series はここに落ちる。省略すれば自動検出 |
+| `--allow-other-chip` | | off | 別のチップ向けと名乗る像も書く(下の「像の対象」)。`--chip` と実物の照合は残る |
 | `--db <FILE>` | `CH32RV_DB` | 内蔵 DB のみ | 内蔵 device DB に CSV overlay を重ねる(列は `generated/skus.csv` と同じ)。**同名 SKU / 同一マスク device_id は overlay が勝つ**(in-tree `provisional/skus.csv` は穴埋め専用で逆)。overlay 行は `provisional: true` + `sku-provisional` warning。読めない/有効行なしは usage(2)。出荷テーブルに無い部品を試す逃げ道 |
 | `--core <n>` | 0.. | 0 | H417 の core 選択。`--core 1` は `dbg`（`halt --reset` 除く）と `read` に対応（WCH-Link でも OEP の probe でも）。その他の操作・index 2 以上は exit 24 |
 | `--speed <low\|medium\|high\|kHz>` | | high | kHz 指定は近い段階に丸めて warn(段階の公称値 6000 / 4000 / 400 kHz で判定)。**公称値は線上の速さではない**: WCH-LinkE fw 2.22 + CH32L103 の実測(wch-protocols link-to-target §5)では high = flash の Program 経路だけ速く(L103 約 2.5 MHz、V203 約 10 MHz)それ以外約 0.89 MHz、medium = 約 0.89 MHz、low = 約 0.47 MHz(V203 も medium / low は同じ)。high と medium の差は flash 書込みの速さだけ(pattern-4k の全体で L103 0.48 s / 0.63 s / 0.87 s、V203 high 0.40 s)。debug の線を使わない `isp`(`--entry probe` を除く)と `boot` には当てはまらない |
@@ -107,12 +108,18 @@ ch32rv
 | `--dry-run` | | off | device を開かず計画のみ表示。対応は `probe firmware update`(image の版・USB id・frame 数を出して終了)、`boot hid flash`、`boot dfu flash`(書く byte 数と block 0 の番地)、`boot iap flash`、`ota flash`(`ch32rv-ota://` は HELLO だけ送り、型番・空き・パスワードの有無まで確かめる。`espota://` には何も送らない)だけ。**ほかのコマンドは device に触れる前に exit 2(usage)で断る** |
 | `-v` / `-q` | 重ね掛け | | 冗長度 |
 
-**像の対象**: ELF に `.ch32rv.info`(読み込まれない section。`名前=値` の行。ArduinoCore-CH32RV が入れる)があり、その `chip=<系列>/<型番>`(型番を選ばないボードは `<系列>/ANY`)で対象を名乗っていれば、像を書くコマンド(`flash`・`run`・`isp flash`・`boot hid|dfu|iap flash`・`ota flash`・`recover --image`)は書く前に照合し、合わなければ exit 23。
+**像の対象**: 像がどのチップ向けかを名乗っていれば、像を書くコマンド(`flash`・`run`・`isp flash`・`boot hid|dfu|iap flash`・`ota flash`・`recover --image`)は書く前に照合し、合わなければ exit 23。名乗り方は 2 つで、どちらも ArduinoCore-CH32RV が入れる:
+
+- ELF の `.ch32rv.info`(読み込まれない section。`名前=値` の行)の `chip=<系列>/<型番>`。型番を選ばないボードは `<系列>/ANY`。
+- 像の先頭から 0x18 の 8 バイトの印(`.bin`・`.hex`・`.uf2` にも残る。上の section が無いときに見る)。「CH32」を除いた型番(`V307VCT6`)、型番を選ばないボードは系列の 4 文字と 0x00 が 4 つ。印とみなすのは、先頭が英大文字 1 つと数字 3 つ、残りが英大文字と数字か全部 0 で、系列が DB にあるときだけ。場所はベクター表の予約欄 6・7(CH32H41x は core が空けている)。
+
+照合のしかた:
 
 - `--chip` があるとき: device を開く前に、像と `--chip` を family で比べる。実物は従来どおり `--chip` と照合する。
 - `--chip` が無いとき(`auto` も): 実物の chip id と、`--chip` と同じ規則で比べる(型番は device id、`ANY` と DB に無い型番は系列の family で)。UDP の OTA は HELLO の `系列/型番` と比べる(どちらかが `ANY` なら系列で)。
 - 実物が何かを知らせない経路(`boot dfu`・`boot iap`・espota)では、像と `--chip` の比較だけ。
-- `.bin`・`.hex`・`.uf2` と、section の無い ELF は対象を名乗らないので、照合しない。承知の上で書くときの抜け道でもある。系列も DB に無い ELF は `image-chip-unknown` の warning だけ。
+- 名乗らない像(ch32fun など、ほかの道具で作ったもの)は照合せずに書く。引数は要らない。UDP の OTA で `--chip` も無いときだけ `image-chip-unknown` の warning を出す。section が名乗る系列が DB に無い ELF も同じ warning だけ。
+- 承知の上で別のチップ向けの像を書くときは `--allow-other-chip`(複数の系列で動く像など)。像の対象を見なくなるだけで、`--chip` と実物の照合は残る。
 
 ### 3.2 環境変数
 
@@ -841,8 +848,8 @@ ch32rv ota list [--port <PORT>] [--wait <MS>]
 - port は省くと 3232。`<host>` は IP アドレスか名前(IPv4 を先に使う)。
 - 像は code flash の先頭(0x08000000)から始まるもの。ほかの番地から始まる像は exit 2。
 - `--password` か環境変数 `CH32RV_OTA_PASSWORD`(プロセスの一覧に出ない)。空文字は「無し」(IDE の recipe が空の欄をそのまま渡せるように)。求められたのに無い、または違えば exit 15。
-- UDP 方式は、書く前に HELLO で型番・空き・パスワードの有無を聞く。`--chip` と型番が合わなければ exit 23、空きに入らなければ exit 24。`--chip` が無ければ、像の ELF が名乗る対象(§3.1「像の対象」)と照合する(合わなければ exit 23)。どちらも無ければ(`.bin` など)`image-chip-unknown` の warning を出して書く。espota はボードの型番が分からないので、`chip-unchecked` の warning(像の対象が分かればそれも)を出して、ボードとは照合しない。
-- **ボードの側は、像がどのチップ向けかを確かめない。** 別のチップ向けの像も受け取られて起動しなくなり、戻すには debug probe か工場の bootloader が要る。通常は ELF を渡す(送るのは書く部分だけで、`.bin` と同じ量)。
+- UDP 方式は、書く前に HELLO で型番・空き・パスワードの有無を聞く。`--chip` と型番が合わなければ exit 23、空きに入らなければ exit 24。`--chip` が無ければ、像が名乗る対象(§3.1「像の対象」)と照合する(合わなければ exit 23)。どちらも無ければ `image-chip-unknown` の warning を出して書く。espota はボードの型番が分からないので、`chip-unchecked` の warning(像の対象が分かればそれも)を出して、ボードとは照合しない。
+- **ボードの側は、像がどのチップ向けかを確かめない。** 別のチップ向けの像も受け取られて起動しなくなり、戻すには debug probe か工場の bootloader が要る。断るのは ch32rv なので、ほかの道具(`espota.py` など)で送る像は守れない。
 - UDP 方式の送り方: DATA を 3 個先まで送り、欠けたら(後の個への返事が前の offset のまま、または 150 ms 無応答)そこから送り直す。欠けた後は 1 個ずつに落とし、4 個通るごとに窓を 1 つ戻す(フラッシュの遅いボードの受信の待ち行列を、送り直しで埋め続けないため。CH32V307 で 45 KB に 135 秒かかったことがある)。DATA に 8 秒答えが無ければ exit 40(`transport-timeout`)。送り直した数は `resent`。最後の END の返事だけが来ないときは、入れ替わったかもしれないことを伝えて exit 40。
 - espota: PC の TCP の口は空いたもの。firewall のために決めたいときは `--host-port`。古い MD5 の認証(arduino-esp32 3.3.1 より前、arduino-pico)は話さない(exit 24)。
 - 失敗の exit code: 応答なし 10、パスワード 15、像の照合 30、フラッシュ・転送 40。失敗したボードは元のスケッチのまま動き続ける。
@@ -861,7 +868,7 @@ Arduino recipe(platform.txt、ArduinoCore-CH32RV の upload)。port は discover
 "{path}/{cmd}" --non-interactive --progress none ota flash "{build.path}/{build.project_name}.elf" --chip {build.ch32rv_chip} --device "{upload.port.address}" "--password={upload.field.password}" {upload.verbose}
 ```
 
-- 像は ELF を渡す(像の対象を照合できる。§3.1)。
+- 像は ELF を渡す(像の対象のほか、RAM の大きさと STORE も分かる。§3.1)。
 - パスワードは `"--password={upload.field.password}"` と 1 つの引数にする。`--password "{…}"` と分けると、欄が空のとき arduino-cli(1.5.1 で確認)が空の引数を落とし、値の無い `--password` になって exit 2。
 
 CI / HIL:

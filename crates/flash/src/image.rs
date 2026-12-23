@@ -465,6 +465,42 @@ pub fn built_for(bytes: &[u8]) -> Option<(String, String)> {
     (!series.is_empty() && !part.is_empty()).then(|| (series.to_owned(), part.to_owned()))
 }
 
+/// en: What an image says it is built for in its own flash bytes, as (series, part) like
+/// [`built_for`]: the 8 bytes at 0x18 from its first byte (two reserved vector slots; CH32H41x
+/// images leave them free too), the part number without `CH32` (`V307VCT6`), or the series and four
+/// zeros (`V307`) for a board with no part chosen. ArduinoCore-CH32RV writes them, so a .bin / .hex
+/// carries them. `None` for any other bytes: other tools leave zeros, or code, there.
+/// ja: 像の中の印。先頭から 0x18 の 8 バイト(ベクター表の予約欄 2 つ。CH32H41x の像も空けてある)に、
+/// 「CH32」を除いた型番、型番を選ばないボードは系列 4 文字と 0 が 4 つ。.bin / .hex にも残る。
+/// ほかの中身は `None`(ほかの道具の像は 0 か命令)。
+pub fn marked_for(image: &Image) -> Option<(String, String)> {
+    let at = image.base_addr()?.checked_add(0x18)?;
+    let mut mark = [0u8; 8];
+    for (b, a) in mark.iter_mut().zip(at..) {
+        *b = image.segments.iter().find_map(|s| {
+            let off = a.checked_sub(s.addr)? as usize;
+            s.data.get(off).copied()
+        })?;
+    }
+    let (series, part) = mark.split_at(4);
+    let known = series[0].is_ascii_uppercase()
+        && series[1..].iter().all(u8::is_ascii_digit)
+        && (part == [0; 4]
+            || part
+                .iter()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit()));
+    if !known {
+        return None;
+    }
+    let text = |b: &[u8]| format!("CH32{}", String::from_utf8_lossy(b));
+    let part = if part == [0; 4] {
+        "ANY".to_owned()
+    } else {
+        text(&mark)
+    };
+    Some((text(series), part))
+}
+
 /// A region named by a section, else by its start / end symbols.
 fn named_region(
     bytes: &[u8],
@@ -1015,6 +1051,58 @@ mod tests {
             // (The last section header's tail is not needed.)
             let r = built_for(&whole[..n]);
             assert!(r.is_none() || r == is("CH32V307", "ANY"), "{n}: {r:?}");
+        }
+    }
+
+    #[test]
+    fn marked_for_from_the_reserved_vectors() {
+        let bin = |mark: &[u8]| {
+            let mut v = vec![0x13u8; 0x18];
+            v.extend(mark);
+            v.extend([0x13; 16]);
+            v
+        };
+        let of = |bytes: &[u8], format| {
+            marked_for(&Image::parse(bytes, format, None, 0x0800_0000).unwrap())
+        };
+        let is = |s: &str, p: &str| Some((s.to_owned(), p.to_owned()));
+        let raw = |mark: &[u8]| of(&bin(mark), ImageFormat::Bin);
+        assert_eq!(raw(b"V307VCT6"), is("CH32V307", "CH32V307VCT6"));
+        assert_eq!(raw(b"H417\0\0\0\0"), is("CH32H417", "ANY"));
+        // Zeros, erased, code, and near misses say nothing.
+        for no in [
+            &[0u8; 8],
+            &[0xff; 8],
+            &[0x13; 8],
+            b"v307VCT6",
+            b"V30XVCT6",
+            b"V307VCt6",
+            b"V307VC\0\0",
+            b"V307\0\0\0A",
+        ] {
+            assert_eq!(raw(no), None, "{no:?}");
+        }
+        // Too short to hold one.
+        assert_eq!(of(&bin(b"")[..0x1c], ImageFormat::Bin), None);
+
+        // A HEX, in 16-byte records: the mark is the second half of the second one, and an image
+        // that does not start at the first flash byte has it at the same place.
+        for base in [0u16, 0x5000] {
+            let mut hex = String::new();
+            for (i, c) in bin(b"V203RBT6").chunks(16).enumerate() {
+                let at = (base + i as u16 * 16).to_be_bytes();
+                let mut r = vec![c.len() as u8, at[0], at[1], 0];
+                r.extend(c);
+                r.push(r.iter().fold(0u8, |a, b| a.wrapping_add(*b)).wrapping_neg());
+                hex.push(':');
+                hex.extend(r.iter().map(|b| format!("{b:02X}")));
+                hex.push('\n');
+            }
+            hex.push_str(":00000001FF\n");
+            assert_eq!(
+                of(hex.as_bytes(), ImageFormat::Hex),
+                is("CH32V203", "CH32V203RBT6")
+            );
         }
     }
 

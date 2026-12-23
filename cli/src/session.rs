@@ -702,15 +702,16 @@ fn resume_hart(link: &mut WchLink, hart: u32) -> Result<(), ch32rv_dmi::DmiError
     DebugModule::new(link).resume()
 }
 
-/// en: What the image this process writes is built for, as its ELF says (`.ch32rv.info`): a part, or
-/// a series when it names no part. Set by `main` for a command that writes an image, when `--chip`
-/// was not given (with it, `main` compares the two and the device is checked against `--chip`).
-/// ja: この process が書く像の対象(ELF の `.ch32rv.info`)。型番、型番が無ければ系列。`--chip` が
+/// en: What the image this process writes is built for, as it says itself (an ELF's `.ch32rv.info`, or
+/// the mark at 0x18): a part, or a series when it names no part. Set by `main` for a command that
+/// writes an image, when neither `--chip` nor `--allow-other-chip` was given (with `--chip`, `main` compares the two and the device is checked against `--chip`).
+/// ja: この process が書く像の対象(ELF の `.ch32rv.info` か 0x18 の印)。型番、型番が無ければ系列。`--chip` が
 /// 無いときだけ main が入れる(あれば main が像と `--chip` を比べ、実物は `--chip` と照合する)。
 pub(crate) static IMAGE_CHIP: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
-/// The way out of a wrong refusal: only an ELF is checked.
-pub(crate) const IMAGE_CHIP_HINT: &str = "build it for this chip, or pick the other board; to write it anyway give its .bin or .hex, which name no chip";
+/// The way out of a wrong refusal.
+pub(crate) const IMAGE_CHIP_HINT: &str =
+    "build it for this chip, or pick the other board; to write it anyway pass --allow-other-chip";
 
 /// en: [`IMAGE_CHIP`] against the chip id read, as `--chip` is checked: by family, and a part by
 /// its device id. ja: 読んだ chip id と像の対象の照合(`--chip` と同じく family、型番は device id)。
@@ -734,7 +735,7 @@ pub(crate) fn check_image_chip(db: &ch32rv_target::Db, chip_id: u32) -> Result<(
     };
     match other {
         Some(o) => Err(format!(
-            "the image is built for {want} (its ELF says so); the chip here is {o} (chip id 0x{chip_id:08x})"
+            "the image is built for {want} (it says so itself); the chip here is {o} (chip id 0x{chip_id:08x})"
         )),
         None => Ok(()),
     }

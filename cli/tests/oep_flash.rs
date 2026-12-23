@@ -420,7 +420,33 @@ fn an_elf_for_another_chip_is_not_written() {
         if !written {
             assert_eq!(v["error"]["kind"], "target-ambiguous", "{chip}: {v}");
             let m = v["error"]["msg"].as_str().unwrap();
-            assert!(m.contains("its ELF says so"), "{v}");
+            assert!(m.contains("it says so itself"), "{v}");
+        }
+        let _ = std::fs::remove_file(img);
+    }
+}
+
+/// The same for a .bin, by its mark; one with no mark, or `--allow-other-chip`, is written.
+#[test]
+fn a_bin_for_another_chip_is_not_written_unless_allowed() {
+    for (n, mark, more, written) in [
+        ("other", b"V407WEU6", &[][..], false),
+        ("same", b"V203C8T6", &[][..], true),
+        ("none", &[0; 8], &[][..], true),
+        ("allowed", b"V407WEU6", &["--allow-other-chip"][..], true),
+    ] {
+        let Some(f) = fake(&["--tcp", "0", "--framing", "length", "--target-id", V203]) else {
+            return;
+        };
+        let port = f.at.strip_prefix("PORT ").unwrap();
+        let probe = format!("oep://{}/x035?via=tcp:127.0.0.1:{port}", f.unit);
+        let img = common::bin_for(n, mark);
+        let mut a = vec!["flash", &img, "--probe", &probe, "--progress", "none"];
+        a.extend(more);
+        let (ok, v) = run(&a);
+        assert_eq!(ok, written, "{n}: {v}");
+        if !written {
+            assert_eq!(v["error"]["kind"], "target-ambiguous", "{n}: {v}");
         }
         let _ = std::fs::remove_file(img);
     }

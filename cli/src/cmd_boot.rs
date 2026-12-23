@@ -104,7 +104,7 @@ pub fn hid_flash(
         Ok(boot) => boot,
         Err(e) => return hid_error(cli, cmd, e),
     };
-    // An ELF built for another chip: nothing written, the application is started again.
+    // An image built for another chip: nothing written, the application is started again.
     if let Some(Err(m)) = boot
         .chip_id()
         .map(|id| crate::session::check_image_chip(&ch32rv_target::Db::builtin(), id))

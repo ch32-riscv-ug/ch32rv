@@ -344,17 +344,17 @@ pub fn flash(
                     cmd,
                     ErrorKind::TargetAmbiguous,
                     format!(
-                        "the image is built for {want} (its ELF says so); the board at {addr} is {}/{}",
+                        "the image is built for {want} (it says so itself); the board at {addr} is {}/{}",
                         b.series, b.part
                     ),
                     Some(crate::session::IMAGE_CHIP_HINT),
                 );
             }
-        } else {
+        } else if !cli.allow_other_chip {
             crate::warn(
                 "image-chip-unknown",
                 format!(
-                    "nothing says which chip this image is built for (only an ELF of a recent ArduinoCore-CH32RV does), and there is no --chip: check that it is for the board's {}; one built for another chip leaves the board unable to start",
+                    "nothing says which chip this image is built for (only a build of a recent ArduinoCore-CH32RV does), and there is no --chip: check that it is for the board's {}; one built for another chip leaves the board unable to start",
                     b.part
                 ),
             );

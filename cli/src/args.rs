@@ -35,6 +35,10 @@ pub struct Cli {
     /// Target SKU or family (auto-detected when omitted; fail-closed on ambiguity)
     #[arg(long, global = true, env = "CH32RV_CHIP")]
     pub chip: Option<String>,
+    /// Write an image even if it says it is built for another chip (an ELF's `.ch32rv.info`, or the
+    /// mark at 0x18 of a .bin / .hex). What `--chip` itself is checked against is not changed
+    #[arg(long, global = true)]
+    pub allow_other_chip: bool,
     /// Core index: CH32H417 core 1 supports dbg (without reset) and read, over a WCH-Link or an OEP probe
     #[arg(long, global = true, default_value_t = 0)]
     pub core: u32,

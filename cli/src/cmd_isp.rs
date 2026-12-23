@@ -523,7 +523,7 @@ fn isp_part(chip: Option<&str>, id: Identity) -> Option<crate::cmd_target::Flash
 /// ja: `--chip` と Identify の照合。device type が DB の family に結びつくときだけ fail-closed で、
 /// family が違う名前、別の chip の型番なら書く前に止める。結びつかない type は照合しない。
 fn check_chip(cli: &Cli, cmd: &str, id: Identity) -> Result<(), ExitCode> {
-    // Without `--chip`, what the image's ELF says it is built for (`.ch32rv.info`).
+    // Without `--chip`, what the image says it is built for.
     let image = crate::session::IMAGE_CHIP.get().map(String::as_str);
     let Some(chip) = cli.chip.as_deref().or(image) else {
         return Ok(());
@@ -565,7 +565,7 @@ fn check_chip(cli: &Cli, cmd: &str, id: Identity) -> Result<(), ExitCode> {
                 )
             } else {
                 format!(
-                    "the image is built for {chip} (its ELF says so); the bootloader's chip is {other} (chip 0x{:02x}, type 0x{:02x})",
+                    "the image is built for {chip} (it says so itself); the bootloader's chip is {other} (chip 0x{:02x}, type 0x{:02x})",
                     id.chip_id, id.device_type
                 )
             },

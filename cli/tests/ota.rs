@@ -162,6 +162,80 @@ fn an_elf_for_another_chip_is_refused() {
     }
 }
 
+/// The same for a .bin, by the mark at 0x18, and `--allow-other-chip` past it.
+#[test]
+fn a_bin_for_another_chip_is_refused_unless_allowed() {
+    let at = format!("ch32rv-ota://{}", board());
+    let unknown = |v: &serde_json::Value| {
+        v["warnings"]
+            .as_array()
+            .is_some_and(|w| w.iter().any(|w| w["code"] == "image-chip-unknown"))
+    };
+    let allow = "--allow-other-chip";
+    // Past the check, the board asks for its password (15). `told`: the warning that nothing says
+    // what the image is for.
+    for (n, mark, more, code, told) in [
+        ("part", b"V203RBT6", &[][..], 23, false),
+        ("any", b"V203\0\0\0\0", &[][..], 23, false),
+        ("chip", b"V203RBT6", &["--chip", "CH32V407"][..], 23, false),
+        ("same", b"V407WEU6", &[][..], 15, false),
+        ("same-any", b"V407\0\0\0\0", &[][..], 15, false),
+        ("allowed", b"V203RBT6", &[allow][..], 15, false),
+        (
+            "allowed-chip",
+            b"V203RBT6",
+            &[allow, "--chip", "CH32V407"][..],
+            15,
+            false,
+        ),
+        // --chip itself is still held to the board.
+        (
+            "wrong-chip",
+            b"V203RBT6",
+            &[allow, "--chip", "CH32V203"][..],
+            23,
+            false,
+        ),
+        // Another tool's image: written, and told.
+        ("zeros", &[0; 8], &[][..], 15, true),
+        ("no-series", b"Z999\0\0\0\0", &[][..], 15, true),
+        (
+            "no-series-chip",
+            b"Z999ABCD",
+            &["--chip", "CH32V407"][..],
+            15,
+            false,
+        ),
+    ] {
+        let img = common::bin_for(n, mark);
+        let mut a = vec!["ota", "flash", &img, "--device", &at];
+        a.extend(more);
+        let (c, v) = run(&a);
+        assert_eq!((c, unknown(&v)), (code, told), "{n}: {v}");
+        let _ = std::fs::remove_file(img);
+    }
+    let img = common::elf_for("allowed", "CH32V203/ANY");
+    let (c, v) = run(&["ota", "flash", &img, "--device", &at, allow]);
+    assert_eq!(c, 15, "{v}");
+    let _ = std::fs::remove_file(img);
+    // The mark is read on every command that writes an image.
+    let img = common::bin_for("all", b"V203\0\0\0\0");
+    for cmd in [
+        &["flash"][..],
+        &["isp", "flash"],
+        &["boot", "hid", "flash"],
+        &["boot", "dfu", "flash"],
+        &["boot", "iap", "flash", "--slot", "0"],
+        &["recover", "--method", "nrst", "--yes", "--image"],
+    ] {
+        let mut a = cmd.to_vec();
+        a.extend([img.as_str(), "--chip", "CH32V407"]);
+        let (c, v) = run(&a);
+        assert_eq!(c, 23, "{cmd:?}: {v}");
+    }
+    let _ = std::fs::remove_file(img);
+}
+
 #[test]
 fn listed_for_the_command_and_the_ide() {
     let addr = board();
