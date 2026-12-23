@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- (EN) Fix: `read` of the code flash past the zero-wait part (CH32V20x / V30x / V407 / X315, e.g. 0x08077D00 on a CH32V307VCT6) warned `read-outside-memory-map` although the data was real. Reported by [core].
+- (JA) 修正: zero-wait より後ろの code flash(CH32V20x / V30x / V407 / X315。例: CH32V307VCT6 の 0x08077D00)を `read` すると、正しく読めているのに警告 `read-outside-memory-map` が出ていた。[core] の報告。
+
 - (EN) Fix: a command over a WCH-Link that attached while the target was erasing its own flash (an update being installed, a sketch saving data) failed with exit 20 or, with `--chip`, a wrong exit 23 (`chip_id 0x00000000`), and could leave the target stopped. It now attaches once more. On a CH32V307 rewriting its flash, 88 of 91 such attaches then went through; the other 3 left the chip answering nothing until its power was cycled, its flash intact. With no target connected, exit 20 comes about 0.6 s later. Found by [core].
 - (JA) 修正: target が自分のフラッシュを消している間(更新の入れ替え中、スケッチの保存中)に WCH-Link でつないだコマンドが、exit 20 か、`--chip` があると誤った exit 23(`chip_id 0x00000000`)で失敗し、target を止めたままにすることがあった。もう 1 回つなぎ直すようにした。フラッシュを書き換え中の CH32V307 では、こうした接続 91 回のうち 88 回がこれで通った。残りの 3 回は、電源を入れ直すまで何にも答えなくなった(フラッシュの中身は無事)。target がつながっていないときの exit 20 は約 0.6 秒遅くなる。[core] が見つけた。
 

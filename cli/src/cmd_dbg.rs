@@ -317,7 +317,15 @@ pub fn read(cli: &Cli, args: &ReadArgs) -> ExitCode {
         // ja: 未マップ番地の read はリンクのどこにも失敗として現れない(silicon が fault 無しで 0 を返す。
         // L103 の 0x60000000 で WCH-Link の一括読み・progbuf の lw とも cmderr = 0)ので、0 が
         // データとして通らないよう警告する。
-        if let Some((at, n)) = unmapped_span(start, len, &family, flash_bytes, sram_bytes) {
+        // The code flash past the zero-wait part is mapped too (CH32V20x / V30x / V407 / X315).
+        let code_flash = crate::cmd_target::writable_flash(
+            &ch32rv_target::Db::builtin(),
+            session.attach.chip_id,
+            cli.chip.as_deref(),
+            session.flash_capacity().0,
+        )
+        .unwrap_or(0);
+        if let Some((at, n)) = unmapped_span(start, len, &family, code_flash, sram_bytes) {
             let w = Warning {
                 code: "read-outside-memory-map".to_owned(),
                 msg: format!(
@@ -444,7 +452,8 @@ fn read_chunks(
 
 /// en: The first stretch of `[start, start + len)` that lies outside every memory region the tool
 /// knows for `family`, as `(address, length)`, or None when the whole range is covered. The regions
-/// are the CH32 RISC-V memory map: code flash and its boot alias (`flash_bytes`, from ChipInfo),
+/// are the CH32 RISC-V memory map: code flash and its boot alias (`flash_bytes`, the whole of it
+/// where the DB knows the part, the non-zero-wait part included),
 /// the system / ESIG / option-byte area, SRAM (`sram_bytes` from the DB; the parts whose flash/SRAM
 /// split is an option byte are allowed their largest SRAM), the peripheral space, the core-private
 /// space, and on CH32V30x the FSMC window. An unknown size (0) is not judged. It only ever feeds a
@@ -904,6 +913,10 @@ mod tests {
         // Past the end of flash and of SRAM, reported from where the region stops.
         assert_eq!(l103(0x0800_FF00, 0x200), Some((0x0801_0000, 0x100)));
         assert_eq!(l103(0x2000_4F00, 0x200), Some((0x2000_5000, 0x100)));
+        // The non-zero-wait flash of a CH32V307VCT6 (480 KiB in all) is flash.
+        let v307 = |a, n| unmapped_span(a, n, "CH32V307", 480 * 1024, 64 * 1024);
+        assert_eq!(v307(0x0807_7D00, 768), None);
+        assert_eq!(v307(0x0807_7F00, 0x200), Some((0x0807_8000, 0x100)));
         // Unknown sizes are not judged.
         assert_eq!(unmapped_span(0x0810_0000, 16, "CH32L103", 0, 0), None);
         // CH32H417: RAM from 0x200A_0000 (896 KiB), nothing at 0x2000_0000.
