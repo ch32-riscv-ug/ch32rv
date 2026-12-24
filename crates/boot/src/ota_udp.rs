@@ -26,6 +26,12 @@ pub const DEFAULT_PORT: u16 = 3232;
 pub const CHUNK: usize = 1024;
 /// The most DATA requests in flight.
 const WINDOW: usize = 3;
+/// en: The most after a first loss, for the rest of the upload: a board whose receive buffers hold
+/// three frames (CH32V208 / V203RB, 10M MAC) overflows now and then with three, never with two, in
+/// the same time (2026-12-24).
+/// ja: 一度欠けたら、その転送の残りはここまで。受信バッファが 3 フレーム分のボードは 3 個だと時々
+/// あふれ、2 個ならあふれない。
+const WINDOW_AFTER_LOSS: usize = 2;
 /// How many pieces have to go through after a loss before one more is let in flight.
 const WIDEN_AFTER: u32 = 4;
 const MAGIC: &[u8; 4] = b"CHO1";
@@ -396,7 +402,7 @@ impl Client {
         let mut piece_time: Option<Duration> = None;
         let mut moved = Instant::now();
         let mut silences = 0;
-        let (mut window, mut through) = (WINDOW, 0);
+        let (mut window, mut through, mut most) = (WINDOW, 0, WINDOW);
         // The requests sent since the last going back: tag, offset and when.
         let mut flying: Vec<(u8, usize, Instant)> = Vec::new();
         while acked < image.len() {
@@ -419,7 +425,7 @@ impl Client {
                     silences = (silences + 1).min(3);
                     sent = acked;
                     flying.clear();
-                    (window, through) = (1, 0);
+                    (window, through, most) = (1, 0, WINDOW_AFTER_LOSS);
                 }
                 Some((tag, Status::Ok, body)) => {
                     heard = Instant::now();
@@ -439,14 +445,14 @@ impl Client {
                         flying.retain(|(_, at, _)| *at >= acked);
                         progress(acked);
                         through += 1;
-                        if through >= WIDEN_AFTER && window < WINDOW {
+                        if through >= WIDEN_AFTER && window < most {
                             (window, through) = (window + 1, 0);
                         }
                     } else if flying.iter().any(|(t, at, _)| *t == tag && *at > acked) {
                         self.resent += 1;
                         sent = acked;
                         flying.clear();
-                        (window, through) = (1, 0);
+                        (window, through, most) = (1, 0, WINDOW_AFTER_LOSS);
                     }
                 }
                 Some((_, Status::Flash, _)) => return Err(OtaError::Flash("DATA")),
@@ -730,6 +736,21 @@ mod tests {
             assert_eq!(rx.recv().unwrap(), image());
             assert_eq!(c.resent(), 0, "slow {slow}, erase {erase}");
         }
+    }
+
+    /// A board with room for two packets: three in flight overflow it once, two do not (going back
+    /// to three each time lost 5 to 6).
+    #[test]
+    fn a_loss_narrows_the_rest_of_the_upload() {
+        let (addr, rx) = board(Fake {
+            slow: 20,
+            queue: 2,
+            ..Default::default()
+        });
+        let mut c = Client::open(addr).unwrap();
+        c.upload(&image(), None, &mut |_| {}).unwrap();
+        assert_eq!(rx.recv().unwrap(), image());
+        assert!(c.resent() <= 2, "{}", c.resent());
     }
 
     #[test]

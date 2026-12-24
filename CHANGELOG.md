@@ -2,8 +2,8 @@
 
 ## Unreleased
 
-- (EN) Fix: `ota flash` over UDP sent DATA again although nothing was lost (`N request(s) got no answer and were sent again`; 9 to 10 of 93 on a CH32V307): it took a silence of 150 ms for a loss, and a board busy with its flash (about 100 ms a piece there) is at times silent for longer. It now times the pieces and waits twice what those in flight take, at least 150 ms. Measured by [core].
-- (JA) 修正: UDP の `ota flash` が、何も欠けていないのに DATA を送り直していた(`N request(s) got no answer and were sent again`。CH32V307 で 93 個中 9〜10 個)。答えが 150 ms 途切れると欠けたとみなしていたが、フラッシュを書いているボード(そこでは 1 個に約 100 ms)の答えは、それより長く途切れることがある。今は 1 個の時間を測り、送ってある個数ぶんの 2 倍(短くても 150 ms)待つ。[core] が測定した。
+- (EN) Fix: `ota flash` over UDP sent DATA again although nothing was lost (`N request(s) got no answer and were sent again`; 9 to 10 of 93 on a CH32V307): it took a silence of 150 ms for a loss, and a board busy with its flash (about 100 ms a piece there) is at times silent for longer. It now times the pieces and waits twice what those in flight take, at least 150 ms. On a CH32V307 94,560 B went in 6.7 s with nothing sent again (7.6 s before). After a real loss it keeps to two pieces in flight, not three, for the rest of the upload: the few receive buffers of a CH32V203RB overflow now and then with three. Measured by [core].
+- (JA) 修正: UDP の `ota flash` が、何も欠けていないのに DATA を送り直していた(`N request(s) got no answer and were sent again`。CH32V307 で 93 個中 9〜10 個)。答えが 150 ms 途切れると欠けたとみなしていたが、フラッシュを書いているボード(そこでは 1 個に約 100 ms)の答えは、それより長く途切れることがある。今は 1 個の時間を測り、送ってある個数ぶんの 2 倍(短くても 150 ms)待つ。CH32V307 で 94,560 B が、送り直し無しの 6.7 秒になった(以前は 7.6 秒)。本当に欠けたときは、その転送の残りを 3 個先まででなく 2 個先までにする(受信バッファの少ない CH32V203RB は、3 個だと時々あふれる)。[core] が測定した。
 
 ## 0.67.0 - 2026-12-23
 
