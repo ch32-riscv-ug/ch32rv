@@ -29,8 +29,9 @@ const PORTS_WAIT: Duration = Duration::from_millis(300);
 /// The old sketch may answer until it restarts, 300 ms after the upload.
 const RESTARTED: Duration = Duration::from_secs(2);
 /// How long the new sketch has to come up on the network: the copy in flash, the start, the link
-/// and DHCP.
-const COMES_UP: Duration = Duration::from_secs(30);
+/// and DHCP (7 to 19 s), or the loader to put the one before back (up to 26 s for 105 KB on a
+/// CH32V203RB, whose limit is 127 KB; 2026-12-24).
+const COMES_UP: Duration = Duration::from_secs(60);
 
 fn state_name(s: State) -> String {
     match s {
