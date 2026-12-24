@@ -34,6 +34,21 @@ const BEGIN: u8 = 1;
 const DATA: u8 = 2;
 const END: u8 = 3;
 
+/// The shortest silence after which DATA is sent again.
+const WAIT_MIN: Duration = Duration::from_millis(150);
+/// The same before any piece has been timed, and the longest after silences in a row.
+const WAIT_UNTIMED: Duration = Duration::from_secs(1);
+
+/// en: How long to wait for an answer with `flying` pieces sent, when a piece takes the board
+/// `piece`: twice the time for all of them. Its flash sets that time (a CH32V307: about 100 ms, and
+/// up to 335 ms to the answer with two in flight, nothing lost), so no fixed wait fits.
+/// ja: 送ってある個数ぶんの時間の 2 倍待つ。1 個の時間はボードのフラッシュで決まる。
+fn data_wait(piece: Option<Duration>, flying: usize) -> Duration {
+    piece.map_or(WAIT_UNTIMED, |p| {
+        (p * 2 * flying.max(1) as u32).max(WAIT_MIN)
+    })
+}
+
 /// How long DATA may go unanswered in all before the upload is given up.
 const DATA_SILENCE: Duration = Duration::from_secs(8);
 
@@ -376,44 +391,58 @@ impl Client {
         let mut acked = begun.min(image.len());
         let mut sent = acked;
         let mut heard = Instant::now();
-        let mut wait = Duration::from_millis(150);
+        // The time a piece takes the board: the longest lately, let down slowly, as an erase may
+        // come only with every fourth or eighth piece.
+        let mut piece_time: Option<Duration> = None;
+        let mut moved = Instant::now();
+        let mut silences = 0;
         let (mut window, mut through) = (WINDOW, 0);
-        // The requests sent since the last going back: tag and offset.
-        let mut flying: Vec<(u8, usize)> = Vec::new();
+        // The requests sent since the last going back: tag, offset and when.
+        let mut flying: Vec<(u8, usize, Instant)> = Vec::new();
         while acked < image.len() {
             while sent < image.len() && sent < acked + window * CHUNK {
                 let piece = &image[sent..image.len().min(sent + CHUNK)];
                 self.tag = self.tag.wrapping_add(1);
                 let p = packet(DATA, self.tag, &[&(sent as u32).to_le_bytes(), piece]);
                 let _ = self.sock.send(&p);
-                flying.push((self.tag, sent));
+                flying.push((self.tag, sent, Instant::now()));
                 sent += piece.len();
             }
+            let base = data_wait(piece_time, (sent - acked).div_ceil(CHUNK));
+            let wait = (base * (1 << silences)).min(base.max(WAIT_UNTIMED));
             match self.receive(DATA, None, wait) {
                 None => {
                     if heard.elapsed() > DATA_SILENCE {
                         return Err(OtaError::Silent("DATA"));
                     }
                     self.resent += 1;
-                    wait = (wait * 2).min(Duration::from_millis(600));
+                    silences = (silences + 1).min(3);
                     sent = acked;
                     flying.clear();
                     (window, through) = (1, 0);
                 }
                 Some((tag, Status::Ok, body)) => {
                     heard = Instant::now();
-                    wait = Duration::from_millis(150);
+                    silences = 0;
                     let next = offset(&body).unwrap_or(0).min(image.len());
                     if next > acked {
+                        // The board began this piece when it came, or when it was done with the
+                        // one before.
+                        if let Some((_, _, at)) = flying.iter().rfind(|(_, o, _)| *o < next) {
+                            let took = heard.saturating_duration_since(moved.max(*at))
+                                / (next - acked).div_ceil(CHUNK) as u32;
+                            piece_time = Some(piece_time.map_or(took, |p| took.max(p * 15 / 16)));
+                        }
+                        moved = heard;
                         acked = next;
                         sent = sent.max(acked);
-                        flying.retain(|(_, at)| *at >= acked);
+                        flying.retain(|(_, at, _)| *at >= acked);
                         progress(acked);
                         through += 1;
                         if through >= WIDEN_AFTER && window < WINDOW {
                             (window, through) = (window + 1, 0);
                         }
-                    } else if flying.iter().any(|(t, at)| *t == tag && *at > acked) {
+                    } else if flying.iter().any(|(t, at, _)| *t == tag && *at > acked) {
                         self.resent += 1;
                         sent = acked;
                         flying.clear();
@@ -484,6 +513,8 @@ mod tests {
         slow: u64,
         queue: usize,
         newest: bool,
+        /// Milliseconds more for the first piece of every 4 KiB (its erase).
+        erase: u64,
     }
 
     /// The receiver of the core's prototype (OtaUdp.cpp), as far as an upload sees it. Sends the
@@ -570,7 +601,12 @@ mod tests {
                     }
                     DATA => {
                         if offset(p) == Some(got.len()) && !done {
-                            std::thread::sleep(Duration::from_millis(f.slow));
+                            let erase = if got.len().is_multiple_of(4096) {
+                                f.erase
+                            } else {
+                                0
+                            };
+                            std::thread::sleep(Duration::from_millis(f.slow + erase));
                             got.extend_from_slice(&p[4..]);
                         }
                         (0, next(&got))
@@ -674,6 +710,25 @@ mod tests {
                 "slow {slow}, queue {queue}: {}",
                 c.resent()
             );
+        }
+    }
+
+    /// en: No loss, only a flash that keeps the board silent for longer than a fixed wait of 150 ms:
+    /// nothing is sent again (0.67.0 sent 9 to 10 of a CH32V307's 93 again, 2026-12-24).
+    /// ja: 欠落が無く、フラッシュが遅いだけのときは送り直さない。
+    #[test]
+    fn a_slow_flash_is_no_loss() {
+        for (slow, erase) in [(100, 0), (30, 200), (170, 0)] {
+            let (addr, rx) = board(Fake {
+                slow,
+                erase,
+                queue: 8,
+                ..Default::default()
+            });
+            let mut c = Client::open(addr).unwrap();
+            c.upload(&image(), None, &mut |_| {}).unwrap();
+            assert_eq!(rx.recv().unwrap(), image());
+            assert_eq!(c.resent(), 0, "slow {slow}, erase {erase}");
         }
     }
 

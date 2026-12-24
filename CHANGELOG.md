@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- (EN) Fix: `ota flash` over UDP sent DATA again although nothing was lost (`N request(s) got no answer and were sent again`; 9 to 10 of 93 on a CH32V307): it took a silence of 150 ms for a loss, and a board busy with its flash (about 100 ms a piece there) is at times silent for longer. It now times the pieces and waits twice what those in flight take, at least 150 ms. Measured by [core].
+- (JA) 修正: UDP の `ota flash` が、何も欠けていないのに DATA を送り直していた(`N request(s) got no answer and were sent again`。CH32V307 で 93 個中 9〜10 個)。答えが 150 ms 途切れると欠けたとみなしていたが、フラッシュを書いているボード(そこでは 1 個に約 100 ms)の答えは、それより長く途切れることがある。今は 1 個の時間を測り、送ってある個数ぶんの 2 倍(短くても 150 ms)待つ。[core] が測定した。
+
 ## 0.67.0 - 2026-12-23
 
 - (EN) Fix: `read` of a read-protected chip's code flash returned the erased value without a word (`39 e3 39 e3 ...` on a CH32V307VCT6 over a WCH-LinkE), so a backup came out empty and `--blank-check` said BLANK. `read` and `verify` now look at FLASH_OBR first and refuse (exit 21, `target-protected`), over a WCH-Link and an OEP probe. The option bytes, RAM and peripherals are read as before.
