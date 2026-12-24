@@ -320,3 +320,134 @@ fn listed_for_the_command_and_the_ide() {
     let _ = child.kill();
     let _ = child.wait();
 }
+
+/// CRC-32/MPEG-2, as the board counts it.
+fn crc(data: &[u8]) -> u32 {
+    data.iter().fold(!0, |c, b| {
+        (0..8).fold(c ^ (u32::from(*b) << 24), |c, _| {
+            (c << 1) ^ if c >> 31 != 0 { 0x04c1_1db7 } else { 0 }
+        })
+    })
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Then {
+    /// Runs the new sketch, on trial, after 0.5 s in which the old one still answers.
+    Runs,
+    /// The old one again.
+    PutBack,
+    /// The new sketch comes from a core that does not say what runs.
+    OldCore,
+}
+
+/// A CH32V407WEU6 whose images begin with a loader of 100 bytes, whose sketches take 1500 bytes,
+/// and which runs `sketch`.
+fn talking_board(sketch: Vec<u8>, then: Then) -> SocketAddr {
+    let s = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let addr = s.local_addr().unwrap();
+    std::thread::spawn(move || {
+        let (mut b, mut got) = ([0u8; 2048], Vec::new());
+        let mut ended: Option<std::time::Instant> = None;
+        while let Ok((n, from)) = s.recv_from(&mut b) {
+            let mut r = b"CHO1".to_vec();
+            r.extend([b[4] | 0x80, b[5], 0]);
+            match b[4] {
+                0 => {
+                    let new = ended.is_some_and(|t| t.elapsed().as_millis() > 500);
+                    let runs = if new && then == Then::Runs {
+                        &got[100..]
+                    } else {
+                        &sketch[..]
+                    };
+                    r.extend(4000u32.to_le_bytes());
+                    r.extend(b"\0bench\0CH32V407/CH32V407WEU6\0");
+                    if !(new && then == Then::OldCore) {
+                        for w in [100, 1500, runs.len() as u32, crc(runs)] {
+                            r.extend(w.to_le_bytes());
+                        }
+                        r.extend([u8::from(new), u8::from(new), 2]);
+                    }
+                }
+                2 => {
+                    if b[6..10] == (got.len() as u32).to_le_bytes() {
+                        got.extend_from_slice(&b[10..n]);
+                    }
+                    r.extend((got.len() as u32).to_le_bytes());
+                }
+                3 => ended = Some(std::time::Instant::now()),
+                _ => r.extend((got.len() as u32).to_le_bytes()),
+            }
+            let _ = s.send_to(&r, from);
+        }
+    });
+    addr
+}
+
+#[test]
+fn what_the_board_runs_is_checked_before_and_after() {
+    let flash = |img: &str, sketch: Vec<u8>, then| {
+        let at = format!("ch32rv-ota://{}", talking_board(sketch, then));
+        run(&["ota", "flash", img, "--device", &at, "--chip", "CH32V407"])
+    };
+    let img = image("talks", 1400);
+    let old = || vec![0x55u8; 1300];
+    let (c, v) = flash(&img, old(), Then::Runs);
+    let f = &v["result"]["flash"];
+    assert_eq!((c, &f["running"]), (0, &true.into()), "{v}");
+    assert_eq!(
+        (&f["state"], &f["can_rollback"]),
+        (&"trial".into(), &true.into())
+    );
+    assert_eq!(
+        (&f["skipped"], &f["resent"]),
+        (&false.into(), &0.into()),
+        "{v}"
+    );
+
+    let (c, v) = flash(&img, old(), Then::PutBack);
+    assert_eq!(
+        (c, &v["error"]["kind"]),
+        (50, &"not-running-after-write".into()),
+        "{v}"
+    );
+
+    // It runs the image's sketch (after the loader's 100 bytes) already.
+    let (c, v) = flash(&img, vec![0x13; 1300], Then::PutBack);
+    let f = &v["result"]["flash"];
+    assert_eq!(
+        (c, &f["skipped"], &f["scope"]),
+        (0, &true.into(), &"none".into()),
+        "{v}"
+    );
+    assert_eq!(
+        (&f["running"], &f["state"]),
+        (&true.into(), &"confirmed".into()),
+        "{v}"
+    );
+
+    for (name, len) in [("no-loader", 100), ("over-limit", 1601)] {
+        let img = image(name, len);
+        let (c, v) = flash(&img, old(), Then::Runs);
+        assert_eq!(c, 24, "{name}: {v}");
+        let _ = std::fs::remove_file(img);
+    }
+    let _ = std::fs::remove_file(img);
+}
+
+/// The new sketch's core is older: a success, and not known to run.
+#[test]
+fn a_sketch_that_does_not_say_what_it_is_is_no_failure() {
+    let img = image("older", 1400);
+    let at = format!(
+        "ch32rv-ota://{}",
+        talking_board(vec![0x55; 1300], Then::OldCore)
+    );
+    let (c, v) = run(&["ota", "flash", &img, "--device", &at, "--chip", "CH32V407"]);
+    let f = &v["result"]["flash"];
+    assert_eq!(
+        (c, f["running"].is_null(), f["state"].is_null()),
+        (0, true, true),
+        "{v}"
+    );
+    let _ = std::fs::remove_file(img);
+}

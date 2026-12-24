@@ -10,7 +10,7 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use ch32rv_boot::espota::{self, EspotaError};
-use ch32rv_boot::ota_udp::{self, Board, OtaError};
+use ch32rv_boot::ota_udp::{self, After, Board, OtaError, State};
 use ch32rv_contract::event::Event;
 use ch32rv_contract::policy::ImageFormat;
 use ch32rv_contract::progress::ProgressSink as _;
@@ -25,6 +25,21 @@ pub(crate) const ESPOTA_SCHEME: &str = "espota://";
 
 /// How long a discovery round listens: a board on the local network answers in milliseconds.
 const PORTS_WAIT: Duration = Duration::from_millis(300);
+
+/// The old sketch may answer until it restarts, 300 ms after the upload.
+const RESTARTED: Duration = Duration::from_secs(2);
+/// How long the new sketch has to come up on the network: the copy in flash, the start, the link
+/// and DHCP.
+const COMES_UP: Duration = Duration::from_secs(30);
+
+fn state_name(s: State) -> String {
+    match s {
+        State::Confirmed => "confirmed".into(),
+        State::Trial => "trial".into(),
+        State::Unrecorded => "unrecorded".into(),
+        State::Other(n) => format!("other-{n}"),
+    }
+}
 
 /// Where the broadcast goes instead (a test's responder; outside the contract).
 fn target() -> Option<SocketAddr> {
@@ -75,6 +90,11 @@ pub fn list(cli: &Cli, port: u16, wait: u64) -> ExitCode {
                 "sku": b.part,
                 "password": b.password,
                 "capacity": b.capacity,
+                "sketch_limit": b.limit,
+                "sketch_bytes": b.running.map(|r| r.len),
+                "sketch_crc32": b.running.map(|r| format!("0x{:08x}", r.crc)),
+                "state": b.running.map(|r| state_name(r.state)),
+                "can_rollback": b.running.map(|r| r.can_rollback),
             })).collect::<Vec<_>>(),
         }));
         return crate::print_envelope(&env);
@@ -304,6 +324,8 @@ pub fn flash(
     let built_for = crate::session::IMAGE_CHIP.get().map(String::as_str);
     let mut board = None;
     let mut client = None;
+    // The board runs this very sketch.
+    let mut same = false;
     if way == Way::Udp {
         let mut c = match ota_udp::Client::open(addr) {
             Ok(c) => c,
@@ -372,7 +394,35 @@ pub fn flash(
                 Some("the running sketch and its replacement must fit in flash together"),
             );
         }
-        if b.password && password.is_none() {
+        if b.start != 0 && image.len() as u64 <= u64::from(b.start) {
+            return fail(
+                cli,
+                cmd,
+                ErrorKind::CapabilityUnsupported,
+                format!(
+                    "the image is {} bytes; one for this board begins with a loader of {} bytes, and the sketch follows it",
+                    image.len(),
+                    b.start
+                ),
+                Some("build the sketch with Tools > Remote Update on, as the one on the board"),
+            );
+        }
+        if let Some(limit) = b.limit
+            && image.len() as u64 - u64::from(b.start) > u64::from(limit)
+        {
+            return fail(
+                cli,
+                cmd,
+                ErrorKind::CapabilityUnsupported,
+                format!(
+                    "the sketch is {} bytes; the board takes {limit}",
+                    image.len() as u64 - u64::from(b.start)
+                ),
+                Some("the running sketch, its replacement and the one before share the flash"),
+            );
+        }
+        same = b.runs(&image);
+        if !same && b.password && password.is_none() {
             return udp_fail(cli, cmd, OtaError::NeedPassword);
         }
         board = Some(b);
@@ -388,7 +438,11 @@ pub fn flash(
         );
     }
     if cli.dry_run {
-        println!("would send {} bytes to {addr}", image.len());
+        if same {
+            println!("the board at {addr} already runs this sketch: would send nothing");
+        } else {
+            println!("would send {} bytes to {addr}", image.len());
+        }
         return ExitCode::SUCCESS;
     }
 
@@ -406,7 +460,9 @@ pub fn flash(
         });
     };
     let started = Instant::now();
-    if let Some(c) = client.as_mut() {
+    if same {
+        progress(image.len());
+    } else if let Some(c) = client.as_mut() {
         if let Err(e) = c.upload(&image, password, &mut progress) {
             return udp_fail(cli, cmd, e);
         }
@@ -419,10 +475,61 @@ pub fn flash(
         if let Some(n) = resent.filter(|n| *n > 0) {
             eprintln!("{n} request(s) got no answer and were sent again");
         }
-        println!(
-            "sent {} bytes to {addr} in {secs:.2} s; the board checked them and restarts into the new sketch",
-            image.len()
-        );
+        if same {
+            println!("the board at {addr} already runs this sketch: nothing sent");
+        } else {
+            println!(
+                "sent {} bytes to {addr} in {secs:.2} s; the board checked them and restarts into the new sketch",
+                image.len()
+            );
+        }
+    }
+    // en: A board that says what it runs is asked again once it has restarted: the new sketch may
+    // not start, or the loader may put the one before back.
+    // ja: 走っているスケッチを答えるボードには、再起動の後にもう一度聞く(起動しない、巻き戻る)。
+    let mut running = same.then_some(true);
+    let asked = !same && board.as_ref().is_some_and(|b| b.running.is_some());
+    if let (false, Some(c), Some(b)) = (same, client.as_mut(), board.as_mut())
+        && asked
+    {
+        match c.after(&image, RESTARTED, COMES_UP) {
+            After::New(now) => {
+                running = Some(true);
+                *b = now;
+            }
+            After::Old(now) => {
+                let what = now.running.map_or_else(String::new, |r| {
+                    format!(" ({} bytes, CRC {:#010x})", r.len, r.crc)
+                });
+                return fail(
+                    cli,
+                    cmd,
+                    ErrorKind::NotRunningAfterWrite,
+                    format!(
+                        "the board took the image, but after its restart it runs another sketch{what}"
+                    ),
+                    Some(
+                        "the new sketch did not start, or the loader put the one before back: look at what the new sketch does at its start",
+                    ),
+                );
+            }
+            // Its address may have changed, or it takes no uploads, or its core is older.
+            After::Unknown => b.running = None,
+        }
+    }
+    let now = board.as_ref().and_then(|b| b.running);
+    if !cli.json {
+        match (same, running, now.map(|r| r.state)) {
+            (true, ..) => {}
+            (_, Some(true), Some(State::Trial)) => println!(
+                "the new sketch runs, on trial: the board goes back to the one before unless it confirms itself"
+            ),
+            (_, Some(true), _) => println!("the new sketch runs"),
+            _ if asked => eprintln!(
+                "the board did not answer again, or did not say what it runs: not known whether the new sketch does"
+            ),
+            _ => {}
+        }
         return ExitCode::SUCCESS;
     }
     let family = board.as_ref().and_then(|b| {
@@ -439,12 +546,14 @@ pub fn flash(
             "family": family,
             "sku": board.as_ref().map(|b| b.part.as_str()).filter(|p| !p.is_empty()),
             "device": addr.to_string(),
-            "skipped": false,
+            "skipped": same,
             // Put in the free flash, then copied over the old sketch at the restart.
-            "scope": "staged",
+            "scope": if same { "none" } else { "staged" },
             // By the board, against the hash sent (nothing is read back here).
             "verified": true,
-            "running": Value::Null,
+            "running": running,
+            "state": now.map(|r| state_name(r.state)),
+            "can_rollback": now.map(|r| r.can_rollback),
             "seconds": secs,
             "resent": resent,
         }

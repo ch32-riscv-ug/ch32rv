@@ -30,7 +30,7 @@
           "type": ["boolean", "null"],
           "description": "書いた後に program が走っている = true、走っていない = false、分からない = null"
         },
-        "skipped": {"type": "boolean", "description": "--preverify で一致したので消去も書き込みもしなかった"},
+        "skipped": {"type": "boolean", "description": "もう同じ物が入っているので消去も書き込みもしなかった(--preverify で一致した。ota-udp: ボードが同じスケッチを走らせている)"},
         "scope": {
           "type": "string",
           "description": "実際の消去の範囲(--erase の値): chip(code flash 全体)、sector(image が覆う page / sector だけ)、keep-store(STORE を残す。store を見る)、none(消さなかった。--erase none、または --preverify で一致して書かなかった)、slot(weact-iap: 書いたスロット)、staged(ota-udp、espota: 空きフラッシュに置き、再起動のときにスケッチへ上書き)。値は足すことがある"
@@ -70,7 +70,9 @@
         "address": {"type": "string", "description": "weact-iap: スロットの基底。dfu: block 0 の番地(像の最低番地)。どちらも 0x 付きの hex"},
         "activated": {"type": "boolean", "description": "weact-iap: 書いたスロットを起動スロットにして走らせた(0x83)。false は IAP に残した"},
         "device": {"type": "string", "description": "ota-udp、espota: 書いたボードの <ip>:<port>"},
-        "resent": {"type": ["integer", "null"], "description": "ota-udp: 返事が無くて送り直した数(espota は null)"}
+        "resent": {"type": ["integer", "null"], "description": "ota-udp: 返事が無くて送り直した数(espota は null)"},
+        "state": {"type": ["string", "null"], "description": "ota-udp: ボードが答えた、走っているスケッチの状態。confirmed(確定)、trial(試用。自分で確定しなければ前のものに戻る)、unrecorded(記録なし。ローダーが無いか、debug probe で書いた)、other-<n>。答えないボード、書いた後に分からなかったときは null。値は足すことがある"},
+        "can_rollback": {"type": ["boolean", "null"], "description": "ota-udp: 前のスケッチに戻せる(分からなければ null)"}
       }
     },
     "verify_result": {
@@ -225,7 +227,12 @@
               "series": {"type": "string", "description": "ボードの言う系列(言わなければ空)"},
               "sku": {"type": "string", "description": "ボードの言う型番(言わなければ空)"},
               "password": {"type": "boolean", "description": "書き込みにパスワードが要る"},
-              "capacity": {"type": "integer", "description": "いま受けられる像の最大の byte 数"}
+              "capacity": {"type": "integer", "description": "いま受けられる像の最大の byte 数"},
+              "sketch_limit": {"type": ["integer", "null"], "description": "スケッチ 1 本の上限の byte 数(ボードが言わなければ null。以下も同じ)"},
+              "sketch_bytes": {"type": ["integer", "null"], "description": "走っているスケッチの byte 数"},
+              "sketch_crc32": {"type": ["string", "null"], "description": "その CRC-32/MPEG-2(0x 付きの hex)"},
+              "state": {"type": ["string", "null"], "description": "その状態(flash の state と同じ値)"},
+              "can_rollback": {"type": ["boolean", "null"], "description": "前のスケッチに戻せる"}
             }
           }
         }

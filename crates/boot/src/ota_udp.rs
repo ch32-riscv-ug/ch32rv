@@ -4,7 +4,9 @@
 //!
 //! ```text
 //! request "CHO1" op tag ...          answer "CHO1" op|0x80 tag status ...
-//! 0 HELLO                            capacity u32, flags u8 (1: password), name\0, series/part\0
+//! 0 HELLO                            capacity u32, flags u8 (1: password), name\0, series/part\0,
+//!                                    then as far as the board's core goes: start u32, limit u32,
+//!                                    len u32, crc u32, state u8, rollback u8, window u8
 //! 1 BEGIN size crc32 sha256 [mac]    NEED_AUTH nonce[32], or OK next-offset u32
 //! 2 DATA  offset u32, 1..1024 bytes  OK next-offset u32
 //! 3 END                              OK: restarts about 300 ms later
@@ -26,6 +28,8 @@ pub const DEFAULT_PORT: u16 = 3232;
 pub const CHUNK: usize = 1024;
 /// The most DATA requests in flight.
 const WINDOW: usize = 3;
+/// The most in flight whatever the board says it takes.
+const WINDOW_MOST: usize = 8;
 /// en: The most after a first loss, for the rest of the upload: a board whose receive buffers hold
 /// three frames (CH32V208 / V203RB, 10M MAC) overflows now and then with three, never with two, in
 /// the same time (2026-12-24).
@@ -40,10 +44,12 @@ const BEGIN: u8 = 1;
 const DATA: u8 = 2;
 const END: u8 = 3;
 
-/// The shortest silence after which DATA is sent again.
-const WAIT_MIN: Duration = Duration::from_millis(150);
-/// The same before any piece has been timed, and the longest after silences in a row.
+/// The silence after which DATA is sent again before any piece has been timed, and the longest after silences in a row.
 const WAIT_UNTIMED: Duration = Duration::from_secs(1);
+
+/// The least a piece is taken to need. The first few go fast (5 ms on a CH32V307), and with three in
+/// flight its answers were up to 319 ms apart with nothing lost (2026-12-24).
+const PIECE_MIN: Duration = Duration::from_millis(75);
 
 /// en: How long to wait for an answer with `flying` pieces sent, when a piece takes the board
 /// `piece`: twice the time for all of them. Its flash sets that time (a CH32V307: about 100 ms, and
@@ -51,7 +57,7 @@ const WAIT_UNTIMED: Duration = Duration::from_secs(1);
 /// ja: 送ってある個数ぶんの時間の 2 倍待つ。1 個の時間はボードのフラッシュで決まる。
 fn data_wait(piece: Option<Duration>, flying: usize) -> Duration {
     piece.map_or(WAIT_UNTIMED, |p| {
-        (p * 2 * flying.max(1) as u32).max(WAIT_MIN)
+        p.max(PIECE_MIN) * 2 * flying.max(1) as u32
     })
 }
 
@@ -120,6 +126,57 @@ pub struct Board {
     pub series: String,
     /// `CH32V407WEU6`.
     pub part: String,
+    /// Where the sketch begins in an image for this board (the size of the loader before it).
+    pub start: u32,
+    /// The largest sketch (from `start` on); `None` when the board does not say.
+    pub limit: Option<u32>,
+    /// The sketch it runs; `None` from a core that does not say.
+    pub running: Option<Running>,
+    /// How many DATA it takes in flight; `None` when it does not say.
+    pub window: Option<u8>,
+}
+
+/// The sketch a board runs, as its HELLO says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Running {
+    pub len: u32,
+    /// [`crc32`] of its `len` bytes.
+    pub crc: u32,
+    pub state: State,
+    /// The sketch before it can be put back.
+    pub can_rollback: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum State {
+    Confirmed,
+    /// Put back to the one before unless it confirms itself.
+    Trial,
+    /// No record: no loader, or written by a debug probe.
+    Unrecorded,
+    Other(u8),
+}
+
+impl Board {
+    /// Whether the board runs the sketch `image` holds.
+    pub fn runs(&self, image: &[u8]) -> bool {
+        self.running.is_some_and(|r| {
+            image
+                .get(self.start as usize..)
+                .is_some_and(|s| !s.is_empty() && s.len() == r.len as usize && crc32(s) == r.crc)
+        })
+    }
+}
+
+/// What a board answers after an upload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum After {
+    /// It runs the new sketch.
+    New(Board),
+    /// It runs another one: the new one did not start, or was put back.
+    Old(Board),
+    /// It did not answer in time, or does not say what it runs.
+    Unknown,
 }
 
 /// CRC-32/MPEG-2 (the core's `ch32rv_crc32()`; not zlib's).
@@ -161,9 +218,11 @@ fn offset(body: &[u8]) -> Option<usize> {
 fn parse_hello(addr: SocketAddr, body: &[u8]) -> Option<Board> {
     let capacity = offset(body)? as u32;
     let flags = *body.get(4)?;
-    let mut text = body
-        .get(5..)?
-        .split(|b| *b == 0)
+    let mut fields = body.get(5..)?.splitn(3, |b| *b == 0);
+    let (names, more) = ([fields.next(), fields.next()], fields.next());
+    let mut text = names
+        .into_iter()
+        .flatten()
         // What a board says of itself goes to a terminal: no control characters.
         .map(|t| {
             String::from_utf8_lossy(t)
@@ -174,6 +233,23 @@ fn parse_hello(addr: SocketAddr, body: &[u8]) -> Option<Board> {
     let name = text.next()?;
     let chip = text.next().unwrap_or_default();
     let (series, part) = chip.split_once('/').unwrap_or((&chip, ""));
+    // Only as much as came: a core adds to the end.
+    let more = more.unwrap_or_default();
+    let word = |at: usize| more.get(at..).and_then(offset).map(|v| v as u32);
+    let running = match (word(8), word(12), more.get(16), more.get(17)) {
+        (Some(len), Some(crc), Some(state), Some(back)) => Some(Running {
+            len,
+            crc,
+            state: match state {
+                0 => State::Confirmed,
+                1 => State::Trial,
+                0xff => State::Unrecorded,
+                n => State::Other(*n),
+            },
+            can_rollback: *back == 1,
+        }),
+        _ => None,
+    };
     Some(Board {
         addr,
         capacity,
@@ -181,6 +257,10 @@ fn parse_hello(addr: SocketAddr, body: &[u8]) -> Option<Board> {
         name,
         series: series.to_owned(),
         part: part.to_owned(),
+        start: word(0).unwrap_or(0),
+        limit: word(4).filter(|n| *n != 0),
+        running,
+        window: more.get(18).copied().filter(|n| *n != 0),
     })
 }
 
@@ -255,6 +335,8 @@ pub struct Client {
     addr: SocketAddr,
     tag: u8,
     resent: u32,
+    /// The most DATA in flight: what the board said it takes, or [`WINDOW`].
+    window: usize,
 }
 
 impl Client {
@@ -271,6 +353,7 @@ impl Client {
             addr,
             tag: 0,
             resent: 0,
+            window: WINDOW,
         })
     }
 
@@ -326,12 +409,50 @@ impl Client {
         let (status, body) = self
             .ask(HELLO, &[], Duration::from_millis(300), 10)
             .ok_or(OtaError::NoBoard(self.addr))?;
-        parse_hello(self.addr, &body)
+        let board = parse_hello(self.addr, &body)
             .filter(|_| status == Status::Ok)
             .ok_or(OtaError::Refused {
                 step: "HELLO",
                 status,
-            })
+            })?;
+        self.window = board
+            .window
+            .map_or(WINDOW, |n| usize::from(n).min(WINDOW_MOST));
+        Ok(board)
+    }
+
+    /// en: After [`Self::upload`]: what the board runs once it has restarted, waited for up to
+    /// `wait`. The old sketch still answers until it restarts (300 ms after END), so another
+    /// sketch counts only from `settle` on.
+    /// ja: 書いた後、再起動したボードが何を走らせているか。再起動までは元のスケッチが答えるので、
+    /// 違うスケッチの答えは `settle` を過ぎてから採る。
+    pub fn after(&mut self, image: &[u8], settle: Duration, wait: Duration) -> After {
+        let start = Instant::now();
+        let resent = self.resent;
+        let mut last = After::Unknown;
+        while start.elapsed() < wait {
+            let asked = start.elapsed();
+            let Some((Status::Ok, body)) = self.ask(HELLO, &[], Duration::from_millis(500), 1)
+            else {
+                continue;
+            };
+            match parse_hello(self.addr, &body) {
+                Some(b) if b.runs(image) => {
+                    last = After::New(b);
+                    break;
+                }
+                Some(b) if asked >= settle => {
+                    // A sketch built with an older core does not say which one it is.
+                    if b.running.is_some() {
+                        last = After::Old(b);
+                    }
+                    break;
+                }
+                _ => std::thread::sleep(Duration::from_millis(100)),
+            }
+        }
+        self.resent = resent;
+        last
     }
 
     /// en: Send `image` and have the board restart into it. `progress` gets the bytes taken.
@@ -379,7 +500,7 @@ impl Client {
         }
     }
 
-    /// en: DATA with [`WINDOW`] requests in flight. The board writes only the piece that is next
+    /// en: DATA with `self.window` requests in flight. The board writes only the piece that is next
     /// and answers every one with the offset it wants: an answer to a later piece that still wants
     /// an earlier one tells of a loss at once, a silence tells of it later; either way, go
     /// back, and one piece at a time until some have gone through: a board busy with its flash has
@@ -402,7 +523,7 @@ impl Client {
         let mut piece_time: Option<Duration> = None;
         let mut moved = Instant::now();
         let mut silences = 0;
-        let (mut window, mut through, mut most) = (WINDOW, 0, WINDOW);
+        let (mut window, mut through, mut most) = (self.window, 0, self.window);
         // The requests sent since the last going back: tag, offset and when.
         let mut flying: Vec<(u8, usize, Instant)> = Vec::new();
         while acked < image.len() {
@@ -425,7 +546,7 @@ impl Client {
                     silences = (silences + 1).min(3);
                     sent = acked;
                     flying.clear();
-                    (window, through, most) = (1, 0, WINDOW_AFTER_LOSS);
+                    (window, through, most) = (1, 0, most.min(WINDOW_AFTER_LOSS));
                 }
                 Some((tag, Status::Ok, body)) => {
                     heard = Instant::now();
@@ -452,7 +573,7 @@ impl Client {
                         self.resent += 1;
                         sent = acked;
                         flying.clear();
-                        (window, through, most) = (1, 0, WINDOW_AFTER_LOSS);
+                        (window, through, most) = (1, 0, most.min(WINDOW_AFTER_LOSS));
                     }
                 }
                 Some((_, Status::Flash, _)) => return Err(OtaError::Flash("DATA")),
@@ -505,6 +626,40 @@ mod tests {
             ("CH32V407", "CH32V407WEU6")
         );
         assert!(parse_hello(a, b"\x00\x00").is_none());
+        assert_eq!(
+            (b.start, b.limit, b.running, b.window),
+            (0, None, None, None)
+        );
+    }
+
+    /// What a newer core adds, read as far as it came.
+    #[test]
+    fn hello_says_what_runs() {
+        let a: SocketAddr = "192.0.2.1:3232".parse().unwrap();
+        let mut p = b"\x00\x00\x02\x00\x00b\0CH32V307/CH32V307VCT6\0".to_vec();
+        let old = p.len();
+        let image = [&[0u8; 16][..], b"123456789"].concat();
+        for w in [16u32, 1000, 9, 0x0376_e6e7] {
+            p.extend(w.to_le_bytes());
+        }
+        p.extend([1, 1, 2]);
+        let b = parse_hello(a, &p).unwrap();
+        assert_eq!((b.start, b.limit, b.window), (16, Some(1000), Some(2)));
+        let r = b.running.unwrap();
+        assert_eq!((r.state, r.can_rollback), (State::Trial, true));
+        assert!(b.runs(&image));
+        assert!(!b.runs(&image[..24]) && !b.runs(&image[..8]));
+        for n in old..p.len() {
+            let b = parse_hello(a, &p[..n]).unwrap();
+            assert_eq!(b.part, "CH32V307VCT6");
+            assert_eq!(b.running.is_some(), n >= old + 18, "{n}");
+            assert_eq!(b.window, None);
+        }
+        // Unknown, by the board's own word.
+        p[old + 4..old + 8].fill(0);
+        p[old + 18] = 0;
+        let b = parse_hello(a, &p).unwrap();
+        assert_eq!((b.limit, b.window), (None, None));
     }
 
     #[derive(Clone, Copy, Default)]
