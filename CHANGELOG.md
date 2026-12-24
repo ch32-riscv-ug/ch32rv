@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.68.0 - 2026-12-24
+
 - (EN) `ota flash` over UDP checks what the board runs, when the board's core says so (a longer answer to HELLO, asked for by [core]; older cores work as before). A sketch the board already runs is not sent again (`skipped: true`, no restart). One larger than its share of the flash, or without the loader the board's images begin with, is refused before sending (exit 24). After the upload ch32rv waits up to 60 s for the restarted board: `running` is true once it runs the new sketch, and exit 50 (`not-running-after-write`) says that it runs another one, as when the loader put the one before back. The JSON adds `state` and `can_rollback`, and `ota list --json` what each board runs.
 - (JA) UDP の `ota flash` が、ボードの走らせているスケッチを確かめる(ボードのコアが答えるとき。HELLO の返事が長くなった。[core] の依頼。古いコアでは今までどおり)。もう走っているスケッチは送らない(`skipped: true`、再起動もしない)。スケッチ 1 本の上限を超える像と、そのボードの像の先頭に要るローダーの無い像は、送る前に断る(exit 24)。書いた後は、再起動したボードを最長 60 秒待つ。新しいスケッチが走っていれば `running` が true、ローダーが前のものに戻したときのように別のものが走っていれば exit 50(`not-running-after-write`)。JSON に `state` と `can_rollback`、`ota list --json` に各ボードの走らせているものを足した。
 
