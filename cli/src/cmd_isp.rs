@@ -686,8 +686,13 @@ fn info(cli: &Cli, args: &IspArgs) -> ExitCode {
 }
 
 /// en: The image (bin / Intel HEX / ELF) as one block from the start of code flash (`0xff` in
-/// gaps), for a bootloader, which addresses flash by offset (the ISP and the HID one alike).
-/// ja: code flash 先頭からの 1 塊にした image(ISP と HID の bootloader が使う)。
+/// gaps), for a bootloader, which addresses flash by offset (the ISP and the HID one alike). One
+/// that starts further in is refused: the factory ISP erases from the start only (its `0xa4`
+/// takes a count of sectors and no address), so what the image goes behind - a bootloader such as
+/// TinyUF2 - would be lost, and the chip would not start.
+/// ja: code flash 先頭からの 1 塊にした image(ISP と HID の bootloader が使う)。先頭から始まらない
+/// 像は断る: 工場の ISP は先頭からしか消せず(`0xa4` は sector の数だけで番地を取らない)、像の前に
+/// 居るもの(TinyUF2 などの bootloader)が消えて、チップが起動しなくなるため。
 pub(crate) fn load_image(
     cli: &Cli,
     cmd: &str,
@@ -705,6 +710,23 @@ pub(crate) fn load_image(
     let image =
         crate::cmd_flash::parse_image(&bytes, ImageFormat::Auto, file, None, CODE_FLASH_START)
             .map_err(|e| fail(cli, cmd, ErrorKind::Usage, e.to_string(), None))?;
+    if let Some(start) = image.base_addr()
+        && !matches!(start, 0 | CODE_FLASH_START)
+    {
+        return Err(fail(
+            cli,
+            cmd,
+            ErrorKind::CapabilityUnsupported,
+            format!(
+                "the image starts at {start:#010x}, not at the start of code flash \
+                 ({CODE_FLASH_START:#010x}): this route erases and writes from the start, so what \
+                 the image goes behind (a bootloader, say) would be lost"
+            ),
+            Some(
+                "write it over a debug probe (`ch32rv flash`, which keeps the flash outside the image), or make an image that holds both from the start",
+            ),
+        ));
+    }
     let mut flat = Vec::new();
     for s in &image.segments {
         // Low alias (0x0000_0000) and the physical address both count from the start of flash.

@@ -78,6 +78,24 @@ fn bootloaders_refuse_erase_chip_and_none() {
     }
 }
 
+/// The factory ISP erases from the start of code flash only, whatever the image: one that starts
+/// further in would cost the board the bootloader it goes behind.
+#[test]
+fn an_image_that_does_not_start_at_the_flash_start_is_refused() {
+    let hex = std::env::temp_dir().join(format!("ch32rv-at4000-{}.hex", std::process::id()));
+    std::fs::write(&hex, ":020000040800F2\n:0440000013000000A9\n:00000001FF\n").unwrap();
+    let file = hex.to_str().unwrap();
+    // A position nothing is at, should the check ever go missing.
+    for args in [
+        &["isp", "--device", "topology:99-9", "flash", file][..],
+        &["isp", "--device", "topology:99-9", "verify", file],
+        &["boot", "hid", "flash", file, "--device", "topology:99-9"],
+    ] {
+        refused(args, "0x08004000");
+    }
+    std::fs::remove_file(&hex).unwrap();
+}
+
 #[test]
 fn pins_and_release_dm_are_refused_where_they_do_nothing() {
     refused(

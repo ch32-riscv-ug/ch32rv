@@ -17,6 +17,12 @@
 - (EN) Fix: `arduino discovery` told the IDE of the ports too late on such a PC: the first after 0.5 to 3.9 s, past the 1 s arduino-cli waits at an upload (`port not found`), and of 13 OEP probes none within 20 s. What USB alone tells now comes within 0.2 s, and each OEP probe as soon as it has been read: the first after about 0.3 s, all 13 after about 1.2 s. Found by [core].
 - (JA) 修正: そのような PC で、`arduino discovery` が IDE に port を知らせるのが遅すぎた。最初の port まで 0.5〜3.9 秒かかり、arduino-cli が書き込みのときに待つ 1 秒を過ぎていた(`port not found`)。OEP の probe 13 台は 20 秒たっても出なかった。USB だけで分かるものは 0.2 秒以内に、OEP の probe は読めたものから順に出すようにした(1 台目が約 0.3 秒、13 台すべてで約 1.2 秒)。[core] が見つけた。
 
+- (EN) `isp flash`, `isp verify` and `boot hid flash` refuse an image that does not start at the start of code flash (exit 24). The factory ISP can only erase from the start, so `isp flash` filled what lay before such an image with 0xff: a sketch linked behind a bootloader such as TinyUF2 (0x08004000 on a XIAO CH32X035) would have erased that bootloader and left a chip that does not start. `flash` over a debug probe keeps what is outside the image, as before. Asked for by [core].
+- (JA) `isp flash`・`isp verify`・`boot hid flash` は、code flash の先頭から始まらない像を断る(exit 24)。工場の ISP は先頭からしか消せないので、`isp flash` は像の前を 0xff で埋めて書いていた。TinyUF2 などのブートローダーの後ろに置くスケッチ(XIAO CH32X035 なら 0x08004000)を書くと、ブートローダーが消えて、チップが起動しなくなるところだった。デバッグプローブ越しの `flash` は、今までどおり像の外を残す。[core] の依頼。
+
+- (EN) The hint of `boot hid flash` on how to enter the bootloader no longer ends with "upload from the running sketch's own port" right after saying that the sketch at that port cannot be asked. Found by [core].
+- (JA) `boot hid flash` のブートローダーの入り方の案内が、その口のスケッチには頼めないと言った直後に「動いているスケッチの port から書く」と勧めていたのを直した。[core] が見つけた。
+
 ## 0.68.0 - 2026-12-24
 
 - (EN) `ota flash` over UDP checks what the board runs, when the board's core says so (a longer answer to HELLO, asked for by [core]; older cores work as before). A sketch the board already runs is not sent again (`skipped: true`, no restart). One larger than its share of the flash, or without the loader the board's images begin with, is refused before sending (exit 24). After the upload ch32rv waits up to 60 s for the restarted board: `running` is true once it runs the new sketch, and exit 50 (`not-running-after-write`) says that it runs another one, as when the loader put the one before back. The JSON adds `state` and `can_rollback`, and `ota list --json` what each board runs.

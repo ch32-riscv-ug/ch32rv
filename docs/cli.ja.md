@@ -328,7 +328,7 @@ ch32rv flash <FILE>
   | WCH-Link + FLASH controller(stub も loader も無い family) | Link の全消去 | 覆う page を DMI で消してから書く | sector と同じ | 消さずに書く |
   | WCH-Link + ch32rv の loader(V006 / V205 / X315 / V407 / H417、`--programmer loader`) | DM で FLASH_CTLR の MER + STRT(`flash_mass_erase`)の後、loader が書く。MER の無い H417 は Link の全消去(`Program 0x01`。960 KiB で 0.3 s、実測) | loader が書く page を消す | sector と同じ(STORE は image の外なので触れない) | 断る(loader は書く page を必ず消す) |
   | OEP の probe(loader) | DM の MER。MER の無い H417 は code flash 全体の page(8 KiB)を DM で順に消す(大きさは chip id から DB で引く。分からなければ exit 24) | 同上 | 同上 | 断る |
-  | 工場 ISP(`isp flash`) | `isp erase` と同じ全 sector の消去の後に書く(flash の大きさが分からない chip は exit 24) | image の長さ分の 1 KiB sector(最小 8) | sector と同じ。ただし最小の 8 sector が STORE に届くときは image の分だけ消す | 消さない |
+  | 工場 ISP(`isp flash`。code flash の先頭から始まらない image は断る(exit 24)。`0xa4` は個数だけを取り、必ず先頭から消すので、image の前に居る bootloader(TinyUF2 など)が消えるため。`isp verify`・`boot hid flash` も断る) | `isp erase` と同じ全 sector の消去の後に書く(flash の大きさが分からない chip は exit 24) | image の長さ分の 1 KiB sector(最小 8) | sector と同じ。ただし最小の 8 sector が STORE に届くときは image の分だけ消す | 消さない |
   | HID(`boot hid flash`)/ DFU(`boot dfu flash`) | 断る(exit 24。全体を消す手段が無い) | bootloader / device が書く page / block だけを消す | sector と同じ | 断る(必ず消す) |
 
 - **STORE**: ArduinoCore-CH32RV が flash の末尾に置く、リセットをまたいで残す領域。ELF の section `.ch32rv_store`(NOLOAD なので image には入らない)、無ければ記号 `_ch32rv_store_start` / `_ch32rv_store_end` で範囲を知る。**bin / hex / UF2、section も記号も無い ELF、大きさ 0 の STORE は「STORE 無し」**で、keep-store は sector とまったく同じに動く(image の外はすべて残る。`store.method` は `none-present`)。

@@ -486,7 +486,7 @@ fn open_waiting(
                     "the application did not bring up its bootloader; waiting up to {} s more",
                     deadline.saturating_duration_since(Instant::now()).as_secs()
                 );
-                eprintln!("  {HID_ENTRY}");
+                eprintln!("  {}", hid_entry(topology.is_some()));
                 eprintln!("  (a board with no HID bootloader is written over a debug probe)");
             }
         }
@@ -510,7 +510,7 @@ fn open_waiting(
                     "waiting up to {} s for the HID bootloader ({id}) ...",
                     wait.as_secs()
                 );
-                eprintln!("  {HID_ENTRY}");
+                eprintln!("  {}", hid_entry(topology.is_some()));
             }
         }
         if over {
@@ -548,12 +548,20 @@ pub(crate) fn parse_usb_id(value: &str) -> Result<(u16, u16), String> {
 /// boards) on the key it reads held at plug-in. It said only the UIAPduino's way before.
 /// ja: HID bootloader への手での入り方。bootloader で違う(UIAPduino は挿すときの短い RESET、
 /// rv003usb は挿すときに押したキー)。以前は UIAPduino のやり方だけ言っていた。
-macro_rules! hid_entry {
-    () => {
-        "UIAPduino (1209:b803): hold RESET, plug in USB, and release RESET right away; an rv003usb board (1209:b003): plug in USB holding the key its bootloader reads (KEY / BOOT); or upload from the running sketch's own port, which asks it"
-    };
+const HID_ENTRY: &str = "UIAPduino (1209:b803): hold RESET, plug in USB, and release RESET right away; an rv003usb board (1209:b003): plug in USB holding the key its bootloader reads (KEY / BOOT)";
+
+/// en: [`HID_ENTRY`], and the way through a running sketch when no position was named: at a named
+/// one, a sketch that can be asked was asked. ja: 手での入り方。位置の指定が無いときは、動いている
+/// スケッチの port から書く方法も添える(位置の指定があれば、頼めるスケッチにはもう頼んである)。
+fn hid_entry(at_position: bool) -> String {
+    if at_position {
+        return HID_ENTRY.to_owned();
+    }
+    format!(
+        "{HID_ENTRY}; or name the port of a running sketch that has the HID serial or a DFU \
+         run-time interface, which is asked for its bootloader"
+    )
 }
-const HID_ENTRY: &str = hid_entry!();
 
 fn hid_error(cli: &Cli, cmd: &str, error: HidBootError) -> ExitCode {
     let kind = match error {
@@ -568,31 +576,27 @@ fn hid_error(cli: &Cli, cmd: &str, error: HidBootError) -> ExitCode {
         }
     };
     let hint = match error {
-        HidBootError::NotFound(..) | HidBootError::NotAt(_) => Some(concat!(
-            hid_entry!(),
-            "; --wait <SECS> waits longer (a board with no HID bootloader is written over a debug probe)"
+        HidBootError::NotFound(..) | HidBootError::NotAt(_) => Some(format!(
+            "{}; --wait <SECS> waits longer (a board with no HID bootloader is written over a debug probe)",
+            hid_entry(matches!(error, HidBootError::NotAt(_)))
         )),
         // en: The HID bootloader has no way to turn read protection off (--unprotect included):
         // a debug probe does. ja: HID の bootloader には保護を外す手段が無い(--unprotect でも)。
         HidBootError::ReadProtected(_) => Some(
-            "the HID bootloader cannot turn read protection off (--unprotect cannot either): over a debug probe, `ch32rv recover --method unprotect` (erases code flash)",
+            "the HID bootloader cannot turn read protection off (--unprotect cannot either): over a debug probe, `ch32rv recover --method unprotect` (erases code flash)".to_owned(),
         ),
         HidBootError::Init(_) | HidBootError::Transfer(_) => Some(if cfg!(target_os = "linux") {
-            "check permissions: the udev rules from `ch32rv doctor --emit-udev`; if the board was unplugged or reset, enter the bootloader again"
+            "check permissions: the udev rules from `ch32rv doctor --emit-udev`; if the board was unplugged or reset, enter the bootloader again".to_owned()
         } else {
-            concat!(
-                "if the board was unplugged or reset, enter the bootloader again: ",
-                hid_entry!()
-            )
+            format!("if the board was unplugged or reset, enter the bootloader again: {HID_ENTRY}")
         }),
-        HidBootError::Timeout | HidBootError::FlashStatus(_) => Some(concat!(
-            "enter the bootloader again and retry: ",
-            hid_entry!()
+        HidBootError::Timeout | HidBootError::FlashStatus(_) => Some(format!(
+            "enter the bootloader again and retry: {HID_ENTRY}"
         )),
-        HidBootError::Ambiguous(_) => Some("connect only the board to be written"),
+        HidBootError::Ambiguous(_) => Some("connect only the board to be written".to_owned()),
         _ => None,
     };
-    fail(cli, cmd, kind, error.to_string(), hint)
+    fail(cli, cmd, kind, error.to_string(), hint.as_deref())
 }
 
 // ---- USB DFU 1.1 download ----
