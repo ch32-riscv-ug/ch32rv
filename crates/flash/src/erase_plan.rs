@@ -193,6 +193,24 @@ mod tests {
     }
 
     #[test]
+    fn behind_a_bootloader_no_family_takes_the_chip_erase() {
+        // The largest image each family could take behind 0x4000 of its largest flash. From the
+        // start of flash the same size takes the chip erase on V20x, V30x and L103.
+        for (byte, flash) in [(0x05, 256 * 1024), (0x06, 512 * 1024), (0x0E, 64 * 1024)] {
+            let image = flash - 0x4000 - 4096;
+            let at_start = choose_keep_store(byte, true, image, 4096);
+            assert_eq!(at_start.way, KeepStoreWay::ChipAndRestore, "0x{byte:02x}");
+            let behind = choose_keep_store(byte, false, image, 4096);
+            assert_eq!(behind.way, KeepStoreWay::StubErase, "0x{byte:02x}");
+        }
+        // V003's whole 16 KB is below the point where the chip erase is faster, wherever it goes.
+        for from_start in [true, false] {
+            let c = choose_keep_store(0x09, from_start, 16 * 1024, 0);
+            assert_eq!(c.way, KeepStoreWay::StubErase);
+        }
+    }
+
+    #[test]
     fn small_images_and_unknown_families_keep_the_stub_erase() {
         assert_eq!(
             choose_keep_store(0x06, true, 4096, 4096).way,
