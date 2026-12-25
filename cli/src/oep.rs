@@ -2765,7 +2765,7 @@ pub(crate) fn take_hold(cli: &Cli, cmd: &str, a: &OepAddr) -> Result<TargetHold,
             ErrorKind::DeviceBusy,
             gdb_busy_text(pid),
             Some(
-                "end that debug session first (quit GDB, or stop the debugger in the IDE); a monitor can stay open",
+                "end that debug session first (quit GDB, or stop the debugger in the IDE); a monitor (any source but rtt) can stay open",
             ),
         )
     };

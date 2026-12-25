@@ -239,6 +239,13 @@ fn borrow_link(
     let cmd = canonical_name(&cli.command);
     match oep::running_wch_broker(cli, "broker") {
         Some(a @ oep::OepAddr::Wch(_)) => {
+            // The auto monitor opens beside a gdb session, and takes the Link when that ends.
+            if matches!(&cli.command, Command::Monitor(m)
+                if m.cmd.is_none() && m.source == Some(MonitorSource::Auto))
+                && oep::gdb_holder(&a).is_some()
+            {
+                return Ok(None);
+            }
             let hold = oep::take_hold(cli, cmd, &a)?;
             let oep::OepAddr::Wch(t) = &a else {
                 return Ok(None);

@@ -157,14 +157,6 @@ enum NotOpen {
     Failed(String),
 }
 
-impl NotOpen {
-    fn why(self) -> String {
-        match self {
-            NotOpen::Busy(m) | NotOpen::Failed(m) => m,
-        }
-    }
-}
-
 /// DMSTATUS `allresumeack`.
 const ALLRESUMEACK: u32 = 1 << 17;
 
@@ -398,24 +390,39 @@ impl Auto {
         }
         crate::oep::link_no_longer_asked();
         let mut warnings = Vec::new();
-        let (session, armed) = attach_wch(
-            entry,
-            speed,
-            lock_timeout,
-            chip,
-            port.as_mut(),
-            &mut warnings,
-        )
-        .map_err(NotOpen::why)?;
+        let wch = crate::oep::OepAddr::Wch(crate::broker::BrokerTarget::wch(entry));
+        // en: A gdb session holds the Link: no use waiting `--lock-timeout` for it. In use for this
+        // or another reason, the monitor opens all the same and takes the Link when it is free.
+        // ja: gdb が持っていれば `--lock-timeout` は待たない。使用中なら、開いておいて空いたら使う。
+        let opened = match crate::oep::gdb_holder(&wch) {
+            Some(pid) => Err(NotOpen::Busy(crate::oep::gdb_busy_text(&pid))),
+            None => attach_wch(
+                entry,
+                speed,
+                lock_timeout,
+                chip,
+                port.as_mut(),
+                &mut warnings,
+            ),
+        };
         let now = Instant::now();
+        let (session, armed, busy) = match opened {
+            Ok((s, armed)) => (Some(s), armed, None),
+            Err(NotOpen::Busy(why)) => (None, false, Some(why)),
+            Err(NotOpen::Failed(why)) => return Err(why),
+        };
         let mut a = Auto::new(
             Kind::Wch(Box::new(Wch {
                 entry: entry.clone(),
                 speed,
                 chip: chip.map(str::to_owned),
-                session: Some(session),
+                session,
                 looked: now,
-                away: Away::default(),
+                away: Away {
+                    since: busy.is_some().then_some(now),
+                    said: busy.is_some(),
+                    failing: None,
+                },
                 mail: None,
                 vote: Vote::default(),
                 restarts: 0,
@@ -426,6 +433,16 @@ impl Auto {
         );
         a.warnings = warnings;
         a.say();
+        if let Some(why) = busy {
+            let meanwhile = if a.uart.is_some() {
+                " (the UART is read meanwhile)"
+            } else {
+                ""
+            };
+            a.notes.extend(note(&format!(
+                "link-in-use: {why}; the debug console is read when it is done{meanwhile}"
+            )));
+        }
         Ok(a)
     }
 
