@@ -728,11 +728,12 @@ fn a_wchlink_broker_shares_one_lock_with_its_tools() {
 /// the fn's data pushes to that client only. The stream runs at 10 kHz: what is checked is the
 /// relay, and the fake probe (a Python process) drops a segment it could not send while it was
 /// starved of the CPU - at 100 kHz on a loaded host (load 13-16 on 4 cores) 4-8 runs in 12 lost
-/// one, the broker reading the link throughout; at 10 kHz none in 12.
+/// one, the broker reading the link throughout; at 10 kHz none in 12, later one in 12 at load 17:
+/// a capture that lost one is taken again, up to five times.
 /// ja: ブローカーは通知を中継する。client がブローカー越しに偽の probe の logic の取り込みを購読し、
 /// 同じ session で要求を送りながら stream する(oep-client-python の stream を使う)。速さは 10 kHz:
 /// 確かめるのは中継で、偽の probe は CPU を待つ間に送れなかった segment を捨てる(負荷の高い host で
-/// 100 kHz だと 12 回中 4〜8 回、10 kHz では 0 回)。
+/// 100 kHz だと 12 回中 4〜8 回、10 kHz では 0 回、負荷 17 で 1 回)。捨てた回は 5 回まで取り直す。
 #[test]
 #[cfg_attr(
     windows,
@@ -786,14 +787,20 @@ try:
         for _ in range(3):
             seen.append(hst.clock_best(2).uptime_ns)
             wait(0.1)
-    req = acquire.Request([("A", "GPIO10")], 10_000, 0, mode="stream", during=steps, spool_dir=sys.argv[2])
-    res = acquire.capture(hst, req)
+    def whole(**how):
+        for _ in range(5):
+            seen.clear()
+            res = acquire.capture(hst, acquire.Request([("A", "GPIO10")], 10_000, 0, mode="stream",
+                                                       spool_dir=sys.argv[2], **how))
+            if res.complete:
+                break
+        return res
+    res = whole(during=steps)
     n = sum(p.channels[0].n for p in res.parts)
     assert res.complete and res.parts and n > 0, (res.lost, len(res.parts), n)
     assert len(seen) == 3 and seen == sorted(seen), seen
-    again = acquire.capture(hst, acquire.Request([("A", "GPIO10")], 10_000, 0, mode="stream", duration_s=0.1,
-                                                 spool_dir=sys.argv[2]))
-    assert again.complete
+    again = whole(duration_s=0.1)
+    assert again.complete, again.lost
     print("STREAMED", n)
 finally:
     hst.end()

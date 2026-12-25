@@ -2818,6 +2818,9 @@ pub(crate) fn lend(target: &BrokerTarget) -> Result<Lend, ClientLinkError> {
 
 fn lend_from(link: Link) -> Result<Lend, String> {
     let mut probe = Probe::connect(link).map_err(|e| e.to_string())?;
+    // An open monitor holds the broker's lock, shared among the ch32rv tools: without this the
+    // Link was never lent while one was open.
+    probe.set_share(true);
     let owner = format!("ch32rv flash pid {}", std::process::id());
     probe
         .open(
@@ -2922,6 +2925,66 @@ mod tests {
         assert!(!l.plans.contains_key(&2));
         assert_eq!(l.plans_to_release(3), BTreeSet::from([0x30]));
         assert!(l.plans_to_release(9).is_empty());
+    }
+
+    /// A Link is asked for as the other ch32rv tools hold the broker, sharing its lock: asked
+    /// for alone, it was refused for as long as a monitor was open.
+    #[test]
+    fn a_link_is_borrowed_beside_an_open_monitor() {
+        use std::sync::{Arc, Mutex};
+        #[derive(Default)]
+        struct Fake {
+            rx: Vec<u8>,
+            tx: Vec<u8>,
+            opens: Arc<Mutex<Vec<bool>>>,
+        }
+        impl ch32rv_oep::link::ByteStream for Fake {
+            fn write_all(&mut self, data: &[u8]) -> std::io::Result<()> {
+                self.rx.extend_from_slice(data);
+                while self.rx.len() >= 2 {
+                    let n = usize::from(u16::from_le_bytes([self.rx[0], self.rx[1]]));
+                    if self.rx.len() < 2 + n {
+                        break;
+                    }
+                    let m: Vec<u8> = self.rx.drain(..2 + n).skip(2).collect();
+                    let req = Request::decode(&m).unwrap();
+                    let ok = Resolution::Completed(registry::outcomes::SUCCESS);
+                    let answer = match req.op {
+                        oep_core::op::CONFIRM => {
+                            let mut p = b"OEP!".to_vec();
+                            p.push(registry::PROTOCOL_REVISION);
+                            p.extend_from_slice(&1024u16.to_le_bytes());
+                            p.extend_from_slice(&4096u32.to_le_bytes());
+                            p.push(1);
+                            p.extend_from_slice(&[7, 0, 0, 0]);
+                            encode_result(req.corr, ok, &p)
+                        }
+                        oep_core::op::OPEN => {
+                            let shared = opens_shared(&req.payload);
+                            self.opens.lock().unwrap().push(shared);
+                            locked(req.corr, 10_000, None)
+                        }
+                        _ => encode_result(req.corr, ok, &[0]),
+                    };
+                    self.tx.extend(ch32rv_oep::codec::length_frame(&answer));
+                }
+                Ok(())
+            }
+            fn read_timeout(&mut self, buf: &mut [u8], _: Duration) -> std::io::Result<usize> {
+                let n = buf.len().min(self.tx.len());
+                buf[..n].copy_from_slice(&self.tx[..n]);
+                self.tx.drain(..n);
+                Ok(n)
+            }
+            fn set_baud(&mut self, _: u32) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let fake = Fake::default();
+        let opens = fake.opens.clone();
+        let link = Link::new(Box::new(fake), ch32rv_oep::link::Framing::Length);
+        assert!(lend_from(link).is_err()); // this one lends to nobody
+        assert_eq!(*opens.lock().unwrap(), [true]);
     }
 
     /// A client that stops reading never blocks the broker: pushes past its backlog are

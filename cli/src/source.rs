@@ -283,7 +283,14 @@ pub(crate) fn rtt_find(
     rtt_find_tries(t, window, warnings, 10)
 }
 
-/// [`rtt_find`] with `tries` scans (100 ms apart); the core runs between and after a failed one.
+/// en: How long a target may take to publish its control block: past this, and two whole scans,
+/// it is not coming. A scan of 64 KiB takes 9 s through a WCH-Link(CH549), and ten of them held
+/// back "no control block" for 90 s. ja: control block を待つ時間。CH549 の Link では 64 KiB の走査に
+/// 9 秒かかり、10 回で 90 秒待たせていた。
+const RTT_START_WAIT: Duration = Duration::from_secs(3);
+
+/// [`rtt_find`] with up to `tries` scans (100 ms apart, two at least, no new one after
+/// [`RTT_START_WAIT`]); the core runs between and after a failed one.
 /// Each scan goes in [`RttScan`] steps, so the hart stops only briefly at a time.
 pub(crate) fn rtt_find_tries(
     t: &mut impl RttTarget,
@@ -291,7 +298,11 @@ pub(crate) fn rtt_find_tries(
     warnings: &mut Vec<Warning>,
     tries: usize,
 ) -> Result<RttChannels, OpenError> {
+    let started = std::time::Instant::now();
     for i in 0..tries {
+        if i >= 2 && started.elapsed() >= RTT_START_WAIT {
+            break;
+        }
         if i > 0 {
             std::thread::sleep(Duration::from_millis(100));
         }

@@ -100,8 +100,20 @@ fn a_debug_source_streams_the_oep_console_through_the_broker() {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let at = l.local_addr().unwrap();
     let r = wrong.cmd(&format!("OPEN {at} {pty}"));
-    assert_eq!(r["error"], true, "{r}");
-    assert!(r["message"].as_str().unwrap().contains("conflicts"), "{r}");
+    if r["error"] == true {
+        assert!(r["message"].as_str().unwrap().contains("conflicts"), "{r}");
+    } else {
+        // On a busy PC the attach can outlast the time OPEN waits for it: OPEN then answers OK,
+        // and the reason comes as data before the monitor ends.
+        let (mut sock, _) = l.accept().unwrap();
+        sock.set_read_timeout(Some(Duration::from_secs(20)))
+            .unwrap();
+        let mut said = String::new();
+        sock.read_to_string(&mut said).unwrap();
+        assert!(said.contains("still connecting"), "{r} {said}");
+        assert!(said.contains("conflicts"), "{said}");
+        assert!(!said.contains("uptime"), "{said}");
+    }
     drop(wrong);
 
     let mut m = Monitor::start();

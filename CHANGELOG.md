@@ -32,6 +32,21 @@
 - (EN) The hint of `boot hid flash` on how to enter the bootloader no longer ends with "upload from the running sketch's own port" right after saying that the sketch at that port cannot be asked. Found by [core].
 - (JA) `boot hid flash` のブートローダーの入り方の案内が、その口のスケッチには頼めないと言った直後に「動いているスケッチの port から書く」と勧めていたのを直した。[core] が見つけた。
 
+- (EN) Fix: the GDB server did not notice a GDB that was killed (or a debug session closed by force) while the program ran, and went on holding the probe: the next upload was refused until the server was stopped by hand. It now ends at once. The breakpoints such a GDB had set no longer stay in the chip, where the program stopped for good at the next one until a reset. And a GDB that just closes the connection (`disconnect`) is a normal end (exit 0; it was reported as an internal error, exit 70).
+- (JA) 修正: プログラムの実行中に GDB が落ちる(デバッグを強制的に閉じる)と、GDB サーバーがそれに気づかず probe をつかみ続け、サーバーを手で止めるまで次の書き込みが断られていた。すぐ終わるようにした。そうして居なくなった GDB の breakpoint も、chip に残さないようにした(残ると、次に通ったところでプログラムが reset まで止まったままになっていた)。GDB が接続を閉じただけ(`disconnect`)のときは正常な終わりとして扱う(exit 0。内部エラーの exit 70 になっていた)。
+
+- (EN) Fix (WCH-Link): with the IDE's monitor open on the debug console (dmdata / dmseq / sdi), `flash` and `run` were refused with exit 13 instead of borrowing the Link from the monitor (since 0.26.0), and right after a `gdb` session `dbg`, `target option`, `capabilities`, `erase` and `write` waited for `--lock-timeout` and were refused the same way. All of them now go through, and the monitor goes on printing after each.
+- (JA) 修正(WCH-Link): IDE のモニターでデバッグの console(dmdata / dmseq / sdi)を開いていると、`flash` と `run` がモニターから Link を借りられず、exit 13 で断られていた(0.26.0 から)。`gdb` の直後の `dbg`・`target option`・`capabilities`・`erase`・`write` も、`--lock-timeout` だけ待って同じように断られていた。どれも通るようにした。その後もモニターの出力は続く。
+
+- (EN) Fix (WCH-Link): the same with the monitor's default source, `auto`, which kept the Link until it was closed: every `flash`, `gdb`, `dbg` ... beside it was refused with exit 13. It now hands the Link over when another ch32rv wants it and goes on afterwards, from the first line of a newly written sketch; the UART is read all the while. When something does hold the probe, the hint says to close its monitor. Found by [core].
+- (JA) 修正(WCH-Link): モニターの既定の source `auto` でも同じことが起きていた。閉じるまで Link を離さず、開いている間の `flash`・`gdb`・`dbg` などがどれも exit 13 で断られていた。ほかの ch32rv が使いたいときは Link を渡し、終わったら続きを読む(書き込んだスケッチは最初の行から)。その間も UART は読み続ける。probe が本当に使用中のときは、hint でモニターを閉じるよう勧める。[core] が見つけた。
+
+- (EN) Fix: `write` to RAM and `erase` of other pages, over a WCH-Link, and each flash breakpoint of `gdb` on a chip without hardware breakpoints (CH32V003), left the running program with two or three of its registers (t0 - t2) overwritten; it could crash or hang once it ran on. They are put back.
+- (JA) 修正: WCH-Link での RAM への `write` とほかの page の `erase`、hardware breakpoint の無い chip(CH32V003)での `gdb` の flash breakpoint が、動いているプログラムのレジスタ(t0〜t2)を 2〜3 個壊したままにしていた。その後に走ると、落ちたり止まったりすることがあった。元に戻すようにした。
+
+- (EN) `monitor --source rtt` on a sketch without RTT says so after two scans of RAM and 3 s. It scanned ten times, which took 90 s through a WCH-Link(CH549).
+- (JA) RTT の無いスケッチでの `monitor --source rtt` は、RAM を 2 回走査し 3 秒を過ぎたら、無いと答える。10 回走査していたので、WCH-Link(CH549)では 90 秒かかっていた。
+
 - (EN) Tests: the hardware tests use oep-client-python 0.0.68 (was 0.0.59), as the virtual probe's do. Checked on a CH32L103C8T6 through an ESP32-P4 probe: identify, flash, read back, reset.
 - (JA) 試験: ハードウェアの試験も、偽の probe の試験と同じ oep-client-python 0.0.68 を使う(0.0.59 から)。ESP32-P4 の probe 越しの CH32L103C8T6 で、識別・書き込み・読み戻し・リセットを確かめた。
 

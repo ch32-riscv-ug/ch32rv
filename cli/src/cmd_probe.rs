@@ -18,9 +18,20 @@ use crate::parse;
 use crate::session::{Session, SessionError};
 
 /// A WCH device relevant to `probe` commands, with its mode derived from VID:PID.
+#[derive(Clone)]
 pub(crate) struct Entry {
     pub(crate) dev: UsbDeviceInfo,
     pub(crate) mode: ProbeMode,
+}
+
+impl Entry {
+    /// The key of this probe's [`ch32rv_usb::DeviceLock`]: its serial, or its place on the bus.
+    pub(crate) fn lock_key(&self) -> String {
+        self.dev
+            .serial()
+            .map(str::to_owned)
+            .unwrap_or_else(|| self.dev.topology())
+    }
 }
 
 pub(crate) fn wch_devices() -> Result<Vec<Entry>, UsbError> {
@@ -640,6 +651,11 @@ pub(crate) fn parse_selector(cli: &Cli, cmd: &str) -> Result<Option<Selector>, E
     Ok(Some(sel))
 }
 
+/// en: The `auto` monitor lets go of the Link when asked, so what is left is a command at work, a
+/// monitor of an older ch32rv, or `monitor --source rtt`.
+/// ja: `auto` の monitor は頼まれれば手放すので、残るのは実行中のコマンド、古い版の monitor、rtt の monitor。
+const PROBE_BUSY_HINT: &str = "another ch32rv is using this probe: close its monitor or wait for the command to finish, or raise --lock-timeout";
+
 /// en: Take the per-probe advisory lock (docs/cli.ja.md §3.7) for a direct-open command (gdb,
 /// monitor uart/sdi) - `Session::attach` locks its own path. Keyed by the probe serial, or bus
 /// topology when there is none. On timeout the exit-13 (device-busy) code is already emitted.
@@ -649,20 +665,16 @@ pub(crate) fn lock_probe(
     cmd: &str,
     entry: &Entry,
 ) -> Result<ch32rv_usb::DeviceLock, ExitCode> {
-    let key = entry
-        .dev
-        .serial()
-        .map(str::to_owned)
-        .unwrap_or_else(|| entry.dev.topology());
-    ch32rv_usb::DeviceLock::acquire(&key, Duration::from_secs(cli.lock_timeout)).map_err(|e| {
-        fail(
-            cli,
-            cmd,
-            ErrorKind::DeviceBusy,
-            e.to_string(),
-            Some("another ch32rv is using this probe; wait for it, or raise --lock-timeout"),
-        )
-    })
+    ch32rv_usb::DeviceLock::acquire(&entry.lock_key(), Duration::from_secs(cli.lock_timeout))
+        .map_err(|e| {
+            fail(
+                cli,
+                cmd,
+                ErrorKind::DeviceBusy,
+                e.to_string(),
+                Some(PROBE_BUSY_HINT),
+            )
+        })
 }
 
 pub(crate) fn fail(
@@ -873,7 +885,7 @@ pub(crate) fn session_error(cli: &Cli, cmd: &str, e: SessionError) -> ExitCode {
             cmd,
             ErrorKind::DeviceBusy,
             err.to_string(),
-            Some("another ch32rv is using this probe; wait for it, or raise --lock-timeout"),
+            Some(PROBE_BUSY_HINT),
         ),
     }
 }

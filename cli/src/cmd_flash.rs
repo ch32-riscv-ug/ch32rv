@@ -283,7 +283,15 @@ fn planned_writes(programmer: &Programmer, image: &Image) -> Vec<Segment> {
 /// any. A hart that was running runs again afterwards; a check that cannot run is skipped.
 /// ja: 書く前に、止まった前の書き込みが FLASH_CTLR に残したビットを下ろす。見つけたら warning。
 /// 走っていた hart は走らせ直す。
-pub(crate) fn clear_stale_flash_mode(session: &mut Session, warnings: &mut Vec<Warning>) {
+///
+/// `runs_on`: the program goes on from where it was (`write`, `erase`), so its x5-x7, which the
+/// check uses, are put back. A `flash` resets the chip after it and needs no such thing.
+/// ja: `runs_on` は、その後もプログラムが続きから走る場合(`write`・`erase`)。使った x5〜x7 を戻す。
+pub(crate) fn clear_stale_flash_mode(
+    session: &mut Session,
+    runs_on: bool,
+    warnings: &mut Vec<Warning>,
+) {
     // The Link's own flash work follows: leave it the program buffer it needs.
     let keep = ch32rv_flash::erase_plan::link_uses_program_buffer(session.attach.family_byte);
     let mut dm = session.dm();
@@ -293,7 +301,13 @@ pub(crate) fn clear_stale_flash_mode(session: &mut Session, warnings: &mut Vec<W
     if !was_halted && dm.halt().is_err() {
         return;
     }
-    if let Ok(stale) = dm.flash_clear_stale_mode(keep)
+    let stale = if runs_on {
+        dm.keeping_scratch(|dm| dm.flash_clear_stale_mode(keep))
+            .and_then(|r| r)
+    } else {
+        dm.flash_clear_stale_mode(keep)
+    };
+    if let Ok(stale) = stale
         && stale != 0
     {
         warnings.push(Warning {
@@ -988,7 +1002,7 @@ fn flash_once(cli: &Cli, args: &FlashArgs, addr: Option<crate::oep::OepAddr>) ->
         Ok(s) => s,
         Err(e) => return crate::cmd_probe::session_error(cli, CMD, e),
     };
-    clear_stale_flash_mode(&mut session, &mut warnings);
+    clear_stale_flash_mode(&mut session, false, &mut warnings);
     // en: Not under --replay: the recorded sessions predate this read, and a replay serves only
     // what was recorded. ja: --replay では読まない(記録はこの読み出しより前のもの)。
     if !ch32rv_usb::replay::active()
@@ -2416,7 +2430,7 @@ pub fn erase(cli: &Cli, args: &crate::args::EraseArgs) -> ExitCode {
         );
     }
     let mut warnings = Vec::new();
-    clear_stale_flash_mode(&mut session, &mut warnings);
+    clear_stale_flash_mode(&mut session, false, &mut warnings);
     if let Err(e) = session.link().erase_flash() {
         return fail(
             cli,
@@ -2600,6 +2614,8 @@ fn erase_oep(cli: &Cli, args: &crate::args::EraseArgs) -> ExitCode {
         // on CH32L103 over OEP one in many stopped with a DMI error now and then. On a CH32H417
         // whose core 0 fails it, [`OnTarget::with_flash_dm`] runs it again through core 1.
         // ja: 失敗した page erase は、止め直してやり直す(消去は何度やっても同じ)。
+        // A program in the pages kept runs on after this, with its own registers.
+        let scratch = t.with_flash_dm(|dm| dm.save_scratch()).ok();
         for i in 0..pages {
             let addr = start + i * page;
             let mut last = None;
@@ -2625,6 +2641,9 @@ fn erase_oep(cli: &Cli, args: &crate::args::EraseArgs) -> ExitCode {
                     None,
                 );
             }
+        }
+        if let Some(kept) = scratch {
+            let _ = t.with_flash_dm(|dm| dm.restore_scratch(kept));
         }
         if cli.json {
             let mut env = ResultEnvelope::success(CMD);
@@ -2656,7 +2675,7 @@ fn erase_range(cli: &Cli, args: &crate::args::EraseArgs) -> ExitCode {
         Ok(s) => s,
         Err(c) => return c,
     };
-    clear_stale_flash_mode(&mut session, &mut Vec::new());
+    clear_stale_flash_mode(&mut session, true, &mut Vec::new());
     let family = session.attach.family_byte;
     let Some(profile) = ch32rv_flash::flash_controller_profile(family) else {
         return fail(
@@ -2743,17 +2762,23 @@ fn erase_range(cli: &Cli, args: &crate::args::EraseArgs) -> ExitCode {
     }
     let mode = profile.mode;
     let mut dm = session.dm();
-    for i in 0..pages {
-        let addr = start + i * page;
-        if let Err(e) = dm.flash_page_erase(addr, mode) {
-            return fail(
-                cli,
-                CMD,
-                ErrorKind::TransferFailed,
-                format!("erasing the flash page at 0x{addr:08x} failed: {e}"),
-                e.link_hint(),
-            );
-        }
+    // A program in the pages kept runs on after this, with its own registers.
+    let erased = dm
+        .keeping_scratch(|dm| {
+            (0..pages).try_for_each(|i| {
+                let addr = start + i * page;
+                dm.flash_page_erase(addr, mode).map_err(|e| (addr, e))
+            })
+        })
+        .unwrap_or_else(|e| Err((start, e)));
+    if let Err((addr, e)) = erased {
+        return fail(
+            cli,
+            CMD,
+            ErrorKind::TransferFailed,
+            format!("erasing the flash page at 0x{addr:08x} failed: {e}"),
+            e.link_hint(),
+        );
     }
 
     drop(dm);

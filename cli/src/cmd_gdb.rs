@@ -171,10 +171,10 @@ pub(crate) fn listen(cli: &Cli, args: &GdbArgs) -> Result<Peer, ExitCode> {
     Ok(Peer::Tcp(stream))
 }
 
-/// en: Serve one GDB session on `stream` until the client leaves, then take out every flash
-/// breakpoint (so an interrupted session never leaves an `ebreak` in flash). The caller detaches.
-/// ja: `stream` で GDB の session を 1 つ、client が抜けるまで。最後に flash の breakpoint を
-/// すべて外す(途中で切れても flash に `ebreak` を残さない)。detach は呼び出し側。
+/// en: Serve one GDB session on `stream` until the client leaves, then take out every breakpoint
+/// it left (a GDB that was killed removes none). The caller detaches.
+/// ja: `stream` で GDB の session を 1 つ、client が抜けるまで。最後に、残った breakpoint を
+/// すべて外す(kill された GDB は外さない)。detach は呼び出し側。
 pub(crate) fn run_session<T: ch32rv_dmi::DtmAccess>(
     cli: &Cli,
     target: &mut Ch32Target<T>,
@@ -209,7 +209,7 @@ pub(crate) fn run_session<T: ch32rv_dmi::DtmAccess>(
         shutdown: shutdown.clone(),
     });
     let outcome = gdb.run_blocking::<Ch32EventLoop<T>>(target);
-    for page in target.restore_flash_breakpoints() {
+    for page in target.take_out_breakpoints() {
         eprintln!(
             "gdb: warning: could not restore the flash page at 0x{page:08x}; it may still hold a \
              breakpoint (an `ebreak`) - flash the image again"
@@ -233,9 +233,11 @@ pub(crate) fn run_session<T: ch32rv_dmi::DtmAccess>(
             eprintln!("gdb: shutdown (monitor shutdown)");
             ExitCode::SUCCESS
         }
-        // GDB that started us on a pipe leaves by closing it.
-        Err(e) if piped && e.is_connection_error() => {
-            eprintln!("gdb: GDB closed the pipe");
+        // GDB leaves without a word by closing its end: a pipe it started us on, `disconnect`, or
+        // a GDB that was killed.
+        Err(e) if e.is_connection_error() => {
+            let what = if piped { "pipe" } else { "connection" };
+            eprintln!("gdb: GDB closed the {what}");
             ExitCode::SUCCESS
         }
         Err(e) => fail(
@@ -330,7 +332,10 @@ impl ConnectionExt for Conn {
 }
 
 fn eof() -> std::io::Error {
-    std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "GDB closed the pipe")
+    std::io::Error::new(
+        std::io::ErrorKind::UnexpectedEof,
+        "GDB closed the connection",
+    )
 }
 
 impl Connection for GdbConn {
@@ -385,7 +390,9 @@ impl ConnectionExt for GdbConn {
                 s.set_nonblocking(true)?;
                 let mut b = [0u8; 1];
                 let r = match TcpStream::peek(s, &mut b) {
-                    Ok(0) => Ok(None),
+                    // Closed. While the target runs only this peek looks at the socket: taken for
+                    // "no data yet", a killed GDB left this server holding the probe for good.
+                    Ok(0) => Err(eof()),
                     Ok(_) => Ok(Some(b[0])),
                     Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
                     Err(e) => Err(e),
@@ -464,5 +471,37 @@ impl<T: ch32rv_dmi::DtmAccess> BlockingEventLoop for Ch32EventLoop<T> {
         Ok(Some(SingleThreadStopReason::Signal(
             gdbstub::common::Signal::SIGINT,
         )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    /// While the target runs only `peek` looks at the socket, so it must tell a GDB that has
+    /// gone from one that has nothing to say.
+    #[test]
+    fn a_peek_tells_a_closed_connection_from_a_quiet_one() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut gdb = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let mut conn = GdbConn::Tcp(listener.accept().unwrap().0);
+        let settle = |conn: &mut GdbConn| {
+            for _ in 0..200 {
+                match conn.peek() {
+                    Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+                    r => return r,
+                }
+            }
+            Ok(None)
+        };
+        assert_eq!(conn.peek().unwrap(), None);
+        Write::write_all(&mut gdb, &[3]).unwrap();
+        assert_eq!(settle(&mut conn).unwrap(), Some(3));
+        assert_eq!(ConnectionExt::read(&mut conn).unwrap(), 3);
+        assert_eq!(conn.peek().unwrap(), None);
+        drop(gdb);
+        let gone = settle(&mut conn).unwrap_err();
+        assert_eq!(gone.kind(), std::io::ErrorKind::UnexpectedEof);
     }
 }

@@ -301,34 +301,46 @@ impl<T: DtmAccess> Ch32Target<T> {
         self.flash_page_size.is_some()
     }
 
-    /// en: Restore every managed flash page to its pristine content (removing any `ebreak` still
-    /// patched in). Call before detaching so an interrupted session never leaves a breakpoint
-    /// baked into flash. The session can end with the hart running (GDB gone mid-`continue`, a
-    /// fatal error), and the page rewrite needs it halted, so it is halted for the rewrite and
-    /// resumed after. Returns the pages it could not restore (they may still hold an `ebreak`).
-    /// ja: 管理中の flash page をすべて pristine に戻す(残った `ebreak` を消す)。detach 前に呼ぶ。
-    /// session は hart が走ったまま終わることがあり(continue 中に GDB が消えた、致命的な error)、
-    /// page の書き直しには止まった hart が要るので、止めて書き直し、走らせ直す。戻せなかった page を返す
-    /// (`ebreak` が残っているかもしれない)。
-    pub fn restore_flash_breakpoints(&mut self) -> Vec<u32> {
-        let Some(page) = self.flash_page_size else {
-            return Vec::new();
-        };
+    /// en: Take out every breakpoint still set: clear the hardware triggers, put RAM back, and
+    /// restore every managed flash page to its pristine content. GDB removes its breakpoints
+    /// before it detaches; one that was killed or that just closed the connection does not, and a
+    /// breakpoint left behind stops the program for good at its next pass (nobody is there to
+    /// resume it) - one in flash even after a reset. The session can end with the hart running
+    /// (GDB gone mid-`continue`, a fatal error), and all of this needs it halted, so it is halted
+    /// and resumed after. Returns the flash pages it could not restore (they may still hold an
+    /// `ebreak`).
+    /// ja: 残っている breakpoint をすべて外す: hardware trigger を消し、RAM を戻し、管理中の flash page を
+    /// pristine に戻す。GDB は detach の前に自分で外すが、kill された GDB や接続を閉じただけの GDB は
+    /// 外さない。残すと、次に通ったところでプログラムが止まったままになる(走らせる相手が居ない)。flash のものは
+    /// reset の後も残る。session は hart が走ったまま終わることがあり(continue 中に GDB が消えた、
+    /// 致命的な error)、外すには止まった hart が要るので、止めて外し、走らせ直す。戻せなかった flash page を
+    /// 返す(`ebreak` が残っているかもしれない)。
+    pub fn take_out_breakpoints(&mut self) -> Vec<u32> {
         self.flash_bps.clear();
-        if self.flash_pages.is_empty() {
+        let hw = std::mem::take(&mut self.hw_breakpoints);
+        let ram = std::mem::take(&mut self.breakpoints);
+        if hw.is_empty() && ram.is_empty() && self.flash_pages.is_empty() {
             return Vec::new();
         }
-        let running = !self.dm().is_halted().unwrap_or(true);
+        let running = !self.is_halted().unwrap_or(true);
         if running && self.halt().is_err() {
             let left = self.flash_pages.iter().map(|p| p.page_addr).collect();
             self.flash_pages.clear();
             return left;
         }
-        let addrs: Vec<u32> = self.flash_pages.iter().map(|p| p.page_addr).collect();
+        for bp in hw {
+            let _ = self.dm().clear_hw_breakpoint(bp.slot);
+        }
+        for bp in ram {
+            let _ = self.dm().write_mem(bp.addr, &bp.original);
+        }
         let mut left = Vec::new();
-        for page_addr in addrs {
-            if self.reprogram_flash_page(page, page_addr).is_err() {
-                left.push(page_addr);
+        if let Some(page) = self.flash_page_size {
+            let addrs: Vec<u32> = self.flash_pages.iter().map(|p| p.page_addr).collect();
+            for page_addr in addrs {
+                if self.reprogram_flash_page(page, page_addr).is_err() {
+                    left.push(page_addr);
+                }
             }
         }
         self.flash_pages.clear();
@@ -390,11 +402,11 @@ impl<T: DtmAccess> Ch32Target<T> {
         }
         let phys = Self::flash_phys(page_addr);
         let mode = self.flash_prog_mode;
-        {
-            let mut dm = self.dm();
+        // The program being debugged runs on after this: its registers stay its own.
+        self.dm().keeping_scratch(|dm| {
             dm.flash_page_erase(phys, mode)?;
-            dm.flash_program_page(phys, &desired, mode)?;
-        }
+            dm.flash_program_page(phys, &desired, mode)
+        })??;
         self.flash_pages[idx].current = desired;
         Ok(true)
     }
@@ -861,5 +873,106 @@ impl<T: DtmAccess> SwBreakpoint for Ch32Target<T> {
         }
         // Or by a flash software breakpoint (page rewrite).
         self.remove_flash_breakpoint(addr)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    /// A hart with four triggers behind a debug module: halt / resume, and CSRs over abstract
+    /// commands, which fail while it runs.
+    #[derive(Default)]
+    struct Core {
+        running: bool,
+        data: [u32; 2],
+        cmderr: u32,
+        tselect: u32,
+        tdata: [[u32; 2]; 4],
+    }
+
+    impl Core {
+        fn csr(&mut self, n: u32) -> Option<&mut u32> {
+            let slot = self.tselect as usize;
+            match n {
+                0x7a0 => Some(&mut self.tselect),
+                0x7a1 => Some(&mut self.tdata[slot][0]),
+                0x7a2 => Some(&mut self.tdata[slot][1]),
+                _ => None,
+            }
+        }
+    }
+
+    impl DtmAccess for Core {
+        fn hart_count(&self) -> Option<u32> {
+            Some(1)
+        }
+        fn dmi_read(&mut self, addr: u8) -> Result<u32, DmiError> {
+            Ok(match addr {
+                0x04 | 0x05 => self.data[usize::from(addr - 4)],
+                0x11 if self.running => 0x0003_0c00,
+                0x11 => 0x0000_0300,
+                0x16 => self.cmderr << 8,
+                _ => 0,
+            })
+        }
+        fn dmi_write(&mut self, addr: u8, value: u32) -> Result<(), DmiError> {
+            match addr {
+                0x04 | 0x05 => self.data[usize::from(addr - 4)] = value,
+                0x10 if value & (1 << 31) != 0 => self.running = false,
+                0x10 if value & (1 << 30) != 0 => self.running = true,
+                0x16 => self.cmderr &= !(value >> 8),
+                0x17 if self.running => self.cmderr = 4,
+                0x17 => {
+                    let (n, write, v) = (value & 0xffff, value & (1 << 16) != 0, self.data[0]);
+                    let got = match self.csr(n) {
+                        // tselect takes only a slot that exists.
+                        Some(_) if write && n == 0x7a0 && v > 3 => return Ok(()),
+                        Some(r) if write => {
+                            *r = v;
+                            return Ok(());
+                        }
+                        // A trigger that is off still says what it is (mcontrol).
+                        Some(r) if n == 0x7a1 => *r | 0x2000_0000,
+                        Some(r) => *r,
+                        None => 0,
+                    };
+                    if !write {
+                        self.data[0] = got;
+                    }
+                }
+                _ => {}
+            }
+            Ok(())
+        }
+        fn dmi_nop(&mut self) -> Result<(), DmiError> {
+            Ok(())
+        }
+    }
+
+    /// GDB gone without removing its breakpoints (killed), with the program
+    /// stopped or running: no trigger stays set, and the program is left as it was.
+    #[test]
+    fn a_vanished_gdb_leaves_no_hardware_breakpoint() {
+        for running in [false, true] {
+            let mut core = Core::default();
+            let mut t = Ch32Target::new(&mut core, None).unwrap();
+            assert_eq!(t.hw_trigger_count(), 4);
+            for addr in [0x100, 0x200] {
+                assert!(t.add_hw_breakpoint(addr, 2).unwrap_or(false));
+            }
+            assert_eq!(t.dtm.tdata[1], [0x2800_105c, 0x200]);
+            if running {
+                t.resume(None).unwrap();
+            }
+            assert_eq!(t.dtm.running, running);
+            assert!(t.take_out_breakpoints().is_empty());
+            assert!(t.hw_breakpoints.is_empty());
+            for slot in t.dtm.tdata {
+                assert_eq!(slot[0], 0);
+            }
+            assert_eq!(t.dtm.running, running);
+        }
     }
 }

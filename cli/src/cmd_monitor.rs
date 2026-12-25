@@ -363,6 +363,8 @@ fn run_uart(cli: &Cli, args: &MonitorArgs) -> ExitCode {
     };
     // No probe lock: the UART bridge is the CDC, not the debug interface, and the tty is opened
     // exclusively; a flash or gdb on the same probe may run meanwhile (docs/cli.ja.md §3.7).
+    // Nor is the Link asked for any longer (`flash --monitor uart` did, for its write).
+    crate::oep::link_no_longer_asked();
     let port = match resolve_port(cli, CMD, &entry, &args.port) {
         Ok(p) => p,
         Err(c) => return c,

@@ -244,7 +244,10 @@ fn borrow_link(
                 return Ok(None);
             };
             match broker::lend(t) {
-                Ok(l) => Ok(Some((hold, l))),
+                Ok(l) => {
+                    oep::link_borrowed();
+                    Ok(Some((hold, l)))
+                }
                 Err(e) if e.other_version => Err(oep::broker_fail(cli, cmd, e)),
                 Err(_) => Ok(None),
             }

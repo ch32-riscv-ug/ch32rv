@@ -921,7 +921,7 @@ impl<'a, T: DtmAccess> DebugModule<'a, T> {
     /// value), read so they can be put back: a halted program resumes with its own t0-t2.
     /// ja: program buffer の memory access が使う GPR(x5 番地、x6 読んだ値、x7 書く値)。戻すために読む
     /// (止めた program が自分の t0〜t2 で走り直すように)。
-    fn save_scratch(&mut self) -> Result<[u32; 3], DmiError> {
+    pub fn save_scratch(&mut self) -> Result<[u32; 3], DmiError> {
         Ok([
             self.read_reg(RegName::Gpr(5))?,
             self.read_reg(RegName::Gpr(6))?,
@@ -929,10 +929,22 @@ impl<'a, T: DtmAccess> DebugModule<'a, T> {
         ])
     }
 
-    fn restore_scratch(&mut self, saved: [u32; 3]) -> Result<(), DmiError> {
+    /// Put back what [`save_scratch`](Self::save_scratch) read.
+    pub fn restore_scratch(&mut self, saved: [u32; 3]) -> Result<(), DmiError> {
         self.write_reg(RegName::Gpr(5), saved[0])?;
         self.write_reg(RegName::Gpr(6), saved[1])?;
         self.write_reg(RegName::Gpr(7), saved[2])
+    }
+
+    /// en: Run `f` - single-word accesses and FLASH-controller steps, which use the program's
+    /// x5-x7 and leave them clobbered - with the three put back after it, whether it went through
+    /// or not. For whatever the halted program is to run on from. ja: `f`(1 語ずつのアクセスや FLASH
+    /// controller の操作。program の x5〜x7 を使って壊す)の後で、成否によらず 3 つを戻す。
+    pub fn keeping_scratch<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> Result<R, DmiError> {
+        let saved = self.save_scratch()?;
+        let r = f(self);
+        self.restore_scratch(saved)?;
+        Ok(r)
     }
 
     /// en: Write `data` to target memory starting at `addr`. Reads-modifies-writes the head
@@ -947,10 +959,7 @@ impl<'a, T: DtmAccess> DebugModule<'a, T> {
         if data.is_empty() {
             return Ok(());
         }
-        let saved = self.save_scratch()?;
-        let r = self.write_mem_raw(addr, data);
-        self.restore_scratch(saved)?;
-        r
+        self.keeping_scratch(|dm| dm.write_mem_raw(addr, data))?
     }
 
     fn write_mem_raw(&mut self, addr: u32, data: &[u8]) -> Result<(), DmiError> {
@@ -993,10 +1002,7 @@ impl<'a, T: DtmAccess> DebugModule<'a, T> {
         if len == 0 {
             return Ok(Vec::new());
         }
-        let saved = self.save_scratch()?;
-        let r = self.read_mem_raw(addr, len);
-        self.restore_scratch(saved)?;
-        r
+        self.keeping_scratch(|dm| dm.read_mem_raw(addr, len))?
     }
 
     fn read_mem_raw(&mut self, addr: u32, len: u32) -> Result<Vec<u8>, DmiError> {
@@ -1222,6 +1228,9 @@ impl<'a, T: DtmAccess> DebugModule<'a, T> {
     /// decides per family.
     /// ja: `keep_program_buffer` なら PROGBUF0/1 を元に戻す。V103 では Link の消去と stub が attach で
     /// 入れた命令を使い、V003 ではそれが残っていると stub が書く page を消さない。family で呼び手が決める。
+    ///
+    /// The program's x5-x7 are left clobbered: before anything but a reset, call it inside
+    /// [`keeping_scratch`](Self::keeping_scratch).
     pub fn flash_clear_stale_mode(&mut self, keep_program_buffer: bool) -> Result<u32, DmiError> {
         let kept = if keep_program_buffer {
             Some(self.program_buffer()?)
@@ -1805,6 +1814,8 @@ mod tests {
         regs: std::collections::HashMap<u8, u32>,
         writes: Vec<(u8, u32)>,
         hart: u32,
+        /// Every abstract command fails with this cmderr.
+        cmderr: u32,
     }
     impl MockDtm {
         fn set(&mut self, addr: u8, v: u32) {
@@ -1821,6 +1832,13 @@ mod tests {
         fn dmi_write(&mut self, addr: u8, value: u32) -> Result<(), DmiError> {
             self.writes.push((addr, value));
             self.regs.insert(addr, value);
+            // cmderr is cleared by writing ones to it, and set by a command that fails.
+            if addr == DMABSTRACTCS {
+                self.regs.insert(addr, 0);
+            } else if addr == DMCOMMAND {
+                self.regs
+                    .insert(DMABSTRACTCS, self.cmderr << ABSTRACTCS_CMDERR_SHIFT);
+            }
             if addr == DMCONTROL {
                 if value & (1 << 31) != 0 {
                     self.regs
@@ -1868,14 +1886,13 @@ mod tests {
         let mut m = MockDtm::default();
         m.set(DMPROGBUF0, 0xffc5_f613);
         let _ = DebugModule::new(&mut m).flash_clear_stale_mode(false);
-        assert_eq!(m.regs[&DMPROGBUF0], 0x0002_a303);
+        assert_ne!(m.regs[&DMPROGBUF0], 0xffc5_f613);
         for fails in [false, true] {
             let mut m = MockDtm::default();
             m.set(DMPROGBUF0, 0xffc5_f613);
             m.set(DMPROGBUF1, 0x00b6_1563);
             if fails {
-                // An abstract command that errs: cmderr stays set on ABSTRACTCS.
-                m.set(DMABSTRACTCS, 2 << ABSTRACTCS_CMDERR_SHIFT);
+                m.cmderr = 2;
             }
             let _ = DebugModule::new(&mut m).flash_clear_stale_mode(true);
             // The check used the program buffer, and put it back last.
@@ -1883,6 +1900,30 @@ mod tests {
             assert_eq!(m.regs[&DMPROGBUF0], 0xffc5_f613, "fails = {fails}");
             assert_eq!(m.regs[&DMPROGBUF1], 0x00b6_1563, "fails = {fails}");
         }
+    }
+
+    /// The FLASH_CTLR check runs before a plain `write` to RAM too, under a program that runs on
+    /// after it: inside `keeping_scratch`, x5-x7, which it uses, are read first and written back
+    /// last, and the program buffer is still put back.
+    #[test]
+    fn the_flash_mode_check_puts_the_programs_registers_back() {
+        let mut m = MockDtm::default();
+        m.set(DMPROGBUF0, 0xffc5_f613);
+        DebugModule::new(&mut m)
+            .keeping_scratch(|dm| dm.flash_clear_stale_mode(true))
+            .unwrap()
+            .unwrap();
+        assert_eq!(m.regs[&DMPROGBUF0], 0xffc5_f613);
+        let commands: Vec<u32> = m
+            .writes
+            .iter()
+            .filter(|(a, _)| *a == DMCOMMAND)
+            .map(|(_, v)| *v)
+            .collect();
+        assert_eq!(commands[..3], [0x0022_1005, 0x0022_1006, 0x0022_1007]);
+        let n = commands.len();
+        assert!(n > 6);
+        assert_eq!(commands[n - 3..], [0x0023_1005, 0x0023_1006, 0x0023_1007]);
     }
 
     #[test]

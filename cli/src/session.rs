@@ -180,12 +180,8 @@ impl Session {
         // the same probe serialize instead of colliding (docs/cli.ja.md §3.7). Key by serial, or
         // by bus topology when the probe reports no serial. Held for the whole session.
         // ja: open 前に probe 単位の advisory lock を取り、同一 probe への並行アクセスを直列化する。
-        let lock_key = entry
-            .dev
-            .serial()
-            .map(str::to_owned)
-            .unwrap_or_else(|| entry.dev.topology());
-        let lock = DeviceLock::acquire(&lock_key, lock_timeout).map_err(SessionError::Busy)?;
+        let lock =
+            DeviceLock::acquire(&entry.lock_key(), lock_timeout).map_err(SessionError::Busy)?;
 
         let db = match db_overlay {
             Some(path) => ch32rv_target::Db::with_overlay(path).map_err(SessionError::DbOverlay)?,

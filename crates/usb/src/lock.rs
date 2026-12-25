@@ -19,6 +19,16 @@ pub struct DeviceLock {
     _file: Option<File>,
 }
 
+/// en: A standing request for a probe another process holds, for one that can let go of it for a
+/// while (the `auto` monitor): a shared `flock` on `<key>.want`, kept as long as the probe is
+/// needed and gone with the process. See [`DeviceLock::wanted`].
+/// ja: ほかのプロセスが持つ probe を使いたいという印(`<key>.want` の共有 flock)。しばらく手放せる
+/// 持ち手(`auto` の monitor)が見る。必要な間だけ持ち、プロセスが終われば消える。
+#[derive(Debug)]
+pub struct Want {
+    _file: File,
+}
+
 /// Why a lock could not be taken.
 #[derive(Debug, thiserror::Error)]
 pub enum LockError {
@@ -46,7 +56,57 @@ impl DeviceLock {
             return Ok(DeviceLock { _file: None });
         }
         let dir = create_runtime_dir()?;
-        Self::acquire_path(&dir.join(format!("{}.lock", sanitize(key))), timeout)
+        let path = dir.join(format!("{}.lock", sanitize(key)));
+        match Self::acquire_path(&path, Duration::ZERO) {
+            Err(LockError::Timeout(_)) if !timeout.is_zero() => {}
+            r => return r,
+        }
+        // Held by someone: ask for it while waiting.
+        let _want = Self::want(key);
+        Self::acquire_path(&path, timeout)
+    }
+
+    /// en: Ask whoever holds `key` to let go of it, for as long as the returned guard lives (None
+    /// under replay, or when the file cannot be opened: then nobody is asked).
+    /// ja: `key` の持ち手に、手放すよう頼む(返した guard が生きている間)。
+    pub fn want(key: &str) -> Option<Want> {
+        if crate::replay::active() {
+            return None;
+        }
+        let file = open_lock_file(&want_path(&create_runtime_dir().ok()?, key)).ok()?;
+        // `wanted` holds it exclusively for a moment when it looks.
+        for _ in 0..20 {
+            match fs4::FileExt::try_lock_shared(&file) {
+                Ok(()) => return Some(Want { _file: file }),
+                Err(fs4::TryLockError::WouldBlock) => {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                Err(fs4::TryLockError::Error(_)) => return None,
+            }
+        }
+        None
+    }
+
+    /// Whether someone asks for `key` now ([`Self::want`]; this process's own request counts too).
+    pub fn wanted(key: &str) -> bool {
+        if crate::replay::active() {
+            return false;
+        }
+        let Ok(file) = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(want_path(&runtime_dir(), key))
+        else {
+            return false;
+        };
+        // Another process looking at the same moment holds it exclusively too, but not for long.
+        [0, 2, 4, 8].iter().all(|&ms| {
+            std::thread::sleep(Duration::from_millis(ms));
+            matches!(
+                fs4::FileExt::try_lock(&file),
+                Err(fs4::TryLockError::WouldBlock)
+            )
+        })
     }
 
     /// en: Take the exclusive lock on the file at `path` (created when missing, never removed),
@@ -57,14 +117,7 @@ impl DeviceLock {
         if crate::replay::active() {
             return Ok(DeviceLock { _file: None });
         }
-        let mut o = OpenOptions::new();
-        o.create(true).read(true).write(true).truncate(false);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            o.mode(0o600);
-        }
-        let file = o.open(path)?;
+        let file = open_lock_file(path)?;
 
         let deadline = Instant::now() + timeout;
         loop {
@@ -85,6 +138,22 @@ impl DeviceLock {
             std::thread::sleep(Duration::from_millis(100));
         }
     }
+}
+
+fn want_path(dir: &Path, key: &str) -> PathBuf {
+    dir.join(format!("{}.want", sanitize(key)))
+}
+
+/// The file at `path` to lock, created (this user's only) when missing.
+fn open_lock_file(path: &Path) -> std::io::Result<File> {
+    let mut o = OpenOptions::new();
+    o.create(true).read(true).write(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.mode(0o600);
+    }
+    o.open(path)
 }
 
 /// en: The per-user runtime directory ch32rv keeps its lock files and the broker's files in
@@ -393,5 +462,60 @@ mod tests {
         drop(held);
         // Once released, it can be taken again.
         assert!(DeviceLock::acquire(&key, Duration::from_millis(200)).is_ok());
+    }
+
+    /// A holder that looks sees a waiting `acquire` (not one that only tries), lets go, and the
+    /// waiter has the lock at once; a standing `want` is seen until it is dropped.
+    #[test]
+    fn a_holder_sees_that_someone_waits_and_lets_go() {
+        let key = format!("ch32rv-test-want-{}", std::process::id());
+        let held = DeviceLock::acquire(&key, Duration::ZERO).unwrap();
+        assert!(!DeviceLock::wanted(&key));
+        assert!(DeviceLock::acquire(&key, Duration::ZERO).is_err());
+        assert!(!DeviceLock::wanted(&key));
+        let waiter = {
+            let key = key.clone();
+            std::thread::spawn(move || DeviceLock::acquire(&key, Duration::from_secs(20)))
+        };
+        let start = Instant::now();
+        while !DeviceLock::wanted(&key) {
+            assert!(start.elapsed() < Duration::from_secs(10), "never asked");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        drop(held);
+        let got = waiter.join().unwrap().unwrap();
+        // It has what it asked for.
+        assert!(!DeviceLock::wanted(&key));
+        drop(got);
+        let (a, b) = (DeviceLock::want(&key), DeviceLock::want(&key));
+        assert!(a.is_some() && b.is_some());
+        drop(a);
+        assert!(DeviceLock::wanted(&key));
+        drop(b);
+        assert!(!DeviceLock::wanted(&key));
+    }
+
+    /// Two holders looking at once do not take each other's look for a request (but for the odd
+    /// one, when a busy PC stops a process right in its look).
+    #[test]
+    fn looking_is_no_request() {
+        let key = format!("ch32rv-test-look-{}", std::process::id());
+        drop(DeviceLock::want(&key));
+        let end = Instant::now() + Duration::from_millis(500);
+        let look = |key: String| {
+            std::thread::spawn(move || {
+                let (mut looks, mut seen) = (0, 0);
+                while Instant::now() < end {
+                    looks += 1;
+                    seen += u32::from(DeviceLock::wanted(&key));
+                    std::thread::sleep(Duration::from_micros(300));
+                }
+                (looks, seen)
+            })
+        };
+        let (a, b) = (look(key.clone()), look(key.clone()));
+        for (looks, seen) in [a.join().unwrap(), b.join().unwrap()] {
+            assert!(seen * 20 <= looks, "{seen} of {looks}");
+        }
     }
 }

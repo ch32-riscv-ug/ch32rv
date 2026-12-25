@@ -743,18 +743,72 @@ pub(crate) fn apply_timeout(link: &mut ch32rv_oep::link::Link) {
     }
 }
 
+/// Whether this process has borrowed the WCH-Link from its broker for the command it runs.
+static LINK_BORROWED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// en: The Link is borrowed for the rest of the command (`main`): it opens the Link itself.
+/// ja: Link を借りた(`main`)。コマンドの終わりまで、Link は自分で直接開く。
+pub(crate) fn link_borrowed() {
+    LINK_BORROWED.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// en: The WCH-Link `--probe` names, when its broker is running (a monitor or another client holds
 /// the Link through it): the command then goes through the broker too, since the broker holds the
 /// Link. Otherwise None, and the command opens the Link directly as always.
 /// ja: `--probe` の WCH-Link のブローカーが動いていれば(monitor などが Link をブローカー経由で持って
 /// いる)、コマンドもブローカーを通す(Link はブローカーが持っている)。動いていなければ None で、今まで
 /// どおり直接開く。
+///
+/// Also None once this command has borrowed the Link ([`link_borrowed`]): the broker has let go of
+/// it, and going through the broker would wait for the target hold this command already has.
+/// このコマンドが Link を借りた後も None: ブローカーは手放しているし、通すと自分の持つ hold を自分で待つ。
 pub(crate) fn running_wch_broker(cli: &Cli, cmd: &str) -> Option<OepAddr> {
+    if LINK_BORROWED.load(std::sync::atomic::Ordering::Relaxed) {
+        return None;
+    }
     let sel = crate::cmd_probe::parse_selector(cli, cmd).ok()?;
     let entries = crate::cmd_probe::wch_devices().ok()?;
     let i = ch32rv_usb::resolve(sel.as_ref(), entries.iter().map(|e| &e.dev)).ok()?;
     let t = crate::broker::BrokerTarget::wch(&entries[i]);
-    crate::broker::broker_runs(&t).then_some(OepAddr::Wch(t))
+    if crate::broker::broker_runs(&t) {
+        return Some(OepAddr::Wch(t));
+    }
+    // `monitor --source uart` (the default) uses the Link's CDC only.
+    let cdc_only = matches!(
+        &cli.command,
+        crate::args::Command::Monitor(m) if m.cmd.is_none()
+            && matches!(m.source, None | Some(ch32rv_contract::policy::MonitorSource::Uart))
+    );
+    if !cdc_only {
+        ask_for_link(&entries[i]);
+    }
+    None
+}
+
+/// The request [`ask_for_link`] keeps up.
+static LINK_ASKED: std::sync::Mutex<Option<ch32rv_usb::Want>> = std::sync::Mutex::new(None);
+
+/// en: This command opens the WCH-Link itself: an `auto` monitor on it lets go of it, and stays
+/// away until the command ends (or [`link_no_longer_asked`]). Waits a moment for that, since some
+/// commands open the Link without waiting for its lock (`probe info`, `recover`).
+/// ja: このコマンドは WCH-Link を自分で開く。`auto` の monitor に手放してもらい、コマンドが終わるまで
+/// 戻らないでもらう。lock を待たずに開くコマンドのために、手放すのを少し待つ。
+fn ask_for_link(entry: &crate::cmd_probe::Entry) {
+    let key = entry.lock_key();
+    let Some(want) = ch32rv_usb::DeviceLock::want(&key) else {
+        return;
+    };
+    if let Ok(mut g) = LINK_ASKED.lock() {
+        *g = Some(want);
+    }
+    let _ = ch32rv_usb::DeviceLock::acquire(&key, lock_wait().min(Duration::from_millis(1500)));
+}
+
+/// An `auto` monitor starts in this process: it would see the command's own request.
+pub(crate) fn link_no_longer_asked() {
+    if let Ok(mut g) = LINK_ASKED.lock() {
+        *g = None;
+    }
 }
 
 fn oep_fail(cli: &Cli, cmd: &str, e: OepError) -> ExitCode {

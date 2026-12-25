@@ -28,7 +28,7 @@ use ch32rv_dmi::MailboxShape;
 use serialport::SerialPort;
 
 use crate::cmd_probe::Entry;
-use crate::session::Session;
+use crate::session::{Session, SessionError};
 use crate::source::DmiSource;
 
 /// en: How long a word that fits both dmseq and dmdata may stay before it is taken as dmseq (a
@@ -113,7 +113,14 @@ enum Kind {
 }
 
 struct Wch {
-    session: Session,
+    entry: Entry,
+    speed: ch32rv_wchlink::Speed,
+    chip: Option<String>,
+    /// None while another ch32rv has the Link ([`Wch::hold_link`]).
+    session: Option<Session>,
+    /// When the Link was last looked at for another's request, or for its return.
+    looked: Instant,
+    away: Away,
     /// The mailbox console once its framing is known.
     mail: Option<DmiSource>,
     /// The framing being told apart while none is known.
@@ -124,6 +131,38 @@ struct Wch {
     reset_checked: Instant,
     /// `allresumeack` was set by our resume request, so its falling means a reset.
     armed: bool,
+}
+
+/// The time without the Link.
+#[derive(Default)]
+struct Away {
+    since: Option<Instant>,
+    /// The user has been told.
+    said: bool,
+    /// Since when the Link, free again, could not be attached through.
+    failing: Option<Instant>,
+}
+
+/// How often the monitor looks whether another ch32rv asks for the Link, or has let go of it.
+const LINK_CHECK: Duration = Duration::from_millis(50);
+/// An upload is over by then: a longer pause of the console is said.
+const SAY_AWAY_AFTER: Duration = Duration::from_secs(4);
+/// How long the attach after another's use may fail (the target restarting, the Link coming back).
+const ATTACH_AGAIN_WITHIN: Duration = Duration::from_secs(10);
+
+/// Why the debug paths are not open.
+enum NotOpen {
+    /// Another ch32rv has the Link.
+    Busy(String),
+    Failed(String),
+}
+
+impl NotOpen {
+    fn why(self) -> String {
+        match self {
+            NotOpen::Busy(m) | NotOpen::Failed(m) => m,
+        }
+    }
 }
 
 /// DMSTATUS `allresumeack`.
@@ -357,75 +396,26 @@ impl Auto {
             }
             let _ = p.clear(serialport::ClearBuffer::Input);
         }
+        crate::oep::link_no_longer_asked();
         let mut warnings = Vec::new();
-        let mut session = Session::attach(
+        let (session, armed) = attach_wch(
             entry,
             speed,
-            Duration::from_millis(1000),
             lock_timeout,
             chip,
-            None,
+            port.as_mut(),
             &mut warnings,
         )
-        .map_err(|e| e.with_fix())?;
-        // en: A word attach left in DATA0 would keep an SDI_Printf target waiting and make a dmdata
-        // target read input nobody typed; 0 is silence to all three framings. A frame the running
-        // sketch has posted is left for the reader: cleared, a dmseq frame came out again with a
-        // piece of the line before it ("gap gap 1 ...", CH32V307, 2026-12-01).
-        // ja: attach が DATA0 に残した語は消す(0 はどの framing にも無音)。走っているスケッチが置いた
-        // フレームは読み手に残す(消すと dmseq で前の行のかけらが付いた)。
-        let (d0, d1) = session
-            .dm()
-            .mailbox_words()
-            .map_err(|e| format!("reading the target's debug mailbox failed: {e}"))?;
-        if matches!(
-            ch32rv_dmi::mailbox_shape(d0, d1),
-            ch32rv_dmi::MailboxShape::Other
-        ) {
-            session
-                .dm()
-                .dmdata_clear()
-                .map_err(|e| format!("reading the target's debug mailbox failed: {e}"))?;
-        }
-        // en: Reset only when the attach overwrote a register the running sketch cannot survive
-        // (CH32V103 s1, CH32V205 / M030 s0, CH32H417 a0): opening a monitor should not restart the
-        // sketch (it did, on every open, measured on a CH32V307: its millis() started from 0).
-        // The clock the attach may have reprogrammed is put back by ArduinoCore-CH32RV itself,
-        // within a millisecond (its SysTick handler re-runs SystemInit when the clock is not its
-        // own). What the UART had before a reset is not the restarted sketch's (cleared before
-        // it: after it, the sketch's first byte may already be in).
-        // ja: attach が走っているスケッチの耐えられないレジスタを上書きしたときだけ reset する
-        // (V103 の s1、V205 / M030 の s0、H417 の a0)。モニタを開いただけでスケッチを再起動しない
-        // (以前は毎回 reset し、V307 で millis() が 0 から始まった)。attach が変えたかもしれない
-        // クロックは、ArduinoCore-CH32RV が自分で 1 ms 以内に戻す(SysTick の割り込みが SystemInit を
-        // やり直す)。
-        let must_reset = warnings.iter().any(|w| {
-            matches!(
-                w.code.as_str(),
-                "attach-corrupts-register" | "attach-may-corrupt-register"
-            )
-        });
-        if must_reset {
-            if let Some(p) = port.as_mut() {
-                let _ = p.clear(serialport::ClearBuffer::Input);
-            }
-            crate::cmd_flash::soft_reset_and_run(&mut session)?;
-        }
-        follow_running_hart(&mut session);
-        let armed = arm_restart_watch(&mut session);
-        // The attach's own warnings (re-clocking, corrupted registers) no longer apply.
-        warnings.retain(|w| {
-            !matches!(
-                w.code.as_str(),
-                "attach-reclocks-target"
-                    | "attach-corrupts-register"
-                    | "attach-may-corrupt-register"
-            )
-        });
+        .map_err(NotOpen::why)?;
         let now = Instant::now();
         let mut a = Auto::new(
             Kind::Wch(Box::new(Wch {
-                session,
+                entry: entry.clone(),
+                speed,
+                chip: chip.map(str::to_owned),
+                session: Some(session),
+                looked: now,
+                away: Away::default(),
                 mail: None,
                 vote: Vote::default(),
                 restarts: 0,
@@ -607,7 +597,17 @@ impl Auto {
         let round = Instant::now();
         let got = match &mut self.kind {
             Kind::Uart => Got::default(),
-            Kind::Wch(w) => w.poll(&mut self.q_mail)?,
+            Kind::Wch(w) => match w.poll(&mut self.q_mail) {
+                // The Link did not come back after another's use: the UART still reads.
+                Err(why) if w.session.is_none() && self.uart.is_some() => {
+                    self.kind = Kind::Uart;
+                    self.notes.extend(note(&format!(
+                        "warning: reading the UART only from here; the debug paths did not open again: {why}"
+                    )));
+                    Got::default()
+                }
+                r => r?,
+            },
             Kind::Oep(o) => o.poll(&mut self.q_uart, &mut self.q_mail)?,
         };
         // en: A long round (a slow transfer) is time in which no path could grow its line: it
@@ -716,19 +716,177 @@ fn follow_running_hart(session: &mut Session) {
     }
 }
 
+/// en: Attach for the `auto` monitor: empty the mailbox of what is no frame, reset only on the
+/// families whose attach overwrites a register (`port`: the CDC, emptied before that reset), and
+/// watch for restarts. The session, and whether `allresumeack` was set for the watch.
+/// ja: `auto` の monitor のための attach。フレームでない語を消し、レジスタを壊す系列だけ reset し、
+/// 再起動を見張る。
+fn attach_wch(
+    entry: &Entry,
+    speed: ch32rv_wchlink::Speed,
+    lock_timeout: Duration,
+    chip: Option<&str>,
+    port: Option<&mut Box<dyn SerialPort>>,
+    warnings: &mut Vec<Warning>,
+) -> Result<(Session, bool), NotOpen> {
+    let mut session = Session::attach(
+        entry,
+        speed,
+        Duration::from_millis(1000),
+        lock_timeout,
+        chip,
+        None,
+        warnings,
+    )
+    .map_err(|e| match e {
+        SessionError::Busy(_) => NotOpen::Busy(e.with_fix()),
+        e => NotOpen::Failed(e.with_fix()),
+    })?;
+    // en: A word attach left in DATA0 would keep an SDI_Printf target waiting and make a dmdata
+    // target read input nobody typed; 0 is silence to all three framings. A frame the running
+    // sketch has posted is left for the reader: cleared, a dmseq frame came out again with a
+    // piece of the line before it ("gap gap 1 ...", CH32V307, 2026-12-01).
+    // ja: attach が DATA0 に残した語は消す(0 はどの framing にも無音)。走っているスケッチが置いた
+    // フレームは読み手に残す(消すと dmseq で前の行のかけらが付いた)。
+    let (d0, d1) = session
+        .dm()
+        .mailbox_words()
+        .map_err(|e| NotOpen::Failed(format!("reading the target's debug mailbox failed: {e}")))?;
+    if matches!(
+        ch32rv_dmi::mailbox_shape(d0, d1),
+        ch32rv_dmi::MailboxShape::Other
+    ) {
+        session.dm().dmdata_clear().map_err(|e| {
+            NotOpen::Failed(format!("reading the target's debug mailbox failed: {e}"))
+        })?;
+    }
+    // en: Reset only when the attach overwrote a register the running sketch cannot survive
+    // (CH32V103 s1, CH32V205 / M030 s0, CH32H417 a0): opening a monitor should not restart the
+    // sketch (it did, on every open, measured on a CH32V307: its millis() started from 0).
+    // The clock the attach may have reprogrammed is put back by ArduinoCore-CH32RV itself,
+    // within a millisecond (its SysTick handler re-runs SystemInit when the clock is not its
+    // own). What the UART had before a reset is not the restarted sketch's (cleared before
+    // it: after it, the sketch's first byte may already be in).
+    // ja: attach が走っているスケッチの耐えられないレジスタを上書きしたときだけ reset する
+    // (V103 の s1、V205 / M030 の s0、H417 の a0)。モニタを開いただけでスケッチを再起動しない
+    // (以前は毎回 reset し、V307 で millis() が 0 から始まった)。attach が変えたかもしれない
+    // クロックは、ArduinoCore-CH32RV が自分で 1 ms 以内に戻す(SysTick の割り込みが SystemInit を
+    // やり直す)。
+    let must_reset = warnings.iter().any(|w| {
+        matches!(
+            w.code.as_str(),
+            "attach-corrupts-register" | "attach-may-corrupt-register"
+        )
+    });
+    if must_reset {
+        if let Some(p) = port {
+            let _ = p.clear(serialport::ClearBuffer::Input);
+        }
+        crate::cmd_flash::soft_reset_and_run(&mut session).map_err(NotOpen::Failed)?;
+    }
+    follow_running_hart(&mut session);
+    let armed = arm_restart_watch(&mut session);
+    // The attach's own warnings (re-clocking, corrupted registers) no longer apply.
+    warnings.retain(|w| {
+        !matches!(
+            w.code.as_str(),
+            "attach-reclocks-target" | "attach-corrupts-register" | "attach-may-corrupt-register"
+        )
+    });
+    Ok((session, armed))
+}
+
 impl Wch {
+    /// en: Let go of the Link when another ch32rv asks for it (an upload, a debugger, another
+    /// monitor), and attach again once it is free. An error: free, but no attach within
+    /// [`ATTACH_AGAIN_WITHIN`].
+    /// ja: ほかの ch32rv(書き込み・debugger・別の monitor)に頼まれたら Link を手放し、空いたらまた
+    /// attach する。空いたのに attach できないまま時間が過ぎたらエラー。
+    fn hold_link(&mut self, notices: &mut Vec<(&'static str, String)>) -> Result<(), String> {
+        if self.looked.elapsed() < LINK_CHECK {
+            return Ok(());
+        }
+        self.looked = Instant::now();
+        let wanted = ch32rv_usb::DeviceLock::wanted(&self.entry.lock_key());
+        if self.session.is_some() {
+            if wanted {
+                self.session = None;
+                self.mail = None;
+                self.vote = Vote::default();
+                self.away = Away {
+                    since: Some(Instant::now()),
+                    ..Away::default()
+                };
+            }
+            return Ok(());
+        }
+        if wanted {
+            self.away.failing = None;
+        } else {
+            match attach_wch(
+                &self.entry,
+                self.speed,
+                Duration::ZERO,
+                self.chip.as_deref(),
+                None,
+                &mut Vec::new(),
+            ) {
+                Ok((session, armed)) => {
+                    self.session = Some(session);
+                    self.armed = armed;
+                    self.reset_checked = Instant::now();
+                    self.away = Away::default();
+                    return Ok(());
+                }
+                Err(NotOpen::Busy(_)) => self.away.failing = None,
+                Err(NotOpen::Failed(why)) => {
+                    let since = *self.away.failing.get_or_insert_with(Instant::now);
+                    if since.elapsed() >= ATTACH_AGAIN_WITHIN {
+                        return Err(why);
+                    }
+                    // The Link may have come back at another address (its firmware was updated).
+                    let key = self.entry.lock_key();
+                    if let Some(e) = crate::cmd_probe::wch_devices()
+                        .ok()
+                        .and_then(|l| l.into_iter().find(|e| e.lock_key() == key))
+                    {
+                        self.entry = e;
+                    }
+                    self.looked = Instant::now() + Duration::from_millis(300);
+                }
+            }
+        }
+        if !self.away.said
+            && self
+                .away
+                .since
+                .is_some_and(|t| t.elapsed() >= SAY_AWAY_AFTER)
+        {
+            self.away.said = true;
+            notices.push((
+                "link-in-use",
+                "another ch32rv (an upload, a debugger or a monitor) is using the WCH-Link; the debug console goes on when it is done".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
     fn poll(&mut self, q_mail: &mut Vec<u8>) -> Result<Got, String> {
         let mut got = Got::default();
+        self.hold_link(&mut got.notices)?;
+        let Some(session) = self.session.as_mut() else {
+            return Ok(got);
+        };
         // en: A reset of any kind (the sketch restarting itself, the board's button) latches
         // `anyhavereset`: the sketch may now use another console, so it is decided again, and what
         // was typed and not sent is dropped.
         // ja: どんな reset でも `anyhavereset` が立つ。console を決め直し、送っていない入力を捨てる。
         if self.reset_checked.elapsed() >= RESET_CHECK {
             self.reset_checked = Instant::now();
-            let status =
-                self.session.dm().dmstatus().map_err(|e| {
-                    format!("reading the target's debug status (DMSTATUS) failed: {e}")
-                })?;
+            let status = session
+                .dm()
+                .dmstatus()
+                .map_err(|e| format!("reading the target's debug status (DMSTATUS) failed: {e}"))?;
             // en: WCH's Debug Module does not latch `anyhavereset` for a sketch's own restart
             // (CH32RV.restart(), measured on a CH32V307: DMSTATUS 0x00030c82 -> 0x00000c82), but
             // the reset clears `allresumeack`, which a resume request sets again: armed that way,
@@ -737,10 +895,10 @@ impl Wch {
             // reset で `allresumeack` が落ちる。resume 要求で立て直しておき、落ちたら再起動とする。
             let resumeack_fell = self.armed && status & ALLRESUMEACK == 0;
             if status & ANYHAVERESET != 0 || resumeack_fell {
-                let _ = self.session.dm().ack_have_reset();
+                let _ = session.dm().ack_have_reset();
                 // The ack selects hart 0: follow the sketch's hart again (H417).
-                follow_running_hart(&mut self.session);
-                self.armed = arm_restart_watch(&mut self.session);
+                follow_running_hart(session);
+                self.armed = arm_restart_watch(session);
                 self.mail = None;
                 self.vote = Vote::default();
                 got.restarted = true;
@@ -748,8 +906,7 @@ impl Wch {
         }
         match &mut self.mail {
             None => {
-                let (d0, d1) = self
-                    .session
+                let (d0, d1) = session
                     .dm()
                     .mailbox_words()
                     .map_err(|e| format!("reading the target's debug mailbox failed: {e}"))?;
@@ -757,7 +914,7 @@ impl Wch {
                     Verdict::Found(src) => Some(src),
                     Verdict::Clear => {
                         // Clears only a word that is no framing's.
-                        let _ = self.session.dm().sdi_prepare();
+                        let _ = session.dm().sdi_prepare();
                         None
                     }
                     Verdict::Wait => None,
@@ -767,14 +924,12 @@ impl Wch {
                     self.mail = Some(if source == MonitorSource::Dmdata {
                         DmiSource::Dmdata
                     } else {
-                        DmiSource::open(&mut self.session, source, &mut Vec::new()).map_err(
-                            |e| {
-                                format!(
-                                    "opening the target's {} console failed: {e}",
-                                    source.as_str()
-                                )
-                            },
-                        )?
+                        DmiSource::open(session, source, &mut Vec::new()).map_err(|e| {
+                            format!(
+                                "opening the target's {} console failed: {e}",
+                                source.as_str()
+                            )
+                        })?
                     });
                 }
             }
@@ -783,7 +938,7 @@ impl Wch {
                 let mut none = Vec::new();
                 let q = if is_sdi { &mut none } else { q_mail };
                 got.mail = m
-                    .poll(&mut self.session, q)
+                    .poll(session, q)
                     .map_err(|e| format!("{} failed: {e}", m.name()))?;
                 got.mail_is_sdi = is_sdi;
                 // A framing that turns out not to be this sketch's: look again.

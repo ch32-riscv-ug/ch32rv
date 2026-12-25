@@ -30,7 +30,7 @@ pub use device::{
     with_enumeration, with_one_enumeration,
 };
 pub use lock::{
-    DeviceLock, LockError, create_oep_brokers_dir, create_runtime_dir, oep_brokers_dir,
+    DeviceLock, LockError, Want, create_oep_brokers_dir, create_runtime_dir, oep_brokers_dir,
     oep_brokers_dir_checked, process_alive, runtime_dir, sanitize as sanitize_key,
 };
 pub use pipe::{BulkPipe, VendorBulkPlace};

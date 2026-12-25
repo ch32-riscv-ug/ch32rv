@@ -98,7 +98,7 @@ pub fn write(cli: &Cli, args: &WriteArgs) -> ExitCode {
         Ok(s) => s,
         Err(e) => return crate::cmd_probe::session_error(cli, CMD, e),
     };
-    crate::cmd_flash::clear_stale_flash_mode(&mut session, &mut warnings);
+    crate::cmd_flash::clear_stale_flash_mode(&mut session, true, &mut warnings);
 
     // `--at option` was resolved against the common base before attach; now that the family is
     // known, resolve it again from the DB - the option block is not at the same address on every
@@ -143,7 +143,8 @@ pub fn write(cli: &Cli, args: &WriteArgs) -> ExitCode {
     }
 
     let result = if is_flash {
-        write_flash(&mut dm, family_byte, addr, &bytes, args.erase)
+        dm.keeping_scratch(|dm| write_flash(dm, family_byte, addr, &bytes, args.erase))
+            .unwrap_or_else(|e| Err(e.to_string()))
     } else {
         // RAM / peripheral: straight DM write. --erase has no meaning here.
         dm.write_mem(addr, &bytes).map_err(|e| e.to_string())
