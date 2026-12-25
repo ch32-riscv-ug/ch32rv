@@ -32,6 +32,9 @@
 - (EN) The hint of `boot hid flash` on how to enter the bootloader no longer ends with "upload from the running sketch's own port" right after saying that the sketch at that port cannot be asked. Found by [core].
 - (JA) `boot hid flash` のブートローダーの入り方の案内が、その口のスケッチには頼めないと言った直後に「動いているスケッチの port から書く」と勧めていたのを直した。[core] が見つけた。
 
+- (EN) Tests: the hardware tests use oep-client-python 0.0.68 (was 0.0.59), as the virtual probe's do. Checked on a CH32L103C8T6 through an ESP32-P4 probe: identify, flash, read back, reset.
+- (JA) 試験: ハードウェアの試験も、偽の probe の試験と同じ oep-client-python 0.0.68 を使う(0.0.59 から)。ESP32-P4 の probe 越しの CH32L103C8T6 で、識別・書き込み・読み戻し・リセットを確かめた。
+
 ## 0.68.0 - 2026-12-24
 
 - (EN) `ota flash` over UDP checks what the board runs, when the board's core says so (a longer answer to HELLO, asked for by [core]; older cores work as before). A sketch the board already runs is not sent again (`skipped: true`, no restart). One larger than its share of the flash, or without the loader the board's images begin with, is refused before sending (exit 24). After the upload ch32rv waits up to 60 s for the restarted board: `running` is true once it runs the new sketch, and exit 50 (`not-running-after-write`) says that it runs another one, as when the loader put the one before back. The JSON adds `state` and `can_rollback`, and `ota list --json` what each board runs.
