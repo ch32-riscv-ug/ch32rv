@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- (EN) Another part number of the same series no longer always stops a write. When the chip has at least as much flash and RAM as the part chosen and the same interrupt vectors (CH32V307VCT6 chosen, a CH32V307RCT6 there), ch32rv goes on with a `chip-part-differs` warning that names both parts. Still refused with exit 23, now saying why and with both sizes: another series, a smaller chip, and a CH32V203 whose interrupt vectors are laid out differently (CH32V203RBT6 against the others) or that is another die (CH32V203CCT6). The rule is the same for `--chip` and for what the image says it is built for, on every route that learns the part, and for commands that do not write. Asked for by [core].
+- (JA) 同じ系列の別の型番というだけでは、書き込みを断らなくした。実物のフラッシュと RAM が選んだ型番以上で、割り込みベクターの並びも同じなら(CH32V307VCT6 を選んで実物が CH32V307RCT6 など)、両方の型番を示す `chip-part-differs` の warning を出して進む。系列が違う、実物のほうが小さい、割り込みベクターの並びが違う CH32V203(CH32V203RBT6 とほかの品)、別の石の CH32V203(CH32V203CCT6)は、今までどおり exit 23 で断り、理由と両方の大きさを出す。`--chip` でも像の名乗りでも、型番の分かるどの経路でも、書かないコマンドでも同じ規則。[core] の依頼。
+
+- (EN) With `--chip`, the image is now compared with the chip found too, not only with `--chip`: `--chip CH32V203` let an image for a CH32V203RBT6 go to a CH32V203C8T6. `boot hid flash` now checks `--chip` against the chip its bootloader reports; it did not before.
+- (JA) `--chip` があるときも、像を実物と照合するようにした(今までは `--chip` とだけ比べたので、`--chip CH32V203` なら CH32V203RBT6 用の像が CH32V203C8T6 に書けた)。`boot hid flash` は、`--chip` を bootloader の知らせる石と照合するようにした(今までは照合しなかった)。
+
 ## 0.68.0 - 2026-12-24
 
 - (EN) `ota flash` over UDP checks what the board runs, when the board's core says so (a longer answer to HELLO, asked for by [core]; older cores work as before). A sketch the board already runs is not sent again (`skipped: true`, no restart). One larger than its share of the flash, or without the loader the board's images begin with, is refused before sending (exit 24). After the upload ch32rv waits up to 60 s for the restarted board: `running` is true once it runs the new sketch, and exit 50 (`not-running-after-write`) says that it runs another one, as when the loader put the one before back. The JSON adds `state` and `can_rollback`, and `ota list --json` what each board runs.

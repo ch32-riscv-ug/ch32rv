@@ -88,7 +88,7 @@ ch32rv
 | flag | 値 | 既定 | 説明 |
 |---|---|---|---|
 | `--probe <selector>` | §3.4 | (一意なら自動) | probe の選択。複数一致は exit 14 |
-| `--chip <SKU\|family>` | 例 `CH32V203C8T6` | 自動検出 | 検出と矛盾したら exit 23(fail-closed)。`Session::attach` が chip_id と `--chip` 名を DB family へ解決し、要求名が DB にあり検出 family と不一致なら `target-ambiguous`(23)。**名前は SKU / family / series の完全一致(大小無視)だけ**(docs/freeze-decisions.ja.md §1。型番の前方一致はしない)。family / series は family で、SKU はその SKU の device id で照合する(DB に device id の無い SKU は family で)。**空の `--chip` は usage(exit 2)**。**`--chip auto`(大小無視)は「`--chip` 無し」と同じ**(常に `--chip {build.ch32rv_chip}` を渡す recipe が、DB に無い板で自動判定を値として頼めるように。`CH32RV_CHIP` と config の `[defaults] chip` でも同じ)。自動判定での失敗: debug の pin に何も居ない → `target-no-response`(20)、読んだ chip id が DB に無い → `target-not-in-db`(20)、見つけた family を書く手段が無い → `capability-unsupported`(24)。monitor の `chip` 設定も同じ照合(`auto` が既定)。**DB に無い名前は `target-not-in-db`(exit 20)で停止する**(検証できない名前を受理すると、`--chip` を付けたのに刺さっている別チップへ黙って書くことになるため)。未発売の gap series はここに落ちる。省略すれば自動検出 |
+| `--chip <SKU\|family>` | 例 `CH32V203C8T6` | 自動検出 | 検出と矛盾したら exit 23(fail-closed)。`Session::attach` が chip_id と `--chip` 名を DB family へ解決し、要求名が DB にあり検出 family と不一致なら `target-ambiguous`(23)。**名前は SKU / family / series の完全一致(大小無視)だけ**(docs/freeze-decisions.ja.md §1。型番の前方一致はしない)。family / series は family で、SKU は下の「型番の照合」の規則で照合する。**空の `--chip` は usage(exit 2)**。**`--chip auto`(大小無視)は「`--chip` 無し」と同じ**(常に `--chip {build.ch32rv_chip}` を渡す recipe が、DB に無い板で自動判定を値として頼めるように。`CH32RV_CHIP` と config の `[defaults] chip` でも同じ)。自動判定での失敗: debug の pin に何も居ない → `target-no-response`(20)、読んだ chip id が DB に無い → `target-not-in-db`(20)、見つけた family を書く手段が無い → `capability-unsupported`(24)。monitor の `chip` 設定も同じ照合(`auto` が既定)。**DB に無い名前は `target-not-in-db`(exit 20)で停止する**(検証できない名前を受理すると、`--chip` を付けたのに刺さっている別チップへ黙って書くことになるため)。未発売の gap series はここに落ちる。省略すれば自動検出 |
 | `--allow-other-chip` | | off | 別のチップ向けと名乗る像も書く(下の「像の対象」)。`--chip` と実物の照合は残る |
 | `--db <FILE>` | `CH32RV_DB` | 内蔵 DB のみ | 内蔵 device DB に CSV overlay を重ねる(列は `generated/skus.csv` と同じ)。**同名 SKU / 同一マスク device_id は overlay が勝つ**(in-tree `provisional/skus.csv` は穴埋め専用で逆)。overlay 行は `provisional: true` + `sku-provisional` warning。読めない/有効行なしは usage(2)。出荷テーブルに無い部品を試す逃げ道 |
 | `--core <n>` | 0.. | 0 | H417 の core 選択。`--core 1` は `dbg`（`halt --reset` 除く）と `read` に対応（WCH-Link でも OEP の probe でも）。その他の操作・index 2 以上は exit 24 |
@@ -116,11 +116,25 @@ ch32rv
 
 照合のしかた:
 
-- `--chip` があるとき: device を開く前に、像と `--chip` を family で比べる。実物は従来どおり `--chip` と照合する。
-- `--chip` が無いとき(`auto` も): 実物の chip id と、`--chip` と同じ規則で比べる(型番は device id、`ANY` と DB に無い型番は系列の family で)。UDP の OTA は HELLO の `系列/型番` と比べる(どちらかが `ANY` なら系列で)。
+- `--chip` があるとき: device を開く前に、像と `--chip` を family で比べる。実物とは `--chip` も像も照合する。
+- 実物の chip id とは、`--chip` と同じ規則で比べる(型番は下の「型番の照合」、`ANY` と DB に無い型番は系列の family で)。`--chip` が無くても(`auto` も)同じ。UDP の OTA は HELLO の `系列/型番` と比べる(どちらかが `ANY` なら系列で)。
 - 実物が何かを知らせない経路(`boot dfu`・`boot iap`・espota)では、像と `--chip` の比較だけ。
 - 名乗らない像(ch32fun など、ほかの道具で作ったもの)は照合せずに書く。引数は要らない。UDP の OTA で `--chip` も無いときだけ `image-chip-unknown` の warning を出す。section が名乗る系列が DB に無い ELF も同じ warning だけ。
 - 承知の上で別のチップ向けの像を書くときは `--allow-other-chip`(複数の系列で動く像など)。像の対象を見なくなるだけで、`--chip` と実物の照合は残る。
+
+**型番の照合**: `--chip` の型番と実物、像の名乗る型番と実物は、同じ規則で比べる。経路(WCH-Link、OEP の probe、ISP、HID の bootloader、UDP の OTA)でも、書かないコマンド(`erase`、`target protect`、`monitor` など)でも同じ:
+
+1. 同じ型番(device id で区別できない型番も): そのまま進む。
+2. 系列(series)が違う: exit 23(`target-ambiguous`)。
+3. 系列は同じで、割り込みベクターの並びが違う: フラッシュに余裕があっても exit 23。今は CH32V203 だけにあり、CH32V203RBT6(EVT の `CH32V20x_D8`)とほかの CH32V203(`CH32V20x_D6`)は互いに断る。CH32V203CCT6 は CH32V205 と同じ石なので、ほかの CH32V203 とは互いに断る。並びは ch32-device-data の `evt_variants.csv` から作った表(`vector_layout.csv`)で引く。
+4. 系列は同じで、実物のフラッシュか RAM が小さい: exit 23。比べるのは DB の定格(`flash_bytes`・`sram_bytes`)で、option bytes での配分は見ない。
+5. それ以外(同じか大きく、並びも同じ): `chip-part-differs` の warning に両方の型番と大きさを出して進む。CH32V307VCT6 を選んで実物が CH32V307RCT6 のときなど。
+
+- 3 と 4 のメッセージには、両方の型番と大きさ、断った理由を出す。
+- chip id が複数の型番を残すときは、そのすべてで上の規則を満たすときだけ進む。
+- UDP の OTA で比べる相手は、ボードの答える型番、つまり走っているスケッチの対象で、石から読んだものではない。小さい品向けのスケッチが走っているボードは、その品として照合する(メッセージにもそう出す)。
+- DB に device id の無い型番(CH32V103C8U6 など)は、読んだ石そのものかもしれないので、5 に当たっても warning を出さない。
+- 消去や書き込みの範囲は、選んだ型番ではなく実物の大きさで決まる。
 
 ### 3.2 環境変数
 
@@ -213,8 +227,8 @@ chip = "CH32V203C8T6"
 - **`flash --probe <アプリの serial port>`**: `--probe` の serial port が、WCH-Link や OEP の probe のものではなく、走っている CH32RV のアプリ(名前 `CH32RV` の DFU run-time interface を持つ device)のものなら、`isp flash --entry auto --device <port>` として書く(erase / verify はそのまま、reset は run だけを run に、他は bootloader に残す)。IDE は選ばれた port をそのまま `--probe` に渡すので、アプリの CDC(Windows の COMx)を選んでも書ける。以前は OEP の probe とみなして話しかけ、タイムアウトした(Windows で「セマフォがタイムアウトしました」)。
 - `flash` の結果は経路(`isp flash`、`boot dfu flash`、`boot hid flash` を含む)によらず `result.flash` の 1 つの形。envelope の `cmd` は利用者が実行したコマンド(`flash --probe ch32rv-hid://…` なら `flash`、待つポートで HID に回った `isp flash` なら `isp.flash`)で、経路は `result.flash.programmer`(`stub` / `isp` / `hid` など)が言う(0.55.0 までは回った先の経路の名前を `cmd` にしていて、同じ呼び出しでも回る前の失敗と後の結果で `cmd` が違った)。検証の結果はどのコマンドでも `verified`(bool。検証しなかったら null)。
 - WCH-Link と OEP の `flash` は、chip id(型番の `--chip` で絞る)で型番が 1 つに決まると、`result.flash.sku` に型番を入れ、human の要約の行で family の代わりに型番と大きさを出す。`--chip` が family / series なら、それも括弧に添える(`flashed 65536 bytes to CH32V203C8T6 (64 KiB flash, 20 KiB SRAM; --chip CH32V20x) over OEP in 5.03 s: …`)。`--chip` が family / series のまま書くのは、どの品でも動くイメージを書くために選ぶこともあるので、型番を名指すよう勧めはしない。決まらなければ今までどおり family。
-- 型番の `--chip` は、その型番の device id と照合する(family が同じでも別の型番なら exit 23、`target-ambiguous`)。大きい品で組んだイメージを小さい品に書かないため。WCH-Link でも OEP の probe でも同じ(OEP の `flash` は 0.33.0 まで family だけで照合していた)。
-- `isp flash` / `isp verify` / `isp info` も、bootloader の Identify から型番を引く。Identify の `chip_id` は DB の device id の 2 バイト目(`0x035e0601` → `0x5e`)で、`device_type` が決める family の中で引く(`device_type` と family の対応は `ch32rv_isp::db_families`。V103 は id がこの形に合わないので引かない。H417・V407・M030・X315 は `device_type` が未確認で引かない)。型番が決まれば要約の行と `isp info` の `chip:` に型番と大きさを出し、JSON は `result.flash.sku` / `result.sku`。型番の `--chip` が別の `chip_id`、family / series の `--chip` が別の family なら、書く前に exit 23(`target-ambiguous`)。引けない `device_type` では照合しない(今までどおり)。CH32X035F8U6(BTVER 2.60)で、`--chip CH32X035C8T6` が止まり、`--chip CH32X035` で `flashed 63488 byte(s) through the ISP bootloader (CH32X035F8U6 (62 KiB flash, 20 KiB SRAM; --chip CH32X035) at topology:3-3.2), …` を確かめた(2026-11-24)。
+- 型番の `--chip` は §3.1「型番の照合」の規則で照合する(0.68.0 までは、同じ系列でも型番が違えばすべて exit 23)。WCH-Link でも OEP の probe でも同じ(OEP の `flash` は 0.33.0 まで family だけで照合していた)。
+- `isp flash` / `isp verify` / `isp info` も、bootloader の Identify から型番を引く。Identify の `chip_id` は DB の device id の 2 バイト目(`0x035e0601` → `0x5e`)で、`device_type` が決める family の中で引く(`device_type` と family の対応は `ch32rv_isp::db_families`。V103 は id がこの形に合わないので引かない。H417・V407・M030・X315 は `device_type` が未確認で引かない)。型番が決まれば要約の行と `isp info` の `chip:` に型番と大きさを出し、JSON は `result.flash.sku` / `result.sku`。型番の `--chip` は §3.1「型番の照合」の規則、family / series の `--chip` は family で照合し、合わなければ書く前に exit 23(`target-ambiguous`)。引けない `device_type` では照合しない(今までどおり)。CH32X035F8U6(BTVER 2.60)で、`--chip CH32X035` で `flashed 63488 byte(s) through the ISP bootloader (CH32X035F8U6 (62 KiB flash, 20 KiB SRAM; --chip CH32X035) at topology:3-3.2), …` を確かめた(2026-11-24)。
 
 ```json
 {"contract":"5","ok":true,"cmd":"flash",
@@ -859,7 +873,7 @@ ch32rv ota list [--port <PORT>] [--wait <MS>]
 - port は省くと 3232。`<host>` は IP アドレスか名前(IPv4 を先に使う)。
 - 像は code flash の先頭(0x08000000)から始まるもの。ほかの番地から始まる像は exit 2。
 - `--password` か環境変数 `CH32RV_OTA_PASSWORD`(プロセスの一覧に出ない)。空文字は「無し」(IDE の recipe が空の欄をそのまま渡せるように)。求められたのに無い、または違えば exit 15。
-- UDP 方式は、書く前に HELLO で型番・空き・パスワードの有無を聞く。`--chip` と型番が合わなければ exit 23、空きに入らなければ exit 24。`--chip` が無ければ、像が名乗る対象(§3.1「像の対象」)と照合する(合わなければ exit 23)。どちらも無ければ `image-chip-unknown` の warning を出して書く。espota はボードの型番が分からないので、`chip-unchecked` の warning(像の対象が分かればそれも)を出して、ボードとは照合しない。
+- UDP 方式は、書く前に HELLO で型番・空き・パスワードの有無を聞く。`--chip` と型番が合わなければ exit 23(規則は §3.1「型番の照合」)、空きに入らなければ exit 24。像が名乗る対象(§3.1「像の対象」)とも照合する(合わなければ exit 23)。どちらも無ければ `image-chip-unknown` の warning を出して書く。espota はボードの型番が分からないので、`chip-unchecked` の warning(像の対象が分かればそれも)を出して、ボードとは照合しない。
 - **ボードの側は、像がどのチップ向けかを確かめない。** 別のチップ向けの像も受け取られて起動しなくなり、戻すには debug probe か工場の bootloader が要る。断るのは ch32rv なので、ほかの道具(`espota.py` など)で送る像は守れない。
 - UDP 方式の送り方: DATA を 3 個先まで送り、欠けたら(後の個への返事が前の offset のまま、または待っても無応答)そこから送り直す。待つ時間は、その転送で測った「1 個に掛かる時間」(最近の長いもの。少しずつ下げる)× 送ってある個数 × 2、1 個は短くても 75 ms とみなす(まだ測っていない間は 1 秒待つ)。1 個の時間はボードのフラッシュで決まり(CH32V307 で約 75〜100 ms。最初の数個だけ約 5 ms)、3 個先まで送っている間は、欠けていなくても答えが最大 319 ms 途切れる。以前の固定の 150 ms では、欠けていないのに 93 個中 9〜10 個を送り直していた。ボードが HELLO で受けられる個数を言えば、3 個でなくその個数(8 まで)。欠けた後は 1 個ずつに落とし、4 個通ったら 2 個に戻し、その転送の間は 3 個にしない(受信バッファの少ない CH32V208 / V203RB は 3 個だと時々あふれ、2 個ならあふれず、所要時間は同じ。1 個ずつに落とすのは、フラッシュの遅いボードの受信の待ち行列を、送り直しで埋め続けないため。CH32V307 で 45 KB に 135 秒かかったことがある)。DATA に 8 秒答えが無ければ exit 40(`transport-timeout`)。送り直した数は `resent`。最後の END の返事だけが来ないときは、入れ替わったかもしれないことを伝えて exit 40。
 - **走っているスケッチの照合**(UDP 方式。HELLO の返事の追加項目。返事は届いた長さだけ読むので、追加の無い古いコアのボードは今までどおり): `start`(像の中でスケッチが始まる位置 = ローダーの大きさ)、`limit`(スケッチ 1 本の上限)、`len` と `crc`(走っているスケッチの長さと CRC-32/MPEG-2)、`state`、`rollback`、`window`。

@@ -516,67 +516,50 @@ fn isp_part(chip: Option<&str>, id: Identity) -> Option<crate::cmd_target::Flash
     }
 }
 
-/// en: `--chip` against the bootloader's Identify, fail-closed where the device type maps to DB
-/// families: a name in none of them, or a part number whose device id is another chip, stops the
-/// command before it writes (an image built for a larger part must not go to a smaller one). A
+/// en: `--chip`, and what the image says it is built for, against the bootloader's Identify,
+/// fail-closed where the device type maps to DB families: a name in none of them, or a part number
+/// that is another chip ([`ch32rv_target::Db::match_isp`]), stops the command before it writes. A
 /// device type the DB has no families for is not checked.
-/// ja: `--chip` と Identify の照合。device type が DB の family に結びつくときだけ fail-closed で、
-/// family が違う名前、別の chip の型番なら書く前に止める。結びつかない type は照合しない。
+/// ja: `--chip` と像の対象を Identify と照合する。device type が DB の family に結びつくときだけ
+/// fail-closed で、family が違う名前、別の石の型番なら書く前に止める。結びつかない type は照合しない。
 fn check_chip(cli: &Cli, cmd: &str, id: Identity) -> Result<(), ExitCode> {
-    // Without `--chip`, what the image says it is built for.
-    let image = crate::session::IMAGE_CHIP.get().map(String::as_str);
-    let Some(chip) = cli.chip.as_deref().or(image) else {
-        return Ok(());
-    };
+    use crate::session::Says;
     let families = ch32rv_isp::db_families(id.device_type);
     if families.is_empty() {
         return Ok(());
     }
     let db = ch32rv_target::Db::builtin();
-    let named = db.families_for_chip_name(chip);
-    let conflict = if !named
-        .iter()
-        .any(|n| families.iter().any(|f| f.eq_ignore_ascii_case(n)))
-    {
-        Some(series(id))
-    } else {
-        let want = db
-            .skus()
+    let image = crate::session::IMAGE_CHIP.get().map(String::as_str);
+    for (says, name, hint) in [
+        (
+            Says::Chip,
+            cli.chip.as_deref(),
+            "pass the correct --chip, or omit it",
+        ),
+        (Says::Image, image, crate::session::IMAGE_CHIP_HINT),
+    ] {
+        let Some(name) = name else { continue };
+        let named = db.families_for_chip_name(name);
+        let m = if named
             .iter()
-            .find(|s| s.sku.eq_ignore_ascii_case(chip))
-            .and_then(|s| s.device_id);
-        match want {
-            Some(d) if (d >> 16) as u8 != id.chip_id => Some(isp_part(None, id).map_or_else(
-                || format!("{} chip 0x{:02x}", series(id), id.chip_id),
-                |p| p.sku,
-            )),
-            _ => None,
-        }
-    };
-    match conflict {
-        Some(other) => Err(fail(
-            cli,
-            cmd,
-            ErrorKind::TargetAmbiguous,
-            if cli.chip.is_some() {
-                format!(
-                    "--chip {chip} conflicts with the bootloader's {other} (chip 0x{:02x}, type 0x{:02x})",
-                    id.chip_id, id.device_type
-                )
-            } else {
-                format!(
-                    "the image is built for {chip} (it says so itself); the bootloader's chip is {other} (chip 0x{:02x}, type 0x{:02x})",
-                    id.chip_id, id.device_type
-                )
-            },
-            Some(if cli.chip.is_some() {
-                "pass the correct --chip, or omit it"
-            } else {
-                crate::session::IMAGE_CHIP_HINT
-            }),
-        )),
-        None => Ok(()),
+            .any(|n| families.iter().any(|f| f.eq_ignore_ascii_case(n)))
+        {
+            db.match_isp(name, families, id.chip_id)
+        } else {
+            ch32rv_target::ChipMatch::Other {
+                want: name.to_owned(),
+                found: series(id),
+                why: String::new(),
+            }
+        };
+        let at = format!(
+            " (chip 0x{:02x}, type 0x{:02x})",
+            id.chip_id, id.device_type
+        );
+        crate::session::settle(says, m, "the bootloader's", &at)
+            .map_err(|m| fail(cli, cmd, ErrorKind::TargetAmbiguous, m, Some(hint)))?;
     }
+    Ok(())
 }
 
 fn describe(o: &Opened) -> serde_json::Value {

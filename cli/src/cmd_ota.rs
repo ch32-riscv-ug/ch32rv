@@ -154,33 +154,42 @@ fn parse_device(sel: &str) -> Result<(Way, String), String> {
     Ok((way, at))
 }
 
-/// en: `--chip` against what the board says it is, as the other routes check a chip id: a part
-/// number is that part (or one with the same device id), a family or series its own.
-/// ja: `--chip` とボードの言う型番の照合。
-fn chip_agrees(db: &ch32rv_target::Db, want: &str, series: &str, part: &str) -> bool {
+/// en: `--chip`, or what the image says, against what the board says it is, as the other routes
+/// check a chip id: a part number by [`ch32rv_target::Db::match_part`], a family or series its own.
+/// ja: `--chip` か像の対象と、ボードの言う型番の照合。
+fn chip_match(
+    db: &ch32rv_target::Db,
+    want: &str,
+    series: &str,
+    part: &str,
+) -> ch32rv_target::ChipMatch {
+    use ch32rv_target::ChipMatch;
     if [series, part].iter().any(|n| n.eq_ignore_ascii_case(want)) {
-        return true;
+        return ChipMatch::Same;
     }
-    let find = |n: &str| db.skus().iter().find(|s| s.sku.eq_ignore_ascii_case(n));
-    let has = find(part);
-    if find(want).is_some() {
-        // A part number: only one the device id does not tell apart from it. A sketch built for
-        // any part of its series (`ANY`) is checked by the series, below.
-        if !part.eq_ignore_ascii_case("ANY") {
-            return has.is_some_and(|h| {
-                db.families_for_chip_name(want).contains(&h.family)
-                    && h.device_id
-                        .is_some_and(|id| db.sku_conflict(want, id).is_none())
-            });
-        }
+    if let Some(m) = db.match_part(want, part) {
+        return m;
     }
-    match has {
+    let known = |n: &str| db.skus().iter().find(|s| s.sku.eq_ignore_ascii_case(n));
+    let agrees = match known(part) {
         Some(h) => h.family.eq_ignore_ascii_case(want) || h.series.eq_ignore_ascii_case(want),
+        // A part number against a part the DB does not have: nothing says they are the same. A
+        // sketch built for any part of its series (`ANY`) is checked by the series.
+        None if known(want).is_some() && !part.eq_ignore_ascii_case("ANY") => false,
         None => {
             let named = db.families_for_chip_name(want);
             db.families_for_chip_name(series)
                 .iter()
                 .any(|f| named.contains(f))
+        }
+    };
+    if agrees {
+        ChipMatch::Same
+    } else {
+        ChipMatch::Other {
+            want: want.to_owned(),
+            found: format!("{series}/{part}"),
+            why: String::new(),
         }
     }
 }
@@ -342,38 +351,32 @@ pub fn flash(
                 b.name, b.part, b.capacity
             );
         }
-        if let Some(want) = cli.chip.as_deref() {
-            let agrees = match crate::cmd_db::db_for(cli) {
-                Ok(db) => chip_agrees(&db, want, &b.series, &b.part),
+        use crate::session::Says;
+        for (says, want, hint) in [
+            (
+                Says::Chip,
+                cli.chip.as_deref(),
+                "pass the correct --chip, or omit it",
+            ),
+            (Says::Image, built_for, crate::session::IMAGE_CHIP_HINT),
+        ] {
+            let Some(want) = want else { continue };
+            let m = match crate::cmd_db::db_for(cli) {
+                Ok(db) => chip_match(&db, want, &b.series, &b.part),
                 Err(e) => return usage(e.to_string()),
             };
-            if !agrees {
-                return fail(
-                    cli,
-                    cmd,
-                    ErrorKind::TargetAmbiguous,
-                    format!("--chip {want} conflicts with the board's {}", b.part),
-                    Some("pass the correct --chip, or omit it"),
-                );
+            if let Err(m) = crate::session::settle(
+                says,
+                m,
+                "the board's",
+                &format!(
+                    " (what its running sketch, at {addr}, is built for; the chip itself was not read)"
+                ),
+            ) {
+                return fail(cli, cmd, ErrorKind::TargetAmbiguous, m, Some(hint));
             }
-        } else if let Some(want) = built_for {
-            let agrees = match crate::cmd_db::db_for(cli) {
-                Ok(db) => chip_agrees(&db, want, &b.series, &b.part),
-                Err(e) => return usage(e.to_string()),
-            };
-            if !agrees {
-                return fail(
-                    cli,
-                    cmd,
-                    ErrorKind::TargetAmbiguous,
-                    format!(
-                        "the image is built for {want} (it says so itself); the board at {addr} is {}/{}",
-                        b.series, b.part
-                    ),
-                    Some(crate::session::IMAGE_CHIP_HINT),
-                );
-            }
-        } else if !cli.allow_other_chip {
+        }
+        if cli.chip.is_none() && built_for.is_none() && !cli.allow_other_chip {
             crate::warn(
                 "image-chip-unknown",
                 format!(
@@ -598,21 +601,30 @@ mod tests {
     #[test]
     fn chips() {
         let db = ch32rv_target::Db::builtin();
-        let at = |want: &str| chip_agrees(&db, want, "CH32V203", "CH32V203C8T6");
-        assert!(at("CH32V203C8T6") && at("ch32v203") && at("CH32V20x") == at("CH32V20X"));
+        use ch32rv_target::ChipMatch;
+        let agrees = |want: &str, series: &str, part: &str| {
+            chip_match(&db, want, series, part) == ChipMatch::Same
+        };
+        let at = |want: &str| agrees(want, "CH32V203", "CH32V203C8T6");
+        assert!(at("CH32V203C8T6") && at("ch32v203") && at("CH32V20x") && at("CH32V20X"));
         assert!(!at("CH32V307") && !at("CH32V307VCT6") && !at("CH32V203RBT6"));
+        // Another part of the series: near when it has the room.
+        let near = |want: &str, part: &str| {
+            matches!(
+                chip_match(&db, want, "CH32V203", part),
+                ChipMatch::Near { .. }
+            )
+        };
+        assert!(near("CH32V203C6T6", "CH32V203C8T6") && !near("CH32V203C8T6", "CH32V203C6T6"));
+        // The board names its part, so one with no known device id differs too.
+        assert!(near("CH32V203F6P6", "CH32V203C8T6"));
         // A part the DB does not know is checked by its series.
-        assert!(chip_agrees(&db, "CH32V203", "CH32V203", "CH32V203ZZZZ"));
-        assert!(!chip_agrees(&db, "CH32V307", "CH32V203", "CH32V203ZZZZ"));
-        assert!(!chip_agrees(
-            &db,
-            "CH32V203C8T6",
-            "CH32V203",
-            "CH32V203ZZZZ"
-        ));
+        assert!(agrees("CH32V203", "CH32V203", "CH32V203ZZZZ"));
+        assert!(!agrees("CH32V307", "CH32V203", "CH32V203ZZZZ"));
+        assert!(!agrees("CH32V203C8T6", "CH32V203", "CH32V203ZZZZ"));
         // Built for any part of the series: a part number is checked by its series.
-        assert!(chip_agrees(&db, "CH32V203C8T6", "CH32V203", "ANY"));
-        assert!(!chip_agrees(&db, "CH32V307VCT6", "CH32V203", "ANY"));
+        assert!(agrees("CH32V203C8T6", "CH32V203", "ANY"));
+        assert!(!agrees("CH32V307VCT6", "CH32V203", "ANY"));
     }
 
     #[test]

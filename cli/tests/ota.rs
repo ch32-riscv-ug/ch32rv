@@ -97,6 +97,8 @@ fn an_elf_for_another_chip_is_refused() {
         ("d", "CH32V407/ANY", &[][..], 15),
         // A part the DB does not have goes by its series.
         ("e", "CH32V203/CH32V203XXXX", &[][..], 23),
+        // Another part of the series: smaller or as large as the board's, with a warning.
+        ("near", "CH32V407/CH32V407KEU6", &[][..], 15),
         // The image against --chip, though the board is that chip.
         (
             "f",

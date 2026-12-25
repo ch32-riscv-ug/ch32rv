@@ -403,8 +403,10 @@ fn an_elf_for_another_chip_is_not_written() {
     for (n, chip, written) in [
         ("other", "CH32V407/CH32V407WEU6", false),
         ("series", "CH32V307/ANY", false),
-        // The same family, another device id.
+        // The same series, other vectors, and less flash than the image is built for.
         ("part", "CH32V203/CH32V203RBT6", false),
+        // The same series, with room and the same vectors.
+        ("near", "CH32V203/CH32V203C6T6", true),
         ("same", "CH32V203/CH32V203C8T6", true),
         ("any", "CH32V203/ANY", true),
     ] {
@@ -422,6 +424,49 @@ fn an_elf_for_another_chip_is_not_written() {
             let m = v["error"]["msg"].as_str().unwrap();
             assert!(m.contains("it says so itself"), "{v}");
         }
+        let differs = v["warnings"]
+            .as_array()
+            .is_some_and(|w| w.iter().any(|w| w["code"] == "chip-part-differs"));
+        assert_eq!(differs, n == "near", "{chip}: {v}");
+        let _ = std::fs::remove_file(img);
+    }
+}
+
+/// `--chip` goes by the same rule, and an image is checked against the chip with `--chip` too.
+#[test]
+fn another_part_of_the_series_by_chip() {
+    for (n, chip, image, written, warned) in [
+        ("near", "CH32V203C6T6", "CH32V203/CH32V203C6T6", true, 1),
+        ("large", "CH32V203RBT6", "CH32V203/CH32V203RBT6", false, 0),
+        ("series", "CH32V203", "CH32V203/CH32V203RBT6", false, 0),
+        ("two", "CH32V203C6T6", "CH32V203/CH32V203G6U6", true, 2),
+    ] {
+        let Some(f) = fake(&["--tcp", "0", "--framing", "length", "--target-id", V203]) else {
+            return;
+        };
+        let port = f.at.strip_prefix("PORT ").unwrap();
+        let probe = format!("oep://{}/x035?via=tcp:127.0.0.1:{port}", f.unit);
+        let img = common::elf_for(&format!("chip-{n}"), image);
+        let (ok, v) = run(&[
+            "flash",
+            &img,
+            "--probe",
+            &probe,
+            "--chip",
+            chip,
+            "--progress",
+            "none",
+        ]);
+        assert_eq!(ok, written, "{n}: {v}");
+        if !written {
+            assert_eq!(v["error"]["kind"], "target-ambiguous", "{n}: {v}");
+        }
+        let count = v["warnings"].as_array().map_or(0, |w| {
+            w.iter()
+                .filter(|w| w["code"] == "chip-part-differs")
+                .count()
+        });
+        assert_eq!(count, warned, "{n}: {v}");
         let _ = std::fs::remove_file(img);
     }
 }

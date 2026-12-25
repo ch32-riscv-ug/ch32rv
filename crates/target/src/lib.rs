@@ -55,6 +55,10 @@ const GENERATED_ESIG: &str = include_str!("../generated/esig.csv");
 /// Whether each part has a USB port (`cargo xtask db-gen`, capabilities.csv): `sku,usb`.
 const GENERATED_USB: &str = include_str!("../generated/usb.csv");
 
+/// Each part's EVT variant macro, which selects its vector table (`cargo xtask db-gen`,
+/// evt_variants.csv): `sku,macro`.
+const GENERATED_VECTOR_LAYOUT: &str = include_str!("../generated/vector_layout.csv");
+
 /// Each part's whole code flash (`cargo xtask db-gen`, parts.csv): `sku,bytes`.
 const GENERATED_CODE_FLASH_TOTAL: &str = include_str!("../generated/code_flash_total.csv");
 
@@ -113,6 +117,7 @@ pub fn provenance() -> DbProvenance {
         GENERATED_OPTION_BYTES,
         GENERATED_ESIG,
         GENERATED_USB,
+        GENERATED_VECTOR_LAYOUT,
         GENERATED_CODE_FLASH_TOTAL,
         GENERATED_LINK_FIRMWARE,
         GENERATED_LINK_FIRMWARE_ISSUES,
@@ -330,6 +335,20 @@ pub fn part_has_usb(sku: &str) -> Option<bool> {
         }
         let (part, usb) = line.split_once(',')?;
         part.eq_ignore_ascii_case(sku).then_some(usb == "1")
+    })
+}
+
+/// en: The interrupt vector table layout of part `sku`, as the EVT macro that selects it
+/// (`CH32V20x_D6`); `None` where WCH's headers know only one for the chip.
+/// ja: 部品の割り込みベクターの並び(それを選ぶ EVT のマクロ名)。1 種類しか無い石は `None`。
+pub fn vector_layout(sku: &str) -> Option<&'static str> {
+    GENERATED_VECTOR_LAYOUT.lines().find_map(|line| {
+        let line = line.trim();
+        if line.starts_with('#') {
+            return None;
+        }
+        let (part, layout) = line.split_once(',')?;
+        part.eq_ignore_ascii_case(sku).then_some(layout)
     })
 }
 
@@ -760,6 +779,16 @@ impl Db {
 }
 
 impl SkuRecord {
+    /// The part number with its rated sizes: `CH32V203C8T6 (64 KiB flash, 20 KiB SRAM)`.
+    pub fn sized(&self) -> String {
+        format!(
+            "{} ({} KiB flash, {} KiB SRAM)",
+            self.sku,
+            self.flash_bytes / 1024,
+            self.sram_bytes / 1024
+        )
+    }
+
     /// en: The most RAM (bytes from 0x2000_0000) an image may be linked for on this part: the
     /// largest the part can be set to, where an option byte trades RAM against zero-wait flash.
     /// `None`: not known for certain, so nothing is checked - a family whose RAM split or layout
@@ -987,24 +1016,142 @@ impl Db {
         known.then_some(false)
     }
 
-    /// en: When `name` is a SKU with a known device id and the chip read (`chip_id`) is another
-    /// part, the SKU the chip resolves to (or its id); `None` when they agree or when `name` is a
-    /// family / series, or a SKU the DB has no device id for (then only the family is checked).
-    /// ja: `name` が device id の分かる SKU で、読んだ chip が別の part なら、その chip の SKU(か id)。
-    /// 一致、または family / series、device id の無い SKU なら `None`(family だけで照合する)。
-    pub fn sku_conflict(&self, name: &str, chip_id: u32) -> Option<String> {
-        let want = self
+    /// en: The part number `name` (`--chip`, or what an image says it is built for) against the
+    /// chip read (`chip_id`). A `name` that is no part number (a family or series), or whose device
+    /// id is the chip's, agrees; the caller checks the family. See [`Self::match_parts`].
+    /// ja: 型番 `name`(`--chip`、または像の名乗り)と読んだ chip の照合。型番でない名前と、device id が
+    /// 同じ型番は一致(family は呼び出し側が比べる)。
+    pub fn match_chip_id(&self, name: &str, chip_id: u32) -> ChipMatch {
+        let Some(want) = self.sku(name) else {
+            return ChipMatch::Same;
+        };
+        let masked = chip_id & DEVICE_ID_MASK;
+        let found: Vec<&SkuRecord> = self
             .skus
             .iter()
-            .find(|s| s.sku.eq_ignore_ascii_case(name))?
-            .device_id?;
-        if want & DEVICE_ID_MASK == chip_id & DEVICE_ID_MASK {
-            return None;
+            .filter(|s| s.device_id.map(|d| d & DEVICE_ID_MASK) == Some(masked))
+            .collect();
+        if found.is_empty() {
+            return match want.device_id {
+                Some(d) if d & DEVICE_ID_MASK != masked => ChipMatch::Other {
+                    want: want.sku.clone(),
+                    found: format!("chip id 0x{chip_id:08x}"),
+                    why: String::new(),
+                },
+                _ => ChipMatch::Same,
+            };
         }
-        Some(match self.resolve_by_chip_id(chip_id) {
-            Resolution::Sku(s) => s.sku.clone(),
-            _ => format!("chip id 0x{chip_id:08x}"),
-        })
+        Self::match_parts(want, &found, false)
+    }
+
+    /// en: As [`Self::match_chip_id`], against an ISP bootloader's Identify (see
+    /// [`Self::resolve_isp`]). ja: ISP の bootloader の Identify との照合。
+    pub fn match_isp(&self, name: &str, families: &[&str], chip_id: u8) -> ChipMatch {
+        let Some(want) = self.sku(name) else {
+            return ChipMatch::Same;
+        };
+        let found = self.isp_candidates(families, chip_id);
+        if found.is_empty() {
+            return match want.device_id {
+                Some(d) if (d >> 16) as u8 != chip_id => ChipMatch::Other {
+                    want: want.sku.clone(),
+                    found: format!("chip 0x{chip_id:02x}"),
+                    why: String::new(),
+                },
+                _ => ChipMatch::Same,
+            };
+        }
+        Self::match_parts(want, &found, false)
+    }
+
+    /// en: As [`Self::match_chip_id`], against a part known by its name (a board answering over
+    /// the network); `None` when either name is not a part of the DB.
+    /// ja: 名前で分かる型番との照合。どちらかが DB の型番でなければ `None`。
+    pub fn match_part(&self, name: &str, found: &str) -> Option<ChipMatch> {
+        Some(Self::match_parts(
+            self.sku(name)?,
+            &[self.sku(found)?],
+            true,
+        ))
+    }
+
+    /// en: One rule for every route. `found` is the part, or the parts its id leaves. The same
+    /// part (or one its id does not tell apart): agrees. Another series, an interrupt vector table
+    /// laid out differently, or less flash or RAM than `want`: another chip. Otherwise the image
+    /// of one runs on the other: near. A `want` with no known device id may be the very chip whose
+    /// id was read, so without `by_name` it agrees where another would be near.
+    /// ja: どの経路でも同じ規則。同じ型番(ID で区別できないものも)は一致。系列・割り込みの
+    /// ベクターの並びが違う、またはフラッシュか RAM が `want` より小さければ別の石。それ以外は、
+    /// 片方の像がもう片方で動くので「近い」。device id の分からない `want` は、読んだ石そのものかも
+    /// しれないので、`by_name` でなければ「近い」のところを一致とする。
+    fn match_parts(want: &SkuRecord, found: &[&SkuRecord], by_name: bool) -> ChipMatch {
+        let id = |s: &SkuRecord| s.device_id.map(|d| d & DEVICE_ID_MASK);
+        if found
+            .iter()
+            .any(|f| f.sku == want.sku || (id(want).is_some() && id(f) == id(want)))
+        {
+            return ChipMatch::Same;
+        }
+        let names = |sizes: bool| {
+            found
+                .iter()
+                .map(|f| if sizes { f.sized() } else { f.sku.clone() })
+                .collect::<Vec<_>>()
+                .join(" / ")
+        };
+        let other = |sizes: bool, why: &str| ChipMatch::Other {
+            want: if sizes {
+                want.sized()
+            } else {
+                want.sku.clone()
+            },
+            found: names(sizes),
+            why: why.to_owned(),
+        };
+        if found.iter().any(|f| f.series != want.series) {
+            return other(false, "");
+        }
+        // CH32V203CCT6: the die of the CH32V205, under a CH32V203 name.
+        if found.iter().any(|f| f.family != want.family) {
+            return other(true, "they are different dies");
+        }
+        if found
+            .iter()
+            .any(|f| vector_layout(&f.sku) != vector_layout(&want.sku))
+        {
+            return other(
+                true,
+                "their interrupt vector tables are laid out differently",
+            );
+        }
+        if found
+            .iter()
+            .any(|f| f.flash_bytes < want.flash_bytes || f.sram_bytes < want.sram_bytes)
+        {
+            return other(true, "it has less flash or RAM");
+        }
+        if want.device_id.is_none() && !by_name {
+            return ChipMatch::Same;
+        }
+        ChipMatch::Near {
+            want: want.sized(),
+            found: names(true),
+        }
+    }
+
+    fn sku(&self, name: &str) -> Option<&SkuRecord> {
+        self.skus.iter().find(|s| s.sku.eq_ignore_ascii_case(name))
+    }
+
+    /// The parts of `families` whose device id has `chip_id` as its second byte.
+    fn isp_candidates(&self, families: &[&str], chip_id: u8) -> Vec<&SkuRecord> {
+        self.skus
+            .iter()
+            .filter(|s| {
+                families.iter().any(|f| f.eq_ignore_ascii_case(&s.family))
+                    && s.device_id.map(|d| (d >> 16) as u8) == Some(chip_id)
+            })
+            .collect()
     }
 
     /// en: The part an ISP bootloader's Identify names: among `families`, the parts whose device id
@@ -1018,14 +1165,7 @@ impl Db {
         chip_id: u8,
         chip: Option<&str>,
     ) -> Resolution<'_> {
-        let hits: Vec<&SkuRecord> = self
-            .skus
-            .iter()
-            .filter(|s| {
-                families.iter().any(|f| f.eq_ignore_ascii_case(&s.family))
-                    && s.device_id.map(|d| (d >> 16) as u8) == Some(chip_id)
-            })
-            .collect();
+        let hits = self.isp_candidates(families, chip_id);
         match hits.as_slice() {
             [] => Resolution::Unknown,
             [one] => Resolution::Sku(one),
@@ -1088,6 +1228,25 @@ impl Db {
             }
         }
     }
+}
+
+/// en: What a part number says against the chip there ([`Db::match_chip_id`]). `want` and `found`
+/// are for the message: part numbers, with their sizes where those matter.
+/// ja: 型番と実物の照合の結果。`want` と `found` は表示用(要るときは大きさ付き)。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChipMatch {
+    Same,
+    /// Another part number of the series that takes the image: said, and gone on with.
+    Near {
+        want: String,
+        found: String,
+    },
+    /// Another chip: refused. `why` is empty when the names say it all.
+    Other {
+        want: String,
+        found: String,
+        why: String,
+    },
 }
 
 /// One SKU record. Column meanings: docs/architecture.ja.md §3.
@@ -1304,8 +1463,9 @@ mod tests {
             }
             other => panic!("the V103 ID should return both parts: {other:?}"),
         }
-        assert_eq!(db.sku_conflict("CH32V103C8T6", 0x2500_410f), None);
-        assert_eq!(db.sku_conflict("CH32V103R8T6", 0x2500_410f), None);
+        for name in ["CH32V103C8T6", "CH32V103R8T6"] {
+            assert_eq!(db.match_chip_id(name, 0x2500_410f), ChipMatch::Same);
+        }
         for name in ["CH32V103C8T6", "ch32v103r8t6"] {
             match db.resolve_with_chip(0x2500_410f, Some(name)) {
                 Resolution::Sku(s) => assert!(s.sku.eq_ignore_ascii_case(name)),
@@ -1584,5 +1744,67 @@ CH32FICTIONAL,CH32V006,CH32V006,0x00990900,0x1ffff704,1,1,false,9999\n";
         assert_eq!(l103.wire, "2-wire");
         assert_eq!(l103.swdio, "PA13");
         assert!(debug_wiring("CH32NOPE").is_none());
+    }
+
+    #[test]
+    fn another_part_of_the_series() {
+        let db = Db::builtin();
+        let id = |sku: &str| db.sku(sku).and_then(|s| s.device_id).unwrap_or(0);
+        let m = |want: &str, there: &str| db.match_chip_id(want, id(there));
+        let near = |want: &str, there: &str| matches!(m(want, there), ChipMatch::Near { .. });
+        let why = |want: &str, there: &str| match m(want, there) {
+            ChipMatch::Other { why, .. } => why,
+            x => panic!("{want} on {there}: {x:?}"),
+        };
+        // Enough room and the same vectors.
+        assert!(near("CH32V307VCT6", "CH32V307RCT6") && near("CH32V307RCT6", "CH32V307VCT6"));
+        assert!(near("CH32X035G8U6", "CH32X035C8T6") && near("CH32V203C6T6", "CH32V203C8T6"));
+        // Smaller, in flash and RAM.
+        assert!(why("CH32V203C8T6", "CH32V203C6T6").contains("less flash or RAM"));
+        assert!(why("CH32V407WEU6", "CH32V407KEU6").contains("less flash or RAM"));
+        // Other vectors, with or without the room; the CH32V205's die.
+        assert!(why("CH32V203C8T6", "CH32V203RBT6").contains("vector"));
+        assert!(why("CH32V203RBT6", "CH32V203C8T6").contains("vector"));
+        assert!(why("CH32V203C8T6", "CH32V203CCT6").contains("dies"));
+        assert!(why("CH32V203CCT6", "CH32V203C8T6").contains("dies"));
+        // Another series of one family, and an id the DB does not know.
+        assert_eq!(why("CH32V303VCT6", "CH32V307VCT6"), "");
+        assert!(matches!(
+            db.match_chip_id("CH32V203C8T6", 0x1234_5600),
+            ChipMatch::Other { .. }
+        ));
+        // Not told apart by the id, a revision, a series name.
+        assert_eq!(m("CH32V006K8U6", "CH32V006K8U7"), ChipMatch::Same);
+        assert_eq!(
+            db.match_chip_id("CH32V203C8T6", id("CH32V203C8T6") | 0x30),
+            ChipMatch::Same
+        );
+        assert_eq!(m("CH32V203", "CH32V203RBT6"), ChipMatch::Same);
+        // No device id of its own: it may be the chip read, unless the sizes or vectors say no.
+        assert_eq!(m("CH32V203F6P6", "CH32V203C6T6"), ChipMatch::Same);
+        assert!(why("CH32V203F6P6", "CH32V203RBT6").contains("vector"));
+        // The ISP bootloader's id.
+        let isp = |want: &str, chip: u8| db.match_isp(want, &["CH32V20x", "CH32V205"], chip);
+        assert!(matches!(isp("CH32V203C6T6", 0x31), ChipMatch::Near { .. }));
+        assert!(matches!(isp("CH32V203RBT6", 0x31), ChipMatch::Other { .. }));
+        assert_eq!(isp("CH32V203C8T6", 0x31), ChipMatch::Same);
+    }
+
+    /// Within a series, only the CH32V203 has parts whose vector tables differ.
+    #[test]
+    fn vector_layouts_within_a_series() {
+        let db = Db::builtin();
+        for a in db.skus() {
+            for b in db.skus().iter().filter(|b| b.series == a.series) {
+                assert!(
+                    a.series == "CH32V203" || vector_layout(&a.sku) == vector_layout(&b.sku),
+                    "{} / {}",
+                    a.sku,
+                    b.sku
+                );
+            }
+        }
+        assert_eq!(vector_layout("CH32V203RBT6"), Some("CH32V20x_D8"));
+        assert_eq!(vector_layout("CH32V203C8T6"), Some("CH32V20x_D6"));
     }
 }

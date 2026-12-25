@@ -1348,6 +1348,37 @@ const NO_PORTS_HINT: &str = "give its pins with --pins swdio=<pin>,swclk=<pin> (
      label them `<port>.swdio` / `<port>.swclk` (or `<port>.swio`) with \
      `oep settings set <probe> core channel.<pin>.label=<port>.swdio ...`";
 
+/// A part-number `--chip` against the chip id read ([`crate::session::settle`]).
+fn chip_part(db: &ch32rv_target::Db, chip: &str, id: u32) -> Result<(), String> {
+    crate::session::settle(
+        crate::session::Says::Chip,
+        db.match_chip_id(chip, id),
+        "the detected",
+        &format!(" (chip id 0x{id:08x})"),
+    )
+}
+
+/// `--chip` against a chip id: the family, and a part number as that part.
+pub(crate) fn chip_agrees(chip: &str, id: u32) -> Result<(), String> {
+    let db = ch32rv_target::Db::builtin();
+    let detected = match db.resolve_by_chip_id(id) {
+        ch32rv_target::Resolution::Sku(s) => Some(s.family.clone()),
+        ch32rv_target::Resolution::Family(f, _) => Some(f),
+        ch32rv_target::Resolution::Unknown => None,
+    };
+    if let Some(d) = detected
+        && !db
+            .families_for_chip_name(chip)
+            .iter()
+            .any(|f| f.eq_ignore_ascii_case(&d))
+    {
+        return Err(format!(
+            "--chip {chip} conflicts with the detected {d} (chip id 0x{id:08x})"
+        ));
+    }
+    chip_part(&db, chip, id)
+}
+
 /// The DB family of the attached target, checked against `--chip` (fail-closed).
 fn family(cli: &Cli, cmd: &str, chip_id: Option<u32>) -> Result<String, ExitCode> {
     let db = ch32rv_target::Db::builtin();
@@ -1382,19 +1413,13 @@ fn family(cli: &Cli, cmd: &str, chip_id: Option<u32>) -> Result<String, ExitCode
                 Some("pass the correct --chip, or omit it to use auto-detection"),
             ))
         }
-        // A part number is checked as that part (its device id), not only its family: an image
-        // built for a larger part must not go to a smaller one.
-        (Some(_), Some((c, _)))
-            if let Some(other) = chip_id.and_then(|id| db.sku_conflict(c, id)) =>
-        {
+        // A part number is checked as that part, not only its family.
+        (Some(_), Some((c, _))) if let Some(Err(m)) = chip_id.map(|id| chip_part(&db, c, id)) => {
             Err(fail(
                 cli,
                 cmd,
                 ErrorKind::TargetAmbiguous,
-                format!(
-                    "--chip {c} conflicts with the detected {other} (chip id 0x{:08x})",
-                    chip_id.unwrap_or(0)
-                ),
+                m,
                 Some("pass the correct --chip, or omit it to use auto-detection"),
             ))
         }
@@ -1936,22 +1961,8 @@ fn check_family_text(chip_id: Option<u32>, chip: Option<&str>) -> Result<Option<
         ch32rv_target::Resolution::Family(f, _) => Some(f),
         ch32rv_target::Resolution::Unknown => None,
     });
-    if let (Some(d), Some(c)) = (&detected, chip) {
-        let fams = db.families_for_chip_name(c);
-        if !fams.iter().any(|f| f.eq_ignore_ascii_case(d)) {
-            return Err(format!(
-                "--chip {c} conflicts with the detected {d} (chip id 0x{:08x})",
-                chip_id.unwrap_or(0)
-            ));
-        }
-    }
-    // A SKU is checked as that SKU (its device id), not only its family.
-    if let (Some(id), Some(c)) = (chip_id, chip)
-        && let Some(other) = db.sku_conflict(c, id)
-    {
-        return Err(format!(
-            "--chip {c} conflicts with the detected {other} (chip id 0x{id:08x})"
-        ));
+    if let (Some(id), Some(c)) = (chip_id, chip) {
+        chip_agrees(c, id)?;
     }
     if let Some(id) = chip_id {
         crate::session::check_image_chip(&db, id)?;

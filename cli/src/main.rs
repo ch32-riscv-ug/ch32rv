@@ -136,7 +136,7 @@ fn image_to_write(c: &Command) -> Option<(&std::path::Path, ch32rv_contract::pol
 /// `--allow-other-chip` skips both. An image that says nothing (other tools') is written as before.
 /// A V203 image sent to a CH32V407 left it unable to start (2026-12-23).
 /// ja: 対象を名乗る像(ELF の `.ch32rv.info`、無ければ 0x18 の印。.bin / .hex にも残る)の照合。
-/// `--chip` があればここで family を比べ(exit 23)、無ければ見つけた石と比べる。
+/// `--chip` があればここで family を比べ(exit 23)、見つけた石とはどの経路でも比べる。
 /// `--allow-other-chip` ならどちらもしない。名乗らない像(ほかの道具のもの)は今までどおり書く。
 /// V203 用の像を CH32V407 に書いて起動しなくしたことがある。
 fn take_image_chip(cli: &Cli) -> Result<(), std::process::ExitCode> {
@@ -179,6 +179,10 @@ fn take_image_chip(cli: &Cli) -> Result<(), std::process::ExitCode> {
         .iter()
         .any(|f| asked.contains(f))
     {
+        // The chip is checked against --chip and against the image; once when they are the same.
+        if !name.eq_ignore_ascii_case(chip) {
+            let _ = session::IMAGE_CHIP.set(name.clone());
+        }
         return Ok(());
     }
     Err(cmd_probe::fail(

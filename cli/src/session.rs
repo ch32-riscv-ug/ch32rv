@@ -704,17 +704,67 @@ fn resume_hart(link: &mut WchLink, hart: u32) -> Result<(), ch32rv_dmi::DmiError
 
 /// en: What the image this process writes is built for, as it says itself (an ELF's `.ch32rv.info`, or
 /// the mark at 0x18): a part, or a series when it names no part. Set by `main` for a command that
-/// writes an image, when neither `--chip` nor `--allow-other-chip` was given (with `--chip`, `main` compares the two and the device is checked against `--chip`).
-/// ja: この process が書く像の対象(ELF の `.ch32rv.info` か 0x18 の印)。型番、型番が無ければ系列。`--chip` が
-/// 無いときだけ main が入れる(あれば main が像と `--chip` を比べ、実物は `--chip` と照合する)。
+/// writes an image, unless `--allow-other-chip` was given or `--chip` names the same (then the device is
+/// checked against that).
+/// ja: この process が書く像の対象(ELF の `.ch32rv.info` か 0x18 の印)。型番、型番が無ければ系列。main が
+/// 入れる。`--allow-other-chip` のときと、`--chip` が同じ名前のとき(実物は `--chip` と照合する)は入れない。
 pub(crate) static IMAGE_CHIP: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
 /// The way out of a wrong refusal.
 pub(crate) const IMAGE_CHIP_HINT: &str =
     "build it for this chip, or pick the other board; to write it anyway pass --allow-other-chip";
 
+/// Who names the part: `--chip`, or the image itself.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Says {
+    Chip,
+    Image,
+}
+
+/// en: Act on a part-number match ([`ch32rv_target::ChipMatch`]), the same on every route: another
+/// chip is `Err` (the caller refuses, exit 23), a near one a `chip-part-differs` warning, given
+/// once. `there` leads the name of the chip found (`the detected`, `the board's`), `id` follows it.
+/// ja: 型番の照合の結果の扱い。どの経路でも同じ: 別の石は `Err`(断る、exit 23)、近い石は
+/// `chip-part-differs` の warning(同じものは 1 回だけ)。
+pub(crate) fn settle(
+    says: Says,
+    m: ch32rv_target::ChipMatch,
+    there: &str,
+    id: &str,
+) -> Result<(), String> {
+    use ch32rv_target::ChipMatch;
+    let versus = |want: &str, found: &str| match says {
+        Says::Chip => format!("--chip {want} conflicts with {there} {found}{id}"),
+        Says::Image => format!(
+            "the image is built for {want} (it says so itself); {there} chip is {found}{id}"
+        ),
+    };
+    match m {
+        ChipMatch::Same => Ok(()),
+        ChipMatch::Other { want, found, why } if why.is_empty() => Err(versus(&want, &found)),
+        ChipMatch::Other { want, found, why } => Err(format!("{}: {why}", versus(&want, &found))),
+        ChipMatch::Near { want, found } => {
+            static SAID: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+            let msg = format!(
+                "{} {want}, and {there} chip is {found}{id}: another part of the same series that takes the same image, so going on",
+                match says {
+                    Says::Chip => "--chip says",
+                    Says::Image => "the image is built for",
+                }
+            );
+            if let Ok(mut said) = SAID.lock()
+                && !said.contains(&msg)
+            {
+                crate::warn("chip-part-differs", msg.as_str());
+                said.push(msg);
+            }
+            Ok(())
+        }
+    }
+}
+
 /// en: [`IMAGE_CHIP`] against the chip id read, as `--chip` is checked: by family, and a part by
-/// its device id. ja: 読んだ chip id と像の対象の照合(`--chip` と同じく family、型番は device id)。
+/// [`ch32rv_target::Db::match_chip_id`]. ja: 読んだ chip id と像の対象の照合(`--chip` と同じ規則)。
 pub(crate) fn check_image_chip(db: &ch32rv_target::Db, chip_id: u32) -> Result<(), String> {
     let Some(want) = IMAGE_CHIP.get() else {
         return Ok(());
@@ -724,21 +774,24 @@ pub(crate) fn check_image_chip(db: &ch32rv_target::Db, chip_id: u32) -> Result<(
         ch32rv_target::Resolution::Family(f, _) => f,
         ch32rv_target::Resolution::Unknown => return Ok(()),
     };
-    let other = if db
+    let same_family = db
         .families_for_chip_name(want)
         .iter()
-        .any(|f| f.eq_ignore_ascii_case(&detected))
-    {
-        db.sku_conflict(want, chip_id)
-    } else {
-        Some(detected)
+        .any(|f| f.eq_ignore_ascii_case(&detected));
+    let m = match db.match_chip_id(want, chip_id) {
+        ch32rv_target::ChipMatch::Same if !same_family => ch32rv_target::ChipMatch::Other {
+            want: want.clone(),
+            found: detected,
+            why: String::new(),
+        },
+        m => m,
     };
-    match other {
-        Some(o) => Err(format!(
-            "the image is built for {want} (it says so itself); the chip here is {o} (chip id 0x{chip_id:08x})"
-        )),
-        None => Ok(()),
-    }
+    settle(
+        Says::Image,
+        m,
+        "the detected",
+        &format!(" (chip id 0x{chip_id:08x})"),
+    )
 }
 
 /// en: Check an explicit `--chip` against what AttachChip found: fail-closed on a name the DB
@@ -791,14 +844,14 @@ pub(crate) fn check_chip(
             attach.chip_id
         )));
     }
-    // A SKU is checked as that SKU (its device id), not only its family.
-    if let Some(other) = db.sku_conflict(requested, attach.chip_id) {
-        return Err(SessionError::ChipMismatch(format!(
-            "--chip {requested} conflicts with the detected {other} (chip_id 0x{:08x})",
-            attach.chip_id
-        )));
-    }
-    Ok(())
+    // A SKU is checked as that SKU, not only its family.
+    settle(
+        Says::Chip,
+        db.match_chip_id(requested, attach.chip_id),
+        "the detected",
+        &format!(" (chip_id 0x{:08x})", attach.chip_id),
+    )
+    .map_err(SessionError::ChipMismatch)
 }
 
 /// en: `--connect-under-reset` for this process (set once by `main`; every WCH-Link session
