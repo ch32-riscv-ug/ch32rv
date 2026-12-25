@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.69.0 - 2026-12-25
+
 - (EN) Fix: writing an image that goes behind a bootloader (linked at 0x08004000, or in a slot of WeAct's IAP) could erase that bootloader. With `--erase keep-store`, the default, a WCH-Link writing a larger sketch with a STORE to a CH32V20x, V30x or L103 erases the whole chip where that is faster; it no longer does so for an image that does not start at the start of code flash. `flash --erase chip` with such an image is now refused (exit 24) before the probe is opened: it left the sketch with nothing to start it. `ch32rv erase --all` erases everything.
 - (JA) 修正: bootloader の後ろに置く像(0x08004000 にリンクしたもの、WeAct の IAP のスロットのもの)を書くと、その bootloader が消えることがあった。既定の `--erase keep-store` は、WCH-Link で CH32V20x・V30x・L103 に STORE を持つ大きめのスケッチを書くとき、速いほうとして全消去を選ぶ。像が code flash の先頭から始まらないときは、選ばないようにした。そういう像での `flash --erase chip` は、probe を開く前に断る(exit 24。書いたスケッチを起動するものが居なくなっていた)。全部を消すのは `ch32rv erase --all`。
 
