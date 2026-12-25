@@ -269,6 +269,43 @@ pub(crate) fn list() -> Vec<Found> {
     if ch32rv_usb::replay::active() {
         return Vec::new();
     }
+    listed()
+}
+
+/// en: From sysfs alone: hidapi's list and the search for each one's USB device took 0.3 s to over
+/// 1 s on a machine with ~200 USB nodes, and a listing (the IDE's ports) runs this every second.
+/// ja: sysfs だけから。hidapi の一覧と USB device の照合は、USB の node が約 200 の PC で 0.3〜1 秒超
+/// かかり、IDE のポートの一覧は毎秒これを呼ぶ。
+#[cfg(target_os = "linux")]
+fn listed() -> Vec<Found> {
+    ch32rv_usb::hidraw::all()
+        .into_iter()
+        .filter_map(|(topology, n)| {
+            let (kind, usage) = if n.usages().contains(&(USAGE_PAGE, USAGE)) {
+                (Kind::App, (USAGE_PAGE, USAGE))
+            } else if ch32rv_boot::is_bootloader_node(&n) {
+                (Kind::Bootloader, ch32rv_boot::BOOTLOADER_USAGE)
+            } else {
+                return None;
+            };
+            let why_no_position = topology
+                .is_none()
+                .then(|| format!("{} is not on USB", n.path));
+            Some(Found {
+                path: n.path,
+                vid: n.vid,
+                pid: n.pid,
+                kind,
+                topology,
+                why_no_position,
+                usage,
+            })
+        })
+        .collect()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn listed() -> Vec<Found> {
     let Ok(api) = hidapi::HidApi::new() else {
         return Vec::new();
     };
@@ -328,6 +365,10 @@ pub(crate) fn list() -> Vec<Found> {
 /// en: Open the one device `which` names. `Ok(None)`: none (or, by usage, more than one).
 /// ja: `which` の device を開く。`Ok(None)`: 無い(usage では 2 台以上も)。
 fn open(which: &Which) -> Result<Option<Port>, String> {
+    #[cfg(target_os = "linux")]
+    if let Which::At(t) = which {
+        return open_linux_at(t);
+    }
     let api = hidapi::HidApi::new().map_err(|e| e.to_string())?;
     let at_path = match which {
         Which::At(t) => match list()
@@ -368,6 +409,29 @@ fn open(which: &Which) -> Result<Option<Port>, String> {
         return Err(format!("opening the HID serial failed: {hid_err}"));
     };
     ch32rv_usb::hid::HidControl::open(dev, number)
+        .map(|h| Some(Port::Usb(h)))
+        .map_err(|e| format!("opening the HID serial failed: {hid_err}; {e}"))
+}
+
+/// en: Linux: the HID serial at a USB position, from that device's own sysfs
+/// ([`ch32rv_usb::hidraw`]); through its USB node when the hidraw one does not open.
+/// ja: Linux: その位置の HID シリアル(その device の sysfs だけを見る)。hidraw が開けなければ USB ノードで。
+#[cfg(target_os = "linux")]
+fn open_linux_at(topology: &str) -> Result<Option<Port>, String> {
+    if ch32rv_usb::replay::active() {
+        return Ok(None);
+    }
+    let is_serial = |n: &ch32rv_usb::hidraw::HidNode| n.usages().contains(&(USAGE_PAGE, USAGE));
+    let (node, hid_err) = match ch32rv_boot::open_hid_at(topology, is_serial) {
+        None => return Ok(None),
+        Some((_, Ok(d))) => return Ok(Some(Port::Hid(d))),
+        Some((node, Err(e))) => (node, e),
+    };
+    let devs = ch32rv_usb::device::enumerate().map_err(|e| e.to_string())?;
+    let Some(dev) = devs.iter().find(|d| d.topology() == topology) else {
+        return Err(format!("opening the HID serial failed: {hid_err}"));
+    };
+    ch32rv_usb::hid::HidControl::open(dev, node.interface)
         .map(|h| Some(Port::Usb(h)))
         .map_err(|e| format!("opening the HID serial failed: {hid_err}; {e}"))
 }

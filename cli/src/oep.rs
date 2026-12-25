@@ -296,7 +296,9 @@ pub(crate) fn probe_for_listing(dev: &ch32rv_usb::UsbDeviceInfo) -> Option<Probe
             l.set_timeout(quick);
             Probe::connect(l).ok()
         }
-        None => connect_for_listing(&path, quick).ok().map(|(p, _)| p),
+        None => connect_device(dev, true, true, true, Some(quick))
+            .or_else(|| connect_serial(&path, Some(quick)).ok())
+            .map(|(p, _)| p),
     }
 }
 
@@ -381,10 +383,15 @@ impl ch32rv_oep::link::ByteStream for VendorBulk {
     }
 }
 
+#[cfg(target_os = "linux")]
+type HidPipe = ch32rv_usb::hidraw::HidFile;
+#[cfg(not(target_os = "linux"))]
+type HidPipe = hidapi::HidDevice;
+
 /// An OEP HID interface as a link's byte stream: the length-framed stream packed into its vendor
 /// reports (oep-transports §1).
 struct OepHid {
-    dev: hidapi::HidDevice,
+    dev: HidPipe,
     shape: ch32rv_oep::hid::ReportShape,
     writer: ch32rv_oep::hid::HidWriter,
     reader: ch32rv_oep::hid::HidReader,
@@ -394,6 +401,37 @@ struct OepHid {
 
 impl OepHid {
     /// The vendor HID interface of the OEP device `dev`, if it has one that opens.
+    #[cfg(target_os = "linux")]
+    fn open(dev: &ch32rv_usb::UsbDeviceInfo) -> Option<OepHid> {
+        use ch32rv_oep::registry::usb;
+        // From the device's own sysfs, not hidapi's list of every HID device.
+        ch32rv_usb::hidraw::nodes_at(&dev.topology())
+            .into_iter()
+            .filter(|n| {
+                n.usages()
+                    .contains(&(usb::HID_USAGE_PAGE, u16::from(usb::HID_USAGE)))
+            })
+            .find_map(|n| {
+                let h = ch32rv_usb::hidraw::HidFile::open(&n.path).ok()?;
+                Some(Self::with(
+                    h,
+                    ch32rv_oep::hid::vendor_report(&n.descriptor)?,
+                ))
+            })
+    }
+
+    fn with(dev: HidPipe, shape: ch32rv_oep::hid::ReportShape) -> OepHid {
+        OepHid {
+            dev,
+            shape,
+            writer: ch32rv_oep::hid::HidWriter::new(shape),
+            reader: ch32rv_oep::hid::HidReader::new(shape),
+            rx: std::collections::VecDeque::new(),
+        }
+    }
+
+    /// The vendor HID interface of the OEP device `dev`, if it has one that opens.
+    #[cfg(not(target_os = "linux"))]
     fn open(dev: &ch32rv_usb::UsbDeviceInfo) -> Option<OepHid> {
         let api = hidapi::HidApi::new().ok()?;
         for info in api.device_list() {
@@ -413,13 +451,7 @@ impl OepHid {
                 continue;
             };
             if let Some(shape) = ch32rv_oep::hid::vendor_report(&desc[..n]) {
-                return Some(OepHid {
-                    dev: h,
-                    shape,
-                    writer: ch32rv_oep::hid::HidWriter::new(shape),
-                    reader: ch32rv_oep::hid::HidReader::new(shape),
-                    rx: std::collections::VecDeque::new(),
-                });
+                return Some(Self::with(h, shape));
             }
         }
         None
@@ -437,10 +469,13 @@ impl ch32rv_oep::link::ByteStream for OepHid {
     fn read_timeout(&mut self, buf: &mut [u8], timeout: Duration) -> std::io::Result<usize> {
         if self.rx.is_empty() {
             let mut r = vec![0u8; 1 + self.shape.input];
-            let ms = i32::try_from(timeout.as_millis().max(1)).unwrap_or(i32::MAX);
+            #[cfg(target_os = "linux")]
+            let wait = timeout.max(Duration::from_millis(1));
+            #[cfg(not(target_os = "linux"))]
+            let wait = i32::try_from(timeout.as_millis().max(1)).unwrap_or(i32::MAX);
             let n = self
                 .dev
-                .read_timeout(&mut r, ms)
+                .read_timeout(&mut r, wait)
                 .map_err(std::io::Error::other)?;
             for frame in self.reader.push(&r[..n]) {
                 self.rx.extend(frame);
@@ -466,27 +501,6 @@ pub(crate) fn connect_upstream(
     via: Option<&Via>,
     timeout: Option<Duration>,
 ) -> Result<(Probe, &'static str), String> {
-    connect_ordered(path, via, timeout, false)
-}
-
-/// en: For discovery's lock-free reads (oep-workflow §3.3): the probe's HID first, which no other
-/// tool holds and which does not contend with a monitor for the serial port (TIOCEXCL) or leave
-/// DTR on a bound CDC; then vendor bulk, then the serial port.
-/// ja: discovery の lock 無しの読み出し用。HID を先に(他の道具が握らず、monitor と serial port を
-/// 取り合わず、bind のある CDC に DTR を残さない)、次に vendor bulk、最後に serial port。
-pub(crate) fn connect_for_listing(
-    path: &str,
-    timeout: Duration,
-) -> Result<(Probe, &'static str), String> {
-    connect_ordered(path, None, Some(timeout), true)
-}
-
-fn connect_ordered(
-    path: &str,
-    via: Option<&Via>,
-    timeout: Option<Duration>,
-    hid_first: bool,
-) -> Result<(Probe, &'static str), String> {
     let (bulk, hid, serial) = match via {
         None | Some(Via::Usb) => (true, true, true),
         Some(Via::Bulk) => (true, false, false),
@@ -508,7 +522,7 @@ fn connect_ordered(
         })
         .flatten();
     if let Some(d) = &dev
-        && let Some(found) = connect_device(d, bulk, hid, hid_first, timeout)
+        && let Some(found) = connect_device(d, bulk, hid, false, timeout)
     {
         return Ok(found);
     }
@@ -523,6 +537,11 @@ fn connect_ordered(
             "the OEP device behind {path} did not answer on its {what} interface"
         ));
     }
+    connect_serial(path, timeout)
+}
+
+/// The probe behind the serial port `path`, on the port itself.
+fn connect_serial(path: &str, timeout: Option<Duration>) -> Result<(Probe, &'static str), String> {
     let mut link = ch32rv_oep::link::open_serial(path).map_err(|e| match &e {
         ch32rv_oep::link::LinkError::Io(io)
             if io.kind() == std::io::ErrorKind::PermissionDenied =>
@@ -544,7 +563,9 @@ fn connect_ordered(
 const TOPOLOGY: &str = "topology:";
 
 /// en: Connect to an OEP device on its vendor HID and / or vendor bulk interface (HID first when
-/// `hid_first`), without its serial port. The transport it answered on comes back with it.
+/// `hid_first`), without its serial port. HID first is for discovery's lock-free
+/// reads (oep-workflow §3.3): no other tool holds it, it does not contend with a monitor for the
+/// serial port (TIOCEXCL) and leaves no DTR on a bound CDC. The transport it answered on comes back with it.
 /// ja: OEP の device に vendor HID / vendor bulk でつなぐ(`hid_first` なら HID が先)。serial port は
 /// 使わない。答えた transport も返す。
 fn connect_device(

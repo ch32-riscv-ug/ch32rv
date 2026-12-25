@@ -17,6 +17,8 @@ pub mod capture;
 pub mod device;
 pub mod dfu;
 pub mod hid;
+#[cfg(target_os = "linux")]
+pub mod hidraw;
 pub mod interrupt;
 pub mod lock;
 pub mod pipe;

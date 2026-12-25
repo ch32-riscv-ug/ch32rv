@@ -22,7 +22,7 @@ serde_json = { workspace = true }
 # en: the user id for the per-user runtime dir when XDG_RUNTIME_DIR is not set
 # ja: XDG_RUNTIME_DIR が無いときの利用者ごとの runtime dir の uid
 [target.'cfg(unix)'.dependencies]
-rustix = { workspace = true, features = ["process"] }
+rustix = { workspace = true, features = ["event", "fs", "process"] }
 
 [target.'cfg(windows)'.dependencies]
 ch32rv-usb-wch-win = { workspace = true }

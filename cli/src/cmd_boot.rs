@@ -236,14 +236,6 @@ pub(crate) fn hid_position(d: &str) -> Result<&str, (String, String)> {
     }
 }
 
-/// en: Open the bootloader, waiting up to `wait` for it to appear. The bootloader is entered by
-/// hand (UIAPduino: RESET held while plugging in, then released at once), so the first miss
-/// prints how, once, on stderr - also under `--progress none`, since the IDE shows only that.
-/// Right after it appears the OS may not have granted access to the node yet, so open failures
-/// are retried too once we have been waiting. Replay never waits.
-/// ja: bootloader を最大 `wait` 待って開く。入るのは手動なので、最初に見つからなかったときに
-/// 入り方を stderr へ 1 回出す(IDE はそれしか見せないので `--progress none` でも出す)。現れた
-/// 直後は OS がノードの権限をまだ付けていないことがあるので、待っていた場合は open の失敗も再試行する。
 /// en: How long a bootloader asked for (DFU_DETACH / CMD 'B') is waited for at least (it shows
 /// up in 0.3-0.6 s). ja: 頼んだ bootloader を待つ最短時間。
 const SOFTUSB_BOOT_WAIT: Duration = Duration::from_secs(3);
@@ -305,6 +297,11 @@ fn detach_soft_usb_app(topology: Option<&str>) -> Result<bool, String> {
     if ch32rv_usb::replay::active() {
         return Ok(false);
     }
+    // Nothing there to detach: known without listing every device.
+    #[cfg(target_os = "linux")]
+    if topology.is_some_and(|t| !ch32rv_usb::hidraw::dfu_runtime_at(t)) {
+        return Ok(false);
+    }
     let mut apps = ch32rv_usb::enumerate()
         .unwrap_or_default()
         .into_iter()
@@ -333,13 +330,49 @@ fn detach_soft_usb_app(topology: Option<&str>) -> Result<bool, String> {
     }
 }
 
+/// en: Whether a device is at `topology` that is no application to ask for its bootloader.
+/// ja: `topology` に、bootloader を頼める相手ではない device が居るか。
+fn no_entry_at(topology: &str) -> bool {
+    #[cfg(target_os = "linux")]
+    if !ch32rv_usb::hidraw::device_at(topology) {
+        return false;
+    }
+    ch32rv_usb::enumerate().is_ok_and(|v| {
+        let here: Vec<_> = v.iter().filter(|d| d.topology() == topology).collect();
+        !here.is_empty() && !here.iter().any(|d| crate::cmd_isp::is_soft_usb_app(d))
+    }) && !crate::hid_serial::list()
+        .iter()
+        .any(|f| f.kind == crate::hid_serial::Kind::App && f.topology.as_deref() == Some(topology))
+}
+
+/// en: Open the bootloader, waiting up to `wait` for it to appear. The bootloader is entered by
+/// hand (UIAPduino: RESET held while plugging in, then released at once), so the first miss
+/// prints how, once, on stderr - also under `--progress none`, since the IDE shows only that.
+/// Right after it appears the OS may not have granted access to the node yet, so open failures
+/// are retried too once we have been waiting. Replay never waits. An application not asked yet is
+/// asked also when it only shows up meanwhile: a board on its way back from the write before
+/// (refused, say) takes about a second to be there again.
+/// ja: bootloader を最大 `wait` 待って開く。入るのは手動なので、最初に見つからなかったときに
+/// 入り方を stderr へ 1 回出す(IDE はそれしか見せないので `--progress none` でも出す)。現れた
+/// 直後は OS がノードの権限をまだ付けていないことがあるので、待っていた場合は open の失敗も再試行する。
+/// まだ頼んでいなければ、待つ間に現れたアプリにも頼む(直前の書き込みを断った後などは、ボードが
+/// 戻るのに 1 秒ほどかかる)。
 fn open_waiting(
     usb_id: Option<(u16, u16)>,
     topology: Option<&str>,
     wait: Duration,
 ) -> Result<HidBoot, HidBootError> {
-    let mut deadline = Instant::now() + wait;
+    let started = Instant::now();
+    let mut deadline = started + wait;
     let mut waiting = false;
+    let id = usb_id.map_or("1209:b803 or 1209:b003".to_owned(), |(v, p)| {
+        format!("{v:04x}:{p:04x}")
+    });
+    // Whether the user knows what is waited for: the request sent, or the RESET hint.
+    let mut told = false;
+    // When to look for an application to ask again, and why the last one could not be asked.
+    let mut next_ask = started;
+    let mut not_asked: Option<String> = None;
     // When the application was asked for its bootloader (and the RESET hint is still to come).
     let mut asked_at: Option<Instant> = None;
     // How, the last request and how many went out.
@@ -347,6 +380,8 @@ fn open_waiting(
     let mut last_ask = Instant::now();
     let mut asks = 0u32;
     let mut countdown = crate::cmd_isp::Countdown::new(deadline);
+    // When a bootloader there from the start first failed.
+    let mut failing: Option<Instant> = None;
     loop {
         let err = match HidBoot::open_at(usb_id, topology) {
             Ok(boot) => {
@@ -366,6 +401,18 @@ fn open_waiting(
             HidBootError::Init(_) | HidBootError::Transfer(_) => waiting,
             _ => false,
         };
+        // en: One there from the start may be on its way out (the write before it was refused a
+        // moment ago, and the board is restarting), or be so new that its node is not this
+        // user's yet: look again for a second. ja: 始めから居たものは、去るところ(直前の書き込みを
+        // 断って再起動中)か、現れたばかりで権限がまだ無いことがある。1 秒は見直す。
+        if !retry
+            && matches!(err, HidBootError::Transfer(_))
+            && !ch32rv_usb::replay::active()
+            && failing.get_or_insert_with(Instant::now).elapsed() < Duration::from_secs(1)
+        {
+            std::thread::sleep(Duration::from_millis(50));
+            continue;
+        }
         if !retry || ch32rv_usb::replay::active() {
             return Err(err);
         }
@@ -377,25 +424,34 @@ fn open_waiting(
         // ja: まだ居ない: ソフトウェア USB のアプリ(位置の指定があればその位置のもの)に bootloader
         // を頼む(DFU_DETACH、無ければ HID シリアルの CMD 'B')。同じ位置に、--wait が無くても
         // 1 秒足らずで bootloader が出る。
-        let asked =
-            if !waiting && matches!(err, HidBootError::NotFound(..) | HidBootError::NotAt(_)) {
-                match ask_soft_usb_app(topology) {
-                    Ok(a) => a,
-                    Err(e) => {
-                        eprintln!("could not ask the application for its bootloader: {e}");
-                        None
-                    }
+        let missing = matches!(err, HidBootError::NotFound(..) | HidBootError::NotAt(_));
+        if asks == 0 && missing && Instant::now() >= next_ask {
+            let asked = ask_soft_usb_app(topology);
+            // Looking for an application lists every device, but for a position on Linux.
+            next_ask = Instant::now()
+                + match &asked {
+                    Ok(_) if cfg!(target_os = "linux") && topology.is_some() => Duration::ZERO,
+                    Ok(_) => Duration::from_secs(1),
+                    Err(_) => Duration::from_millis(300),
+                };
+            not_asked = None;
+            match asked {
+                Ok(Some(a)) => {
+                    how = a;
+                    deadline = deadline.max(Instant::now() + SOFTUSB_BOOT_WAIT);
+                    countdown = crate::cmd_isp::Countdown::new(deadline);
+                    asked_at = Some(Instant::now());
+                    last_ask = Instant::now();
+                    asks = 1;
+                    told = true;
+                    eprintln!(
+                        "sent the application {}; waiting for its HID bootloader ({id}) ...",
+                        a.what()
+                    );
                 }
-            } else {
-                None
-            };
-        if let Some(a) = asked {
-            how = a;
-            deadline = deadline.max(Instant::now() + SOFTUSB_BOOT_WAIT);
-            countdown = crate::cmd_isp::Countdown::new(deadline);
-            asked_at = Some(Instant::now());
-            last_ask = Instant::now();
-            asks = 1;
+                Ok(None) => {}
+                Err(e) => not_asked = Some(e),
+            }
         }
         // en: A request lost on the way looks like one taken: while the application is still
         // there a while on (its bootloader shows up 0.3-0.6 s after one taken, and the
@@ -434,39 +490,22 @@ fn open_waiting(
                 eprintln!("  (a board with no HID bootloader is written over a debug probe)");
             }
         }
-        if Instant::now() >= deadline {
-            return Err(err);
-        }
-        if !waiting {
-            waiting = true;
-            let id = usb_id.map_or("1209:b803 or 1209:b003".to_owned(), |(v, p)| {
-                format!("{v:04x}:{p:04x}")
-            });
-            if let Some(a) = asked {
+        let over = Instant::now() >= deadline;
+        // en: Said a second on, or at the end: an application just coming up can be asked by then.
+        // ja: 1 秒たってから(か最後に)言う。現れかけのアプリなら、それまでに頼める。
+        if !told && (over || started.elapsed() >= Duration::from_secs(1)) {
+            told = true;
+            if let Some(e) = &not_asked {
+                eprintln!("could not ask the application for its bootloader: {e}");
+            } else if let Some(t) = topology.filter(|t| !over && no_entry_at(t)) {
+                // en: Why, so the RESET hint that follows is not a mystery ([core]: a sketch with
+                // neither entry). ja: 続く RESET の案内が唐突にならないように理由を言う。
                 eprintln!(
-                    "sent the application {}; waiting for its HID bootloader ({id}) ...",
-                    a.what()
+                    "the application at {t} has neither a DFU run-time interface named CH32RV \
+                     nor the HID serial, so it cannot be sent to its bootloader"
                 );
-            } else {
-                // en: An application is at the position but could not be asked: say why, so the
-                // RESET hint that follows is not a mystery ([core]: a sketch with neither entry).
-                // ja: その位置にアプリが居るのに頼めない: 理由を言う(続く RESET の案内が唐突にならない
-                // ように。[core] の指摘: 入り口の無いスケッチ)。
-                if let Some(t) = topology
-                    && !ch32rv_usb::replay::active()
-                    && ch32rv_usb::enumerate().is_ok_and(|v| {
-                        let here: Vec<_> = v.iter().filter(|d| d.topology() == t).collect();
-                        !here.is_empty() && !here.iter().any(|d| crate::cmd_isp::is_soft_usb_app(d))
-                    })
-                    && !crate::hid_serial::list().iter().any(|f| {
-                        f.kind == crate::hid_serial::Kind::App && f.topology.as_deref() == Some(t)
-                    })
-                {
-                    eprintln!(
-                        "the application at {t} has neither a DFU run-time interface named CH32RV \
-                         nor the HID serial, so it cannot be sent to its bootloader"
-                    );
-                }
+            }
+            if !over {
                 eprintln!(
                     "waiting up to {} s for the HID bootloader ({id}) ...",
                     wait.as_secs()
@@ -474,6 +513,10 @@ fn open_waiting(
                 eprintln!("  {HID_ENTRY}");
             }
         }
+        if over {
+            return Err(err);
+        }
+        waiting = true;
         countdown.tick();
         // en: Closer while an asked application's bootloader is due (it shows up in under a
         // second, and on Linux a look at the position is a few sysfs reads).

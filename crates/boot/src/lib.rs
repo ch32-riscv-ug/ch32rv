@@ -46,6 +46,12 @@ pub fn is_bootloader_descriptor(usage_page: u16, usage: u16, path: &std::ffi::CS
     true
 }
 
+/// The same for an interface read from Linux's sysfs.
+#[cfg(target_os = "linux")]
+pub fn is_bootloader_node(n: &ch32rv_usb::hidraw::HidNode) -> bool {
+    n.usages().contains(&BOOTLOADER_USAGE) && has_feature_id(&n.descriptor, REPORT_ID)
+}
+
 /// en: Whether a HID report descriptor declares a Feature main item while Report ID is `id`
 /// (short items only; long items are skipped).
 /// ja: 記述子に Report ID `id` の Feature があるか(短い item だけを読む)。
@@ -74,6 +80,51 @@ pub fn has_feature_id(desc: &[u8], id: u8) -> bool {
     }
     false
 }
+
+/// en: Linux: open the HID interface at the USB position `topology` that `pick` takes; `None` when
+/// none is there. The first use in a process takes 0.3 to 1 s (hidapi lists every HID device each
+/// time an API is made, so one is made and kept), and a board that restarts meanwhile comes back
+/// with the same `/dev/hidrawN` as something else: the position is read again before the open and
+/// after it.
+/// ja: Linux: その位置の HID の口のうち `pick` が選ぶものを開く。居なければ `None`。hidapi は API を
+/// 作るたびに全 HID を列挙して 0.3〜1 秒かかる(作るのは process に 1 つ)。その間に再起動したボードは、
+/// 同じ `/dev/hidrawN` で別のものとして戻るので、開く直前と直後に位置を見直す。
+#[cfg(target_os = "linux")]
+pub fn open_hid_at(
+    topology: &str,
+    pick: impl Fn(&ch32rv_usb::hidraw::HidNode) -> bool,
+) -> Option<(ch32rv_usb::hidraw::HidNode, Result<HidDevice, String>)> {
+    let look = || {
+        ch32rv_usb::hidraw::nodes_at(topology)
+            .into_iter()
+            .find(&pick)
+    };
+    look()?;
+    let api = kept_hid_api();
+    let node = look()?;
+    let opened = api.and_then(|api| {
+        let path = std::ffi::CString::new(node.path.as_str()).map_err(|e| e.to_string())?;
+        api.open_path(&path).map_err(|e| e.to_string())
+    });
+    (look().as_ref() == Some(&node)).then_some((node, opened))
+}
+
+/// The process's one hidapi API: one thread makes it, and the others wait for it.
+#[cfg(target_os = "linux")]
+fn kept_hid_api() -> Result<&'static HidApi, String> {
+    static API: std::sync::OnceLock<HidApi> = std::sync::OnceLock::new();
+    static MAKING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    if let Some(api) = API.get() {
+        return Ok(api);
+    }
+    let _making = MAKING.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(api) = API.get() {
+        return Ok(api);
+    }
+    let new = HidApi::new().map_err(|e| e.to_string())?;
+    Ok(API.get_or_init(|| new))
+}
+
 pub const V003_FLASH_BASE: u32 = 0x0800_0000;
 pub const V003_FLASH_SIZE: usize = 16 * 1024;
 const SECTOR_SIZE: usize = 64;
@@ -377,10 +428,8 @@ impl HidBoot {
         }
 
         #[cfg(target_os = "linux")]
-        if let Some(t) = topology
-            && let Some(opened) = Self::open_linux_at(ids, t)
-        {
-            return opened;
+        if let Some(t) = topology {
+            return Self::open_linux_at(usb_id, t);
         }
         let api = HidApi::new().map_err(|e| HidBootError::Init(e.to_string()))?;
         // en: The interfaces at `topology`: the OS's own link from a HID interface to its USB
@@ -441,74 +490,29 @@ impl HidBoot {
         Err(HidBootError::NotFound(id_list(ids)))
     }
 
-    /// en: Linux, a position named: the USB device there from sysfs, with no HID enumeration (a
-    /// few hundred milliseconds on a bench of HID devices, each time round while a bootloader is
-    /// awaited after DFU_DETACH; its hidraw node was there 0.7 s before it was found). Nothing
-    /// there, or no hidraw node under it yet: not there (`NotAt`). A known bootloader ID with a
-    /// hidraw node: opened by its node. Anything else (an ID only the report descriptor tells):
-    /// `None`, for the enumeration.
-    /// ja: Linux で位置の指定があるとき、HID を列挙せずに sysfs で見る(列挙は 1 回数百 ms。DFU_DETACH
-    /// の後に待つ間、毎回かかり、hidraw ができてから 0.7 s 後に見つけていた)。何も無い・hidraw が
-    /// まだ無ければ NotAt、既知の ID なら hidraw を直接開く。それ以外は列挙に任せる(`None`)。
+    /// en: Linux, a position named: the HID interfaces of the device there, from its own sysfs
+    /// ([`ch32rv_usb::hidraw`]). The bootloader is one with a known ID (or the one asked for), or
+    /// with its report descriptor; anything else there, as the application still running, is not it
+    /// (`NotAt`), and nothing more is listed: it is looked for many times over while awaited.
+    /// ja: Linux で位置の指定があるとき、その device の sysfs だけを見る。既知の ID(指定があればその ID)
+    /// か、記述子が bootloader のもの。ほかのもの(まだ走っているアプリなど)なら NotAt とし、全体は
+    /// 列挙しない(待つ間に何度も見るため)。
     #[cfg(target_os = "linux")]
-    fn open_linux_at(ids: &[(u16, u16)], topology: &str) -> Option<Result<Self, HidBootError>> {
-        let dir = std::path::Path::new("/sys/bus/usb/devices").join(topology);
-        let read = |name: &str| {
-            std::fs::read_to_string(dir.join(name))
-                .ok()
-                .map(|v| v.trim().to_owned())
-        };
-        let not_at = || Some(Err(HidBootError::NotAt(topology.to_owned())));
-        let hex = |name: &str| read(name).and_then(|v| u16::from_str_radix(&v, 16).ok());
-        let (Some(vid), Some(pid)) = (hex("idVendor"), hex("idProduct")) else {
-            return not_at();
-        };
-        // <topology>/<topology>:<cfg>.<itf>/<hid device>/hidraw/hidrawN
-        let node = std::fs::read_dir(&dir)
-            .ok()?
-            .flatten()
-            .filter(|e| {
-                e.file_name()
-                    .to_string_lossy()
-                    .starts_with(&format!("{topology}:"))
-            })
-            .flat_map(|itf| {
-                std::fs::read_dir(itf.path())
-                    .into_iter()
-                    .flatten()
-                    .flatten()
-            })
-            .flat_map(|hid| {
-                std::fs::read_dir(hid.path().join("hidraw"))
-                    .into_iter()
-                    .flatten()
-                    .flatten()
-            })
-            .map(|n| n.file_name().to_string_lossy().into_owned())
-            .find(|n| n.starts_with("hidraw"));
-        let Some(node) = node else {
-            return not_at();
-        };
-        if !ids.contains(&(vid, pid)) {
-            return None;
-        }
-        let path = format!("/dev/{node}");
+    fn open_linux_at(usb_id: Option<(u16, u16)>, topology: &str) -> Result<Self, HidBootError> {
+        let (node, opened) = open_hid_at(topology, |n| match usb_id {
+            Some(id) => (n.vid, n.pid) == id,
+            None => DEFAULT_HID_IDS.contains(&(n.vid, n.pid)) || is_bootloader_node(n),
+        })
+        .ok_or_else(|| HidBootError::NotAt(topology.to_owned()))?;
         ch32rv_usb::capture::record_hid_device(
-            vid,
-            pid,
-            read("serial").as_deref(),
-            &path,
-            read("product").as_deref(),
+            node.vid,
+            node.pid,
+            node.serial.as_deref(),
+            &node.path,
+            node.product.as_deref(),
         );
-        let opened = (|| {
-            let api = HidApi::new().map_err(|e| HidBootError::Init(e.to_string()))?;
-            let c = std::ffi::CString::new(path.clone()).map_err(|_| HidBootError::Payload)?;
-            let device = api
-                .open_path(&c)
-                .map_err(|e| HidBootError::Transfer(e.to_string()))?;
-            Self::start(device, vid, pid)
-        })();
-        Some(opened)
+        let device = opened.map_err(HidBootError::Transfer)?;
+        Self::start(device, node.vid, node.pid)
     }
 
     /// The bootloader opened: told how long a report it takes, and halted waiting (HALT_WAIT).

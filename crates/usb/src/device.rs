@@ -453,28 +453,13 @@ impl UsbDeviceInfo {
         }
     }
 
-    /// Linux: the `/dev` nodes of `/sys/class/<class>` whose device lives under this USB device.
+    /// Linux: the `/dev` nodes of `class` (`tty`, `hidraw`) under this USB device.
     #[cfg(target_os = "linux")]
     fn class_nodes(&self, class: &str) -> Vec<String> {
         let Inner::Nusb(nusb) = &self.inner else {
             return Vec::new();
         };
-        let Ok(dev_path) = nusb.sysfs_path().canonicalize() else {
-            return Vec::new();
-        };
-        let Ok(entries) = std::fs::read_dir(format!("/sys/class/{class}")) else {
-            return Vec::new();
-        };
-        let mut nodes: Vec<String> = entries
-            .flatten()
-            .filter_map(|e| {
-                let name = e.file_name().to_string_lossy().into_owned();
-                let real = e.path().canonicalize().ok()?;
-                real.starts_with(&dev_path).then(|| format!("/dev/{name}"))
-            })
-            .collect();
-        nodes.sort();
-        nodes
+        crate::hidraw::class_nodes(nusb.sysfs_path(), class)
     }
 
     /// en: Open the device and claim one interface with one bulk OUT/IN endpoint pair.
@@ -628,9 +613,18 @@ pub fn device_of_hid<'a>(
 ) -> Result<&'a UsbDeviceInfo, String> {
     #[cfg(target_os = "linux")]
     {
-        devs.iter()
-            .filter(|d| d.hidraw_nodes().iter().any(|n| n == hid_path))
-            .max_by_key(|d| d.topology().len())
+        // The node's own path in sysfs names every USB device it is under, the nearest last.
+        let name = hid_path.trim_start_matches("/dev/");
+        let real = std::fs::canonicalize(format!("/sys/class/hidraw/{name}"))
+            .map_err(|e| format!("{hid_path} in sysfs: {e}"))?;
+        real.iter()
+            .rev()
+            .find_map(|part| {
+                devs.iter().find(|d| match &d.inner {
+                    Inner::Nusb(n) => n.sysfs_path().file_name() == Some(part),
+                    Inner::Replay(_) => false,
+                })
+            })
             .ok_or_else(|| format!("no USB device lists {hid_path} in sysfs"))
     }
     #[cfg(windows)]

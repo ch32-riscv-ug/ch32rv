@@ -200,11 +200,27 @@ fn oep_ports() -> Vec<Value> {
     let mut out = Vec::new();
     let devices = crate::oep::oep_devices();
     let on_usb: Vec<String> = devices.iter().map(crate::oep::probe_id).collect();
-    for dev in devices {
-        out.extend(oep_device_ports(dev));
+    // All at once: one after another, 13 probes took over 14 s on a busy machine.
+    let reads: Vec<_> = devices
+        .into_iter()
+        .map(|dev| with_this_enumeration(move || oep_device_ports(dev)))
+        .collect();
+    for r in reads {
+        out.extend(r.join().unwrap_or_default());
     }
     out.extend(net_oep_ports(&on_usb));
     out
+}
+
+/// `f` on a thread of its own, with this thread's enumeration ([`ch32rv_usb::with_one_enumeration`]).
+fn with_this_enumeration<T: Send + 'static>(
+    f: impl FnOnce() -> T + Send + 'static,
+) -> std::thread::JoinHandle<T> {
+    let snapshot = ch32rv_usb::current_enumeration();
+    std::thread::spawn(move || match snapshot {
+        Some(devs) => ch32rv_usb::with_enumeration(devs, f),
+        None => f(),
+    })
 }
 
 /// One USB OEP probe's ports (its labels read), or the unit when this user may not open it.
@@ -264,19 +280,10 @@ const OTA_MISSES: u32 = 3;
 struct OtaView {
     /// Each port and how many rounds it has been silent.
     known: Vec<(Value, u32)>,
-    at: Option<std::time::Instant>,
 }
 
 impl OtaView {
-    fn ports(&mut self) -> Vec<Value> {
-        if self.at.is_none_or(|t| t.elapsed() >= SYNC_OTA_EVERY) {
-            self.heard(crate::cmd_ota::ota_ports());
-        }
-        self.known.iter().map(|(p, _)| p.clone()).collect()
-    }
-
     fn heard(&mut self, now: Vec<Value>) {
-        self.at = Some(std::time::Instant::now());
         for (_, misses) in &mut self.known {
             *misses += 1;
         }
@@ -294,64 +301,167 @@ impl OtaView {
     }
 }
 
-/// en: Sync mode's view of the ports. USB is enumerated every round (it opens nothing); a USB OEP
-/// probe's labels are read once when it appears (a read opens its serial port) and kept while it
-/// stays; the network is browsed now and then.
-/// ja: sync mode の一覧。USB は毎回列挙(何も開かない)。USB の OEP の probe のラベルは現れたときに
-/// 1 回読み(serial port を開くので)、居る間は覚えておく。ネットワークは時々探す。
-#[derive(Default)]
-struct SyncView {
-    oep: std::collections::HashMap<String, Vec<Value>>,
-    net: Vec<Value>,
-    net_at: Option<std::time::Instant>,
-    ota: OtaView,
+/// What a thread of sync mode found.
+enum Heard {
+    /// A USB OEP probe's ports, by its id.
+    Oep(String, Vec<Value>),
+    Net(Vec<Value>),
+    Ota(Vec<Value>),
 }
 
-/// en: The ports that need nothing opened (WCH-Links, HID / ISP bootloaders, CH32RV applications,
-/// the waiting port): sync mode says these first, so that a port is known within arduino-cli's 1 s
-/// wait at an upload - the whole first round (OEP labels read) took 6 s on the bench, and an
-/// upload to a port not yet known goes out with the protocol `serial`.
-/// ja: 何も開かずに分かるポート。sync mode はこれを先に出す(書き込みの時の arduino-cli の待ちは
-/// 1 秒。OEP のラベルを読む最初の 1 周は台で 6 秒かかり、まだ知らない port への書き込みは
-/// protocol `serial` で出ていった)。
-fn quick_ports() -> Vec<Value> {
-    ch32rv_usb::with_one_enumeration(|| {
-        let mut ports = wchlink_ports();
-        ports.extend(hid_ports());
-        ports.extend(isp_route_ports());
-        ports.extend(crate::cmd_iap::iap_ports());
-        ports.push(waiting_port());
-        ports
-    })
+/// en: How long a USB OEP probe that gave no ports is left alone before it is read again (another
+/// tool had it, or it was slow on a busy machine). ja: 口を返さなかった OEP の probe を読み直すまで。
+const SYNC_OEP_AGAIN: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// en: How many USB OEP probes sync mode reads at a time. Linux opens one hidraw node at a time and
+/// takes 50 ms for each, and what is written to the open ones waits meanwhile: with 13 probes at
+/// once none was known before the last had been opened. Two, so that one that hangs does not stop
+/// the rest. ja: sync mode が同時に読む USB の OEP の probe の数。Linux は hidraw を 1 つずつ、
+/// 1 つ 50 ms で開き、その間は開いてあるものへの書き込みも待つ(13 台を同時に始めると、最後の 1 台を
+/// 開くまで 1 台も分からなかった)。1 台が止まっても残りが進むように 2。
+const SYNC_OEP_READERS: usize = 2;
+
+/// en: Sync mode's view of the ports. USB is enumerated every round (it opens nothing), and what
+/// that alone tells - WCH-Links, HID / ISP bootloaders, CH32RV applications, the waiting port - is
+/// said first, so that a port is known within arduino-cli's 1 s wait at an upload (one not yet
+/// known goes out with the protocol `serial`, or fails with `port not found`). Everything slower
+/// has a thread of its own and is said when it comes: a USB OEP probe's labels, read once when it
+/// appears (a read opens its serial port) and kept while it stays; the network's OEP probes and
+/// the boards that take the UDP upload, asked now and then.
+/// ja: sync mode の一覧。USB は毎回列挙し(何も開かない)、それだけで分かるものを先に出す(書き込みの
+/// 時の arduino-cli の待ちは 1 秒。まだ知らない port は protocol `serial` になるか `port not found`
+/// になる)。遅いものは別々の thread で調べ、分かったものから出す: USB の OEP の probe のラベル(現れた
+/// ときに 1 回だけ読み、居る間は覚えておく。serial port を開くので)、ネットワークの OEP の probe と
+/// UDP で書けるボード(時々探す)。
+struct SyncView {
+    /// The ports the last enumeration told.
+    quick: Vec<Value>,
+    /// The USB OEP probes there by the last enumeration.
+    on_usb: Vec<String>,
+    oep: std::collections::HashMap<String, (Vec<Value>, std::time::Instant)>,
+    reading: Vec<String>,
+    net: Vec<Value>,
+    ota: OtaView,
+    /// When the network was last asked; none is asked while one is out.
+    net_at: Option<std::time::Instant>,
+    ota_at: Option<std::time::Instant>,
+    asking: (bool, bool),
+    say: std::sync::mpsc::Sender<Heard>,
+    hear: std::sync::mpsc::Receiver<Heard>,
 }
 
 impl SyncView {
-    fn ports(&mut self) -> Vec<Value> {
+    fn new() -> Self {
+        let (say, hear) = std::sync::mpsc::channel();
+        Self {
+            quick: Vec::new(),
+            on_usb: Vec::new(),
+            oep: std::collections::HashMap::new(),
+            reading: Vec::new(),
+            net: Vec::new(),
+            ota: OtaView::default(),
+            net_at: None,
+            ota_at: None,
+            asking: (false, false),
+            say,
+            hear,
+        }
+    }
+
+    /// en: One enumeration: the quick ports, told to `now` before the reads it leads to start (they
+    /// compete for a busy machine). ja: 1 回の列挙。すぐ分かる port を `now` に渡してから、読み始める。
+    fn look(&mut self, mut now: impl FnMut(&Self)) {
         ch32rv_usb::with_one_enumeration(|| {
-            let mut ports = wchlink_ports();
+            self.quick = wchlink_ports();
+            self.quick.extend(hid_ports());
+            self.quick.extend(isp_route_ports());
+            self.quick.extend(crate::cmd_iap::iap_ports());
+            self.quick.push(waiting_port());
             let devices = crate::oep::oep_devices();
-            let on_usb: Vec<String> = devices.iter().map(crate::oep::probe_id).collect();
-            self.oep.retain(|id, _| on_usb.contains(id));
+            self.on_usb = devices.iter().map(crate::oep::probe_id).collect();
+            let on_usb = &self.on_usb;
+            self.oep.retain(|id, (ports, at)| {
+                on_usb.contains(id) && (!ports.is_empty() || at.elapsed() < SYNC_OEP_AGAIN)
+            });
+            now(self);
+            let mut unread = std::collections::VecDeque::new();
             for dev in devices {
                 let id = crate::oep::probe_id(&dev);
-                if !self.oep.contains_key(&id) {
-                    let listed = oep_device_ports(dev);
-                    self.oep.insert(id.clone(), listed);
+                if !self.oep.contains_key(&id) && !self.reading.contains(&id) {
+                    self.reading.push(id.clone());
+                    unread.push_back((id, dev));
                 }
-                ports.extend(self.oep[&id].iter().cloned());
             }
-            if self.net_at.is_none_or(|t| t.elapsed() >= SYNC_NET_EVERY) {
-                self.net = net_oep_ports(&on_usb);
-                self.net_at = Some(std::time::Instant::now());
+            let readers = unread.len().min(SYNC_OEP_READERS);
+            let unread = std::sync::Arc::new(std::sync::Mutex::new(unread));
+            for _ in 0..readers {
+                let (say, unread) = (self.say.clone(), unread.clone());
+                with_this_enumeration(move || {
+                    let next = || unread.lock().ok()?.pop_front();
+                    while let Some((id, dev)) = next() {
+                        let _ = say.send(Heard::Oep(id, oep_device_ports(dev)));
+                    }
+                });
             }
-            ports.extend(self.net.iter().cloned());
-            ports.extend(self.ota.ports());
-            ports.extend(hid_ports());
-            ports.extend(isp_route_ports());
-            ports.extend(crate::cmd_iap::iap_ports());
-            ports.push(waiting_port());
-            ports
-        })
+        });
+        if !self.asking.0 && self.net_at.is_none_or(|t| t.elapsed() >= SYNC_NET_EVERY) {
+            self.asking.0 = true;
+            let (say, on_usb) = (self.say.clone(), self.on_usb.clone());
+            std::thread::spawn(move || say.send(Heard::Net(net_oep_ports(&on_usb))));
+        }
+        self.ask_ota();
+    }
+
+    /// Its answers are due within arduino-cli's 1 s too: also asked before the first look.
+    fn ask_ota(&mut self) {
+        if !self.asking.1 && self.ota_at.is_none_or(|t| t.elapsed() >= SYNC_OTA_EVERY) {
+            self.asking.1 = true;
+            let say = self.say.clone();
+            std::thread::spawn(move || say.send(Heard::Ota(crate::cmd_ota::ota_ports())));
+        }
+    }
+
+    /// Take what the threads found, waiting up to `within` for the first; whether anything came.
+    fn listen(&mut self, within: std::time::Duration) -> bool {
+        let mut next = self.hear.recv_timeout(within).ok();
+        let any = next.is_some();
+        while let Some(h) = next {
+            self.heard(h);
+            next = self.hear.try_recv().ok();
+        }
+        any
+    }
+
+    fn heard(&mut self, h: Heard) {
+        let now = std::time::Instant::now();
+        match h {
+            Heard::Oep(id, ports) => {
+                self.reading.retain(|r| *r != id);
+                // Gone meanwhile: read again if it comes back.
+                if self.on_usb.contains(&id) {
+                    self.oep.insert(id, (ports, now));
+                }
+            }
+            Heard::Net(ports) => {
+                (self.net, self.net_at, self.asking.0) = (ports, Some(now), false);
+            }
+            Heard::Ota(ports) => {
+                self.ota.heard(ports);
+                (self.ota_at, self.asking.1) = (Some(now), false);
+            }
+        }
+    }
+
+    fn ports(&self) -> Vec<Value> {
+        let mut ports = self.quick.clone();
+        for id in &self.on_usb {
+            if let Some((p, _)) = self.oep.get(id) {
+                ports.extend(p.iter().cloned());
+            }
+        }
+        ports.extend(self.net.iter().cloned());
+        ports.extend(self.ota.known.iter().map(|(p, _)| p.clone()));
+        ports
     }
 }
 
@@ -391,52 +501,34 @@ fn sync_watch(
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) {
     use std::sync::atomic::Ordering;
-    let mut view = SyncView::default();
+    let stopped = || stop.load(Ordering::SeqCst);
     let mut known: Vec<Value> = Vec::new();
-    // The quick ones first; the next round adds the OEP probes' ports.
-    // The network is asked at the same time: its answers are due within arduino-cli's 1 s too.
-    let on_net = std::thread::spawn(crate::cmd_ota::ota_ports);
-    let first = quick_ports();
-    if !stop.load(Ordering::SeqCst) {
-        let Ok(mut o) = out.lock() else { return };
-        for e in sync_events(&known, &first) {
-            emit(&mut *o, &e);
-        }
-        drop(o);
-        known = first;
-    }
-    // Then the boards on the network, before the OEP labels.
-    view.ota.heard(on_net.join().unwrap_or_default());
-    let on_net = view.ota.ports();
-    if !stop.load(Ordering::SeqCst) && !on_net.is_empty() {
-        let mut now = known.clone();
-        now.extend(on_net);
-        let Ok(mut o) = out.lock() else { return };
-        for e in sync_events(&known, &now) {
-            emit(&mut *o, &e);
-        }
-        drop(o);
-        known = now;
-    }
-    loop {
+    // Said whenever something was found.
+    let mut say = |view: &SyncView| {
         let now = view.ports();
-        if stop.load(Ordering::SeqCst) {
-            return;
-        }
         let events = sync_events(&known, &now);
-        if !events.is_empty() {
-            let Ok(mut o) = out.lock() else { return };
+        if !events.is_empty()
+            && !stopped()
+            && let Ok(mut o) = out.lock()
+        {
             for e in &events {
                 emit(&mut *o, e);
             }
         }
         known = now;
+    };
+    let mut view = SyncView::new();
+    view.ask_ota();
+    while !stopped() {
+        view.look(&mut say);
         let until = std::time::Instant::now() + SYNC_EVERY;
         while std::time::Instant::now() < until {
-            if stop.load(Ordering::SeqCst) {
+            if stopped() {
                 return;
             }
-            std::thread::sleep(std::time::Duration::from_millis(100));
+            if view.listen(std::time::Duration::from_millis(100)) {
+                say(&view);
+            }
         }
     }
 }
@@ -2297,6 +2389,29 @@ mod tests {
             v.heard(vec![]);
         }
         assert!(v.known.is_empty());
+    }
+
+    #[test]
+    fn sync_mode_lists_a_probe_when_it_is_read() {
+        let port = |id: &str| json!({"address": format!("oep://{id}/a"), "protocol": "oep"});
+        let mut v = SyncView::new();
+        v.on_usb = vec!["A".into(), "B".into()];
+        v.reading = vec!["A".into(), "B".into(), "GONE".into()];
+        assert!(v.ports().is_empty());
+        // The second one first; one unplugged while it was read is not listed.
+        for id in ["B", "GONE"] {
+            let sent = v.say.send(Heard::Oep(id.into(), vec![port(id)]));
+            assert!(sent.is_ok());
+        }
+        assert!(v.listen(std::time::Duration::from_secs(1)));
+        assert_eq!(v.ports(), [port("B")]);
+        assert_eq!(v.reading, ["A"]);
+        v.asking = (true, true);
+        v.heard(Heard::Net(vec![port("N")]));
+        assert_eq!(v.asking, (false, true));
+        v.heard(Heard::Oep("A".into(), vec![]));
+        assert_eq!(v.ports(), [port("B"), port("N")]);
+        assert!(!v.listen(std::time::Duration::ZERO));
     }
 
     #[test]
