@@ -23,7 +23,7 @@ jobs:
   fmt:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt
@@ -33,7 +33,7 @@ jobs:
   check:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
@@ -42,7 +42,7 @@ jobs:
         with:
           tool: cargo-deny
       # The OEP broker / virtual-probe tests start oep-client-python's virtual bench with `uv run`.
-      - uses: astral-sh/setup-uv@v6
+      - uses: astral-sh/setup-uv@v10.4.2
       # serialport (via the CLI/monitor) links libudev on Linux.
       - name: Install libudev
         run: sudo apt-get update && sudo apt-get install -y libudev-dev pkg-config
@@ -65,9 +65,9 @@ jobs:
   db-drift:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Check out ch32-device-data (drift check only)
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           repository: ch32-riscv-ug/ch32-device-data
           path: .ch32-device-data

@@ -50,7 +50,7 @@ jobs:
           T="${{ inputs.republish_tag }}"
           echo "tag=$T" >> "$GITHUB_OUTPUT"
           echo "version=${T#v}" >> "$GITHUB_OUTPUT"
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         if: inputs.republish_tag == ''
         with:
           fetch-depth: 0
@@ -64,7 +64,7 @@ jobs:
           tool: cargo-deny
       # `cargo test --workspace` includes the OEP broker / virtual-probe tests, which start
       # oep-client-python's virtual bench with `uv run` and fail (never skip) without uv.
-      - uses: astral-sh/setup-uv@v6
+      - uses: astral-sh/setup-uv@v10.4.2
         if: inputs.republish_tag == ''
       # serialport (via the CLI/monitor) links libudev on Linux; the gates compile the whole workspace.
       - name: Install libudev
@@ -80,7 +80,7 @@ jobs:
       # unrelated upstream commit with identical data does not trip it.
       - name: Check out ch32-device-data (drift guard only)
         if: inputs.republish_tag == ''
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           repository: ch32-riscv-ug/ch32-device-data
           path: .ch32-device-data
@@ -151,7 +151,7 @@ jobs:
     if: ${{ inputs.publish_crates }}
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ needs.prepare.outputs.tag }}
       - uses: dtolnay/rust-toolchain@stable
@@ -211,7 +211,7 @@ jobs:
           - { os: windows-latest,    target: x86_64-pc-windows-msvc,    smoke: true }
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ needs.prepare.outputs.tag }}
       - uses: dtolnay/rust-toolchain@stable
