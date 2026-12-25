@@ -22,7 +22,7 @@ pub(crate) fn refuse_erase(cli: &Cli, cmd: &str, path: &str, erase: EraseMode) -
             cmd,
             ErrorKind::CapabilityUnsupported,
             format!("{path} cannot honour --erase {}", erase.as_str()),
-            Some("it erases only what it writes: use --erase sector or keep-store (the default)"),
+            Some("it erases only what it writes: leave --erase out (the IDE's Erase All Flash: Disabled), or use --erase sector or keep-store"),
         )
     })
 }

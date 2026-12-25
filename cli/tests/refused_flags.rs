@@ -75,6 +75,9 @@ fn bootloaders_refuse_erase_chip_and_none() {
             let mut a = route.to_vec();
             a.extend(["--erase", erase, "--unprotect"]);
             refused(&a, &format!("--erase {erase}"));
+            // Said in the words of the IDE's menu too.
+            let hint = run(&a).1["error"]["hint"].to_string();
+            assert!(hint.contains("Erase All Flash: Disabled"), "{hint}");
         }
     }
     // auto is gone everywhere.
