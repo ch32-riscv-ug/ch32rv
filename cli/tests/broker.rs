@@ -761,10 +761,11 @@ fn a_stream_capture_runs_through_the_broker_while_the_session_is_used() {
         );
         std::thread::sleep(Duration::from_millis(50));
     };
-    // The client names the probe by its unit_id and checks it (host guide §5.3).
+    // The client names the probe by its unit_id and checks it (host guide §5.3). This one stays
+    // connected: a broker with no client ends after 3 s, and Python can take longer to start.
+    let mut first = Probe::connect(open_tcp(&ep).unwrap()).unwrap();
     let unit = {
-        let mut p = Probe::connect(open_tcp(&ep).unwrap()).unwrap();
-        let d = p.describe(0).unwrap();
+        let d = first.describe(0).unwrap();
         let t = d
             .iter()
             .find(|t| t.tag == ch32rv_oep::registry::core::tlvs::describe::UNIT_ID)
@@ -809,6 +810,7 @@ finally:
         ])
         .output()
         .unwrap();
+    drop(first);
     let _ = std::fs::remove_dir_all(&spool);
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
