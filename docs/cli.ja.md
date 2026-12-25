@@ -723,7 +723,7 @@ hostが列挙をあきらめる)をstderrへ1回出す。IDEの出力欄には�
 Linuxで位置の指定があるとき(IDEの`ch32rv-hid://`)は、その位置のsysfsだけを見る。全deviceの列挙は、USBのnodeが約200のPCで
 1回0.3〜1秒を超える。hidapiのAPIは作るたびに全HIDを列挙するので、processに1つだけ作る。その間に再起動したボードは同じ
 `/dev/hidrawN`で別のものとして戻ることがあるので、開く直前と直後に位置を見直し、同じ口でなければ居なかったものとする
-(アプリにbootloaderのfeature reportを送り、2台のsoftusbのアプリが、次の要求から列挙できなくなった)。
+(アプリに、bootloaderから読む128 byteのGET_REPORTを送ると、ArduinoCore-CH32RV 0.37.0までのソフトウェアUSBはHardFaultで止まる。アプリから読むのは64 byteまで)。
 
 **アプリに頼んで bootloader へ入れる**: bootloader が見つからないとき(待つ間に現れたアプリにも。頼むのは 1 回の実行で 1 つの方法だけ)、ソフトウェア USB のアプリ(low speed で、名前 `CH32RV` の
 DFU 1.1 run-time interface を持つもの。ArduinoCore-CH32RV の CH32RVSoftUsbDevice)が、位置の指定があればその位置に、無ければ
