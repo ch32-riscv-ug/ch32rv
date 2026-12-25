@@ -334,6 +334,15 @@ impl UsbDeviceInfo {
         }
     }
 
+    /// en: Whether the device has a USB mass storage interface (class `0x08`): a USB drive.
+    /// ja: mass storage の interface(class `0x08`)を持つか(USB のドライブ)。
+    pub fn has_mass_storage(&self) -> bool {
+        match &self.inner {
+            Inner::Nusb(d) => d.interfaces().any(|i| i.class() == 0x08),
+            Inner::Replay(_) => false,
+        }
+    }
+
     /// en: Whether the device runs at low speed (1.5 Mbit/s), as the OS reports it without opening
     /// the device: a CH32 application on a software USB (rv003usb, ArduinoCore-CH32RV's
     /// CH32RVSoftUsbDevice) does, the chips' USB peripherals never do. `false` when unknown.

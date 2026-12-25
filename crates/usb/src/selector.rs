@@ -60,9 +60,7 @@ pub enum SelectorParseError {
     )]
     Unrecognized(String),
     /// A write target's address (a bootloader or an application), not a debug probe.
-    #[error(
-        "`{0}` names a write target, not a debug probe: pass it as --device (isp, boot dfu, boot hid)"
-    )]
+    #[error("`{0}` names a write target, not a debug probe: pass it as --device (isp, boot, ota)")]
     NotAProbe(String),
 }
 
@@ -145,10 +143,11 @@ fn address(a: &str) -> Option<Result<Selector, SelectorParseError>> {
 }
 
 /// The URL forms of the addresses discovery lists (besides `wchlink://`, a serial).
-pub const ADDRESS_SCHEMES: [&str; 8] = [
+pub const ADDRESS_SCHEMES: [&str; 9] = [
     "oep://",
     "ch32rv-hid://",
     "ch32rv-iap://",
+    "ch32rv-uf2://",
     "ch32rv-app://",
     "ch32rv-isp://",
     "ch32rv-bootloader://",
@@ -158,9 +157,10 @@ pub const ADDRESS_SCHEMES: [&str; 8] = [
 
 /// en: The URL forms that name a write target - a bootloader or a running application - which
 /// `--device` takes and `--probe` refuses. ja: 書き込み先の URL(`--device` で渡す)。
-pub const DEVICE_SCHEMES: [&str; 7] = [
+pub const DEVICE_SCHEMES: [&str; 8] = [
     "ch32rv-hid://",
     "ch32rv-iap://",
+    "ch32rv-uf2://",
     "ch32rv-app://",
     "ch32rv-isp://",
     "ch32rv-bootloader://",

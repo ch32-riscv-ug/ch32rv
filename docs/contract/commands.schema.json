@@ -12,7 +12,7 @@
         "bytes": {"type": "integer", "description": "書いた image の byte 数"},
         "family": {
           "type": ["string", "null"],
-          "description": "target の family(例 CH32V30x)。経路が知らなければ null(hid、dfu)"
+          "description": "target の family(例 CH32V30x)。経路が知らなければ null(hid、dfu、uf2)"
         },
         "sku": {
           "type": ["string", "null"],
@@ -20,7 +20,7 @@
         },
         "programmer": {
           "type": "string",
-          "description": "書いた経路。既知の値: stub(WCH-Link と flash stub)、controller(WCH-Link が FLASH controller を直接)、loader(WCH-Link と ch32rv の RAM loader)、oep-loader(OEP の probe と RAM loader)、hid(HID bootloader)、isp(factory ISP bootloader)、dfu(DFU 1.1)、weact-iap(WeAct の CH32H417 ロジアナ V2 の IAP)、ota-udp(ArduinoCore-CH32RV の UDP 方式)、espota(arduino-esp32 の espota)。値は足すことがある"
+          "description": "書いた経路。既知の値: stub(WCH-Link と flash stub)、controller(WCH-Link が FLASH controller を直接)、loader(WCH-Link と ch32rv の RAM loader)、oep-loader(OEP の probe と RAM loader)、hid(HID bootloader)、isp(factory ISP bootloader)、dfu(DFU 1.1)、weact-iap(WeAct の CH32H417 ロジアナ V2 の IAP)、uf2(UF2 の bootloader の USB ドライブ)、ota-udp(ArduinoCore-CH32RV の UDP 方式)、espota(arduino-esp32 の espota)。値は足すことがある"
         },
         "verified": {
           "type": ["boolean", "null"],
@@ -56,7 +56,7 @@
         "chip_id": {"type": ["string", "null"], "description": "target の chip id(経路が読むもの)"},
         "usb": {
           "type": ["string", "null"],
-          "description": "bootloader の VID:PID(hid、isp。UART の isp では null)"
+          "description": "bootloader の VID:PID(hid、isp、uf2。UART の isp と、位置の分からない uf2 では null)"
         },
         "sectors_written": {"type": "integer", "description": "hid: 変えた sector 数"},
         "sector_size": {"type": "integer", "description": "hid: sector の byte 数"},
@@ -64,10 +64,13 @@
           "type": ["integer", "null"],
           "description": "isp: 消した 1 KiB sector の数(消さなければ null)"
         },
-        "blocks": {"type": "integer", "description": "dfu: 送った block 数"},
+        "blocks": {"type": "integer", "description": "dfu: 送った block 数。uf2: 写した block 数(1 block 256 byte)"},
         "transfer_size": {"type": "integer", "description": "dfu: 1 block の byte 数"},
         "slot": {"type": "integer", "description": "weact-iap: 書いたスロット(0〜2)"},
-        "address": {"type": "string", "description": "weact-iap: スロットの基底。dfu: block 0 の番地(像の最低番地)。どちらも 0x 付きの hex"},
+        "address": {"type": "string", "description": "weact-iap: スロットの基底。dfu: block 0 の番地(像の最低番地)。uf2: 像の先頭(code flash の先頭から数える)。どれも 0x 付きの hex"},
+        "uf2_family": {"type": "string", "description": "uf2: 書いた family ID(0x 付きの hex)"},
+        "board_id": {"type": "string", "description": "uf2: ドライブの INFO_UF2.TXT の Board-ID(無ければ空)"},
+        "model": {"type": "string", "description": "uf2: 同じく Model(無ければ空)"},
         "activated": {"type": "boolean", "description": "weact-iap: 書いたスロットを起動スロットにして走らせた(0x83)。false は IAP に残した"},
         "device": {"type": "string", "description": "ota-udp、espota: 書いたボードの <ip>:<port>"},
         "resent": {"type": ["integer", "null"], "description": "ota-udp: 返事が無くて送り直した数(espota は null)"},
@@ -206,6 +209,21 @@
       "type": "object",
       "required": ["flash"],
       "properties": {"flash": {"$ref": "#/$defs/flash_result"}}
+    },
+    "boot.uf2.flash": {
+      "type": "object",
+      "required": ["flash"],
+      "properties": {"flash": {"$ref": "#/$defs/flash_result"}}
+    },
+    "boot.uf2.convert": {
+      "type": "object",
+      "required": ["file", "blocks", "address", "uf2_family"],
+      "properties": {
+        "file": {"type": "string", "description": "書いた UF2 のファイル"},
+        "blocks": {"type": "integer", "description": "UF2 の block 数(1 block 256 byte)"},
+        "address": {"type": "string", "description": "像の先頭。code flash の先頭から数える(0x 付きの hex)"},
+        "uf2_family": {"type": "string", "description": "UF2 の family ID(0x 付きの hex)"}
+      }
     },
     "ota.flash": {
       "type": "object",
@@ -872,6 +890,14 @@
     {
       "if": {"required": ["cmd"], "properties": {"cmd": {"const": "boot.iap.flash"}}},
       "then": {"properties": {"result": {"$ref": "#/$defs/boot.iap.flash"}}}
+    },
+    {
+      "if": {"required": ["cmd"], "properties": {"cmd": {"const": "boot.uf2.flash"}}},
+      "then": {"properties": {"result": {"$ref": "#/$defs/boot.uf2.flash"}}}
+    },
+    {
+      "if": {"required": ["cmd"], "properties": {"cmd": {"const": "boot.uf2.convert"}}},
+      "then": {"properties": {"result": {"$ref": "#/$defs/boot.uf2.convert"}}}
     },
     {
       "if": {"required": ["cmd"], "properties": {"cmd": {"const": "ota.flash"}}},

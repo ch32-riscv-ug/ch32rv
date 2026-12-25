@@ -29,6 +29,7 @@ mod cmd_probe;
 mod cmd_recover;
 mod cmd_run;
 mod cmd_target;
+mod cmd_uf2;
 mod cmd_write;
 mod config;
 mod hid_serial;
@@ -40,6 +41,7 @@ mod parse;
 mod progress;
 mod session;
 mod source;
+mod uf2_drive;
 mod usb_host;
 
 use std::sync::Mutex;
@@ -125,6 +127,9 @@ fn image_to_write(c: &Command) -> Option<(&std::path::Path, ch32rv_contract::pol
         Command::Boot(BootCmd::Hid(HidBootCmd::Flash { file, .. })) => (file, Auto),
         Command::Boot(BootCmd::Dfu(DfuCmd::Flash { file, format, .. }))
         | Command::Boot(BootCmd::Iap(IapBootCmd::Flash { file, format, .. }))
+        | Command::Boot(BootCmd::Uf2(
+            Uf2BootCmd::Flash { file, format, .. } | Uf2BootCmd::Convert { file, format, .. },
+        ))
         | Command::Ota(OtaCmd::Flash { file, format, .. }) => (file.as_path(), *format),
         _ => return None,
     })
@@ -260,6 +265,7 @@ fn run_command(cli: &Cli) -> std::process::ExitCode {
                 | Command::Boot(BootCmd::Hid(HidBootCmd::Flash { .. }))
                 | Command::Boot(BootCmd::Dfu(DfuCmd::Flash { .. }))
                 | Command::Boot(BootCmd::Iap(IapBootCmd::Flash { .. }))
+                | Command::Boot(BootCmd::Uf2(Uf2BootCmd::Flash { .. }))
                 | Command::Ota(OtaCmd::Flash { .. })
         )
     {
@@ -270,7 +276,7 @@ fn run_command(cli: &Cli) -> std::process::ExitCode {
             ch32rv_contract::ErrorKind::Usage,
             format!("`{name}` does not support --dry-run yet; nothing was done"),
             Some(
-                "--dry-run works with `probe firmware update`, `boot hid flash`, `boot dfu flash`, `boot iap flash` and `ota flash`",
+                "--dry-run works with `probe firmware update`, `boot hid flash`, `boot dfu flash`, `boot iap flash`, `boot uf2 flash` and `ota flash`",
             ),
         );
     }
@@ -506,6 +512,9 @@ fn run_command(cli: &Cli) -> std::process::ExitCode {
             slot,
             device,
             wait,
+            erase,
+            // Taken, but the IAP cannot turn protection off.
+            unprotect: _,
             no_activate,
         })) => cmd_iap::iap_flash(
             cli,
@@ -515,8 +524,43 @@ fn run_command(cli: &Cli) -> std::process::ExitCode {
             *slot,
             device.as_deref(),
             *wait,
+            *erase,
             !no_activate,
         ),
+        Command::Boot(BootCmd::Uf2(Uf2BootCmd::Flash {
+            file,
+            format,
+            at,
+            family,
+            board_id,
+            device,
+            wait,
+            erase,
+            // Taken, but nothing in UF2 turns protection off.
+            unprotect: _,
+            entry_hint,
+        })) => cmd_uf2::uf2_flash(
+            cli,
+            "boot.uf2.flash",
+            &cmd_uf2::Uf2Flash {
+                file,
+                format: *format,
+                at: at.as_deref(),
+                family: family.as_deref(),
+                board_id: board_id.as_deref(),
+                device: device.as_deref(),
+                wait: *wait,
+                erase: *erase,
+                entry_hint: entry_hint.as_deref(),
+            },
+        ),
+        Command::Boot(BootCmd::Uf2(Uf2BootCmd::Convert {
+            file,
+            output,
+            family,
+            format,
+            at,
+        })) => cmd_uf2::uf2_convert(cli, file, *format, at.as_deref(), family.as_deref(), output),
         Command::Boot(BootCmd::Iap(IapBootCmd::Select { slot, device, wait })) => {
             cmd_iap::iap_select(cli, *slot, device.as_deref(), *wait)
         }
@@ -529,6 +573,9 @@ fn run_command(cli: &Cli) -> std::process::ExitCode {
             device,
             password,
             host_port,
+            erase,
+            // Taken, but nothing on this route turns protection off.
+            unprotect: _,
         }) => cmd_ota::flash(
             cli,
             "ota.flash",
@@ -537,6 +584,7 @@ fn run_command(cli: &Cli) -> std::process::ExitCode {
             device,
             password.as_deref(),
             *host_port,
+            *erase,
         ),
         Command::Ota(OtaCmd::List { port, wait }) => cmd_ota::list(cli, *port, *wait),
         Command::Isp(a) => cmd_isp::isp(cli, a),
@@ -734,6 +782,8 @@ pub(crate) fn canonical_name(cmd: &Command) -> &'static str {
             BootCmd::Dfu(DfuCmd::Flash { .. }) => "boot.dfu.flash",
             BootCmd::Dfu(DfuCmd::Info { .. }) => "boot.dfu.info",
             BootCmd::Hid(HidBootCmd::Flash { .. }) => "boot.hid.flash",
+            BootCmd::Uf2(Uf2BootCmd::Flash { .. }) => "boot.uf2.flash",
+            BootCmd::Uf2(Uf2BootCmd::Convert { .. }) => "boot.uf2.convert",
             BootCmd::Iap(IapBootCmd::Flash { .. }) => "boot.iap.flash",
             BootCmd::Iap(IapBootCmd::Select { .. }) => "boot.iap.select",
             BootCmd::Iap(IapBootCmd::Reboot { .. }) => "boot.iap.reboot",

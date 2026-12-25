@@ -127,6 +127,23 @@ pub(crate) fn parse_image(
     }
 }
 
+/// en: Whether [`parse_image`] takes `bytes` as a bin, which carries no address of its own.
+/// ja: [`parse_image`] が `bytes` を bin(番地を持たない)として読むか。
+pub(crate) fn carries_no_address(
+    bytes: &[u8],
+    format: ch32rv_contract::policy::ImageFormat,
+    path: &Path,
+) -> bool {
+    use ch32rv_contract::policy::ImageFormat;
+    format == ImageFormat::Bin
+        || (format == ImageFormat::Auto
+            && matches!(
+                Image::parse(bytes, format, None, CODE_FLASH_START),
+                Err(ch32rv_flash::ImageError::UnknownFormat)
+            )
+            && parse_image(bytes, format, path, None, CODE_FLASH_START).is_ok())
+}
+
 /// en: Read `expected.len()` bytes at `addr` for verification. Uses the fast WCH-Link bulk read,
 /// but when that disagrees with `expected` (or errors) it re-reads via the authoritative DMI path
 /// and returns that instead. The fast read can return stale/garbage right after stub execution on
@@ -607,7 +624,39 @@ pub fn flash(cli: &Cli, args: &FlashArgs) -> ExitCode {
                 None,
                 Some(addr),
                 30,
+                args.erase,
                 true,
+            );
+        }
+        if addr.starts_with(crate::cmd_uf2::UF2_SCHEME) {
+            if !cli.json {
+                println!(
+                    "{addr} is a UF2 bootloader's drive, not a debug probe: writing through it (boot uf2 flash --device {addr})"
+                );
+            }
+            if args.reset == ResetPolicy::Halt
+                && let Some(c) = refuse_flags(
+                    cli,
+                    "writing through a UF2 bootloader",
+                    &["--reset halt".to_owned()],
+                )
+            {
+                return c;
+            }
+            return crate::cmd_uf2::uf2_flash(
+                cli,
+                "flash",
+                &crate::cmd_uf2::Uf2Flash {
+                    file: &args.file,
+                    format: args.format,
+                    at: None,
+                    family: None,
+                    board_id: None,
+                    device: Some(addr),
+                    wait: 30,
+                    erase: args.erase,
+                    entry_hint: None,
+                },
             );
         }
         if [crate::cmd_ota::OTA_SCHEME, crate::cmd_ota::ESPOTA_SCHEME]
@@ -628,6 +677,7 @@ pub fn flash(cli: &Cli, args: &FlashArgs) -> ExitCode {
                 addr,
                 password.as_deref(),
                 0,
+                args.erase,
             );
         }
         if addr.starts_with(crate::cmd_boot::HID_SCHEME) {
@@ -650,9 +700,20 @@ pub fn flash(cli: &Cli, args: &FlashArgs) -> ExitCode {
     // en: An image for the BOOT area (system memory): a bootloader of one's own, written through
     // the FLASH controller on either probe kind (`crate::boot_area`).
     // ja: BOOT 領域向けの image(自作の bootloader)。どちらの probe でも FLASH controller で書く。
-    match crate::boot_area::image_for_boot_area(cli, args) {
-        Ok(Some(image)) => return crate::boot_area::flash(cli, args, image),
-        Ok(None) => {}
+    let image = image_of(args);
+    match crate::boot_area::for_boot_area(cli, image.as_ref()) {
+        Ok(true) => {
+            if let Some(image) = image {
+                return crate::boot_area::flash(cli, args, image);
+            }
+        }
+        Ok(false) => {
+            if let Some(image) = &image
+                && let Some(c) = refuse_chip_erase_in_front(cli, args.erase, image)
+            {
+                return c;
+            }
+        }
         Err(c) => return c,
     }
     // en: An OEP probe's path is known from the address alone: refuse what it cannot do before
@@ -692,6 +753,37 @@ pub fn flash(cli: &Cli, args: &FlashArgs) -> ExitCode {
     } else {
         flash_once(cli, args, addr)
     }
+}
+
+/// The image `flash` is told to write, or `None` where the ordinary path will say what is wrong.
+fn image_of(args: &FlashArgs) -> Option<Image> {
+    let at = match &args.at {
+        Some(s) => Some(parse::u32_addr(s).ok()?),
+        None => None,
+    };
+    let bytes = std::fs::read(&args.file).ok()?;
+    parse_image(&bytes, args.format, &args.file, at, CODE_FLASH_START).ok()
+}
+
+/// en: `--erase chip` with an image that does not start at the start of code flash (behind a UF2
+/// bootloader, in a slot of WeAct's IAP): refused, since it would leave the image alone on the
+/// chip, with nothing to start it. ja: 先頭から始まらない像(UF2 の bootloader の後ろ、WeAct の IAP の
+/// スロット)での `--erase chip` は断る。前の bootloader も消え、像を起動するものが居なくなる。
+fn refuse_chip_erase_in_front(cli: &Cli, erase: EraseMode, image: &Image) -> Option<ExitCode> {
+    (erase == EraseMode::Chip && !image.from_flash_start()).then(|| {
+        fail(
+            cli,
+            "flash",
+            ErrorKind::CapabilityUnsupported,
+            format!(
+                "the image starts at {:#010x}, and --erase chip would also erase what is in front of it: the bootloader that starts it",
+                image.base_addr().unwrap_or_default()
+            ),
+            Some(
+                "leave --erase out (the IDE's Erase All Flash: Disabled), or write an image that starts at the start of code flash; `ch32rv erase --all` first, if the whole flash is to go",
+            ),
+        )
+    })
 }
 
 /// en: A read-protected chip, found over the debug wire (FLASH_OBR.RDPRT) before anything is
@@ -1174,7 +1266,12 @@ fn flash_once(cli: &Cli, args: &FlashArgs, addr: Option<crate::oep::OepAddr>) ->
             .iter()
             .any(|s| s.addr < hi && s.addr.saturating_add(s.data.len() as u32) > lo);
         let written: u32 = planned.iter().map(|s| s.data.len() as u32).sum();
-        let choice = ch32rv_flash::erase_plan::choose_keep_store(family, written, hi - lo);
+        let choice = ch32rv_flash::erase_plan::choose_keep_store(
+            family,
+            image.from_flash_start(),
+            written,
+            hi - lo,
+        );
         if !overlaps
             && far_store.is_none()
             && choice.way == ch32rv_flash::erase_plan::KeepStoreWay::ChipAndRestore

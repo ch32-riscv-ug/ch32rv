@@ -64,6 +64,18 @@ fn bootloaders_refuse_erase_chip_and_none() {
             &["boot", "dfu", "flash", "Cargo.toml", "--erase", erase],
             &format!("--erase {erase}"),
         );
+        for route in [
+            &["boot", "uf2", "flash", "Cargo.toml"][..],
+            &["boot", "iap", "flash", "Cargo.toml"],
+            &["ota", "flash", "Cargo.toml", "--device", "192.0.2.1"],
+            &["flash", "Cargo.toml", "--probe", "ch32rv-iap://999-9"],
+            &["flash", "Cargo.toml", "--probe", "ch32rv-ota://192.0.2.1"],
+        ] {
+            // Every write route takes --unprotect, as an IDE passes it to all of them.
+            let mut a = route.to_vec();
+            a.extend(["--erase", erase, "--unprotect"]);
+            refused(&a, &format!("--erase {erase}"));
+        }
     }
     // auto is gone everywhere.
     for args in [
@@ -310,4 +322,90 @@ fn discovery_always_lists_the_waiting_port() {
         .find(|p| p["protocol"] == "ch32rv-bootloader")
         .expect("the waiting port");
     assert_eq!(port["address"], "ch32rv-bootloader://WAIT_FOR_BOOT");
+}
+
+/// A whole-chip erase under an image that goes behind a bootloader is refused before a probe is
+/// opened, on either kind; the same image without it goes on to look for the probe.
+#[test]
+fn erase_chip_never_takes_the_bootloader_in_front() {
+    let bin = common::bin_for("behind", b"X035G8U6");
+    for (probe, found) in [(OEP, 11), (WCH, 10)] {
+        for at in ["0x08004000", "0x4000"] {
+            let a = ["flash", &bin, "--at", at, "--probe", probe];
+            let mut chip = a.to_vec();
+            chip.extend(["--erase", "chip"]);
+            refused(&chip, "in front of it");
+            let (code, v) = run(&a);
+            assert_eq!(code, found, "{v}");
+        }
+        let a = ["flash", &bin, "--erase", "chip", "--probe", probe];
+        let (code, v) = run(&a);
+        assert_eq!(code, found, "{v}");
+    }
+    let _ = std::fs::remove_file(bin);
+}
+
+/// `boot uf2`: what is refused before a board is asked for anything, and the file `convert` makes.
+#[test]
+fn uf2_files_and_refusals() {
+    let bin = common::bin_for("uf2", b"X035G8U6");
+    let elf = common::elf_for("uf2", "CH32X035/ANY");
+    let out = std::env::temp_dir().join(format!("ch32rv-{}.uf2", std::process::id()));
+    let uf2 = out.to_str().unwrap();
+    let family = "0x699b62ec";
+    let convert = |more: &[&str]| {
+        let mut a = vec!["boot", "uf2", "convert", "-o", uf2];
+        a.extend(more);
+        run(&a)
+    };
+    // A bin without its address; no family; a family that is no number.
+    for (more, says) in [
+        (&[bin.as_str(), "--family", family][..], "no address"),
+        (&[bin.as_str(), "--at", "0x4000"], "family"),
+        (
+            &[bin.as_str(), "--at", "0x4000", "--family", "x"],
+            "--family",
+        ),
+    ] {
+        let (code, v) = convert(more);
+        assert_eq!(code, 2, "{more:?}: {v}");
+        assert!(v["error"]["msg"].as_str().unwrap().contains(says), "{v}");
+        assert!(!out.exists());
+    }
+    // The address as linked and as the memory map has it: the same file.
+    let mut files = Vec::new();
+    for at in ["0x4000", "0x08004000"] {
+        let (code, v) = convert(&[&bin, "--at", at, "--family", family]);
+        assert_eq!(code, 0, "{v}");
+        common::assert_envelope(&v);
+        assert_eq!(v["result"]["blocks"], 1);
+        assert_eq!(v["result"]["address"], "0x00004000");
+        files.push(std::fs::read(&out).unwrap());
+    }
+    assert_eq!(files[0], files[1]);
+    assert_eq!(files[0].len(), 512);
+    assert_eq!(files[0][12..16], 0x4000u32.to_le_bytes());
+    assert_eq!(files[0][28..32], 0x699b_62ecu32.to_le_bytes());
+    // An ELF has its address; a UF2 file has its family too.
+    assert_eq!(convert(&[&elf, "--family", family]).0, 0);
+    let (code, v) = convert(&[uf2]);
+    assert_eq!((code, &v["result"]["uf2_family"]), (0, &family.into()));
+
+    // No drive at a position with nothing there: exit 10, with the board's own way in.
+    let nowhere = ["--device", "ch32rv-uf2://999-9", "--wait", "0"];
+    let mut a = vec!["boot", "uf2", "flash", uf2, "--entry-hint", "hold R"];
+    a.extend(nowhere);
+    let (code, v) = run(&a);
+    assert_eq!(code, 10, "{v}");
+    assert_eq!(v["error"]["hint"], "hold R", "{v}");
+    // The IDE's port as --probe goes the same way, and says what it cannot do.
+    let probe = ["--probe", "ch32rv-uf2://999-9"];
+    for erase in ["chip", "none"] {
+        let mut a = vec!["flash", uf2, "--erase", erase];
+        a.extend(probe);
+        refused(&a, &format!("--erase {erase}"));
+    }
+    for f in [&bin, &elf, uf2] {
+        let _ = std::fs::remove_file(f);
+    }
 }

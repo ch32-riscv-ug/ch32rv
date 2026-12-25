@@ -728,6 +728,10 @@ pub enum BootCmd {
     /// WeAct's logic analyzer (1a86:5537) or its USB-UART + DAP (1a86:5540), or found already up
     #[command(subcommand)]
     Iap(IapBootCmd),
+    /// UF2 bootloaders, which are a USB drive (TinyUF2; the XIAO CH32X035 has it from the factory):
+    /// write an image through the drive, or only make the .uf2 file
+    #[command(subcommand)]
+    Uf2(Uf2BootCmd),
 }
 
 #[derive(Subcommand)]
@@ -751,6 +755,13 @@ pub enum OtaCmd {
         /// firewall that opens only one
         #[arg(long, value_name = "PORT", default_value_t = 0)]
         host_port: u16,
+        /// The sketch that runs writes the new one, so the whole flash cannot be erased: sector |
+        /// keep-store (chip and none are refused)
+        #[arg(long, value_enum, default_value = "keep-store")]
+        erase: EraseMode,
+        /// Accepted on every write route; nothing here can turn read protection off
+        #[arg(long)]
+        unprotect: bool,
     },
     /// Find the boards that take the UDP upload (a broadcast out of every interface)
     List {
@@ -783,6 +794,13 @@ pub enum IapBootCmd {
         /// power-on)
         #[arg(long, value_name = "SECS", default_value_t = 30)]
         wait: u64,
+        /// The IAP erases the slot it writes and keeps the rest: sector | keep-store (chip and none
+        /// are refused)
+        #[arg(long, value_enum, default_value = "keep-store")]
+        erase: EraseMode,
+        /// Accepted on every write route; the IAP cannot turn read protection off
+        #[arg(long)]
+        unprotect: bool,
         /// Leave the board in its IAP bootloader after the write (the boot slot is not changed)
         #[arg(long)]
         no_activate: bool,
@@ -804,6 +822,64 @@ pub enum IapBootCmd {
         device: Option<String>,
         #[arg(long, value_name = "SECS", default_value_t = 30)]
         wait: u64,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum Uf2BootCmd {
+    /// Copy an image onto the bootloader's drive as UF2; the board then restarts into it. The
+    /// sketch that runs is asked for the bootloader first (DFU_DETACH or 1200 bps). An image that
+    /// the bootloader would not start (another address or family, by the drive's CURRENT.UF2) is
+    /// refused
+    Flash {
+        file: PathBuf,
+        #[arg(long, value_enum, default_value = "auto")]
+        format: ImageFormat,
+        /// The address a bin is linked at (0x4000 behind the XIAO CH32X035's bootloader)
+        #[arg(long, value_name = "ADDRESS")]
+        at: Option<String>,
+        /// The UF2 family ID (CH32X035: 0x699b62ec); a .uf2 file's own, or the drive's, when
+        /// omitted
+        #[arg(long, value_name = "ID")]
+        family: Option<String>,
+        /// Take only a drive whose INFO_UF2.TXT has this Board-ID
+        #[arg(long, value_name = "ID")]
+        board_id: Option<String>,
+        /// The board: ch32rv-uf2://<bus>-<ports> (its drive) | a sketch's serial
+        /// port / ch32rv-app://<id> | topology:<bus>-<ports> | VID:PID[:SERIAL] | the waiting port
+        /// (the only UF2 drive when omitted)
+        #[arg(long, value_name = "ADDRESS")]
+        device: Option<String>,
+        /// Seconds to wait for the drive
+        #[arg(long, value_name = "SECS", default_value_t = 30)]
+        wait: u64,
+        /// The bootloader erases the pages it writes and keeps the rest: sector | keep-store
+        /// (chip and none are refused)
+        #[arg(long, value_enum, default_value = "keep-store")]
+        erase: EraseMode,
+        /// Accepted on every write route: a UF2 bootloader cannot turn read protection off, nor
+        /// tell of it
+        #[arg(long)]
+        unprotect: bool,
+        /// How this board's bootloader is brought up by hand, shown while waiting for it
+        #[arg(long, value_name = "TEXT")]
+        entry_hint: Option<String>,
+    },
+    /// Make a .uf2 file from an ELF / HEX / bin (no device): 256-byte blocks, addresses counted
+    /// from the start of code flash (0x0800_4000 is 0x4000)
+    Convert {
+        file: PathBuf,
+        /// The file to write
+        #[arg(short, long, value_name = "FILE")]
+        output: PathBuf,
+        /// The UF2 family ID (CH32X035: 0x699b62ec); a .uf2 file's own when omitted
+        #[arg(long, value_name = "ID")]
+        family: Option<String>,
+        #[arg(long, value_enum, default_value = "auto")]
+        format: ImageFormat,
+        /// The address a bin is linked at
+        #[arg(long, value_name = "ADDRESS")]
+        at: Option<String>,
     },
 }
 

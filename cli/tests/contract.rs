@@ -315,7 +315,7 @@ fn every_command_with_a_result_has_a_schema() {
         .filter(|c| !NO_RESULT.contains(&c.as_str()))
         .collect();
     assert_eq!(dispatched, want);
-    assert_eq!(dispatched.len(), 55);
+    assert_eq!(dispatched.len(), 57);
     // The envelope schema reaches the per-command one.
     let env = schema("result.schema.json");
     assert!(

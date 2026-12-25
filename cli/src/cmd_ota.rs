@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use ch32rv_boot::espota::{self, EspotaError};
 use ch32rv_boot::ota_udp::{self, After, Board, OtaError, State};
 use ch32rv_contract::event::Event;
-use ch32rv_contract::policy::ImageFormat;
+use ch32rv_contract::policy::{EraseMode, ImageFormat};
 use ch32rv_contract::progress::ProgressSink as _;
 use ch32rv_contract::{ErrorKind, ResultEnvelope};
 use serde_json::{Value, json};
@@ -283,6 +283,7 @@ fn espota_fail(cli: &Cli, cmd: &str, e: EspotaError) -> ExitCode {
 }
 
 /// `ota flash`.
+#[allow(clippy::too_many_arguments)]
 pub fn flash(
     cli: &Cli,
     cmd: &'static str,
@@ -291,8 +292,13 @@ pub fn flash(
     device: &str,
     password: Option<&str>,
     host_port: u16,
+    erase: EraseMode,
 ) -> ExitCode {
     let usage = |m: String| fail(cli, cmd, ErrorKind::Usage, m, None);
+    let writer = "a network upload, which the sketch that runs writes,";
+    if let Some(c) = crate::cmd_boot::refuse_erase(cli, cmd, writer, erase) {
+        return c;
+    }
     // An IDE recipe passes its password field as it is: empty means none.
     let password = password.filter(|p| !p.is_empty());
     let (way, at) = match parse_device(device) {

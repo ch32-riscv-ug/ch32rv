@@ -13,6 +13,7 @@ use ch32rv_boot::weact_iap::{
     self, DAP_APP_ENTRY_BAUD, DAP_APP_ID, IAP_ID, IapError, LA_APP_ENTER_IAP, LA_APP_ID, Phase,
     SLOT_BASES, SLOT_SIZE,
 };
+use ch32rv_contract::policy::EraseMode;
 use ch32rv_contract::{ErrorKind, ResultEnvelope};
 use ch32rv_usb::UsbDeviceInfo;
 use serde_json::{Value, json};
@@ -454,8 +455,12 @@ pub fn iap_flash(
     slot: Option<u8>,
     device: Option<&str>,
     wait: u64,
+    erase: EraseMode,
     activate: bool,
 ) -> ExitCode {
+    if let Some(c) = crate::cmd_boot::refuse_erase(cli, cmd, "WeAct's IAP", erase) {
+        return c;
+    }
     if let Err(c) = check_slot(cli, cmd, slot) {
         return c;
     }
@@ -471,14 +476,7 @@ pub fn iap_flash(
             );
         }
     };
-    let is_bin = matches!(format, ch32rv_contract::policy::ImageFormat::Bin)
-        || (format == ch32rv_contract::policy::ImageFormat::Auto
-            && ch32rv_flash::Image::parse(&bytes, format, None, ch32rv_flash::CODE_FLASH_START)
-                .is_err()
-            && file
-                .extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case("bin")));
-    if is_bin && slot.is_none() {
+    if crate::cmd_flash::carries_no_address(&bytes, format, file) && slot.is_none() {
         return fail(
             cli,
             cmd,

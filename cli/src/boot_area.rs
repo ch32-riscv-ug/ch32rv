@@ -11,13 +11,12 @@ use std::process::ExitCode;
 
 use ch32rv_contract::policy::{EraseMode, ResetPolicy, VerifyMode};
 use ch32rv_contract::{ErrorKind, ResultEnvelope, Warning};
-use ch32rv_flash::{BootArea, CODE_FLASH_START, Image, Segment};
+use ch32rv_flash::{BootArea, Image, Segment};
 
 use crate::args::{Cli, FlashArgs};
 use crate::cmd_flash::{covered_pages, overlay_page, refuse_flags};
 use crate::cmd_probe::fail;
 use crate::cmd_target::OnTarget;
-use crate::parse;
 
 const CMD: &str = "flash";
 
@@ -26,37 +25,20 @@ const CMD: &str = "flash";
 /// ja: どの family の BOOT 領域もこの範囲に入る。ここに segment があれば BOOT 領域向けの image。
 const SYSTEM_SPAN: std::ops::Range<u32> = 0x1FF0_0000..0x2000_0000;
 
-/// en: The image when it is for a BOOT area: every segment in the system span. None for an image
-/// for code flash (the ordinary path, which reads the file again); an image with both is refused
-/// (exit 2) - the two are written by separate commands.
-/// ja: BOOT 領域向けの image なら返す。code flash 向けなら None。両方を持つ image は断る。
-pub(crate) fn image_for_boot_area(cli: &Cli, args: &FlashArgs) -> Result<Option<Image>, ExitCode> {
-    let bin_offset = match &args.at {
-        Some(s) => match parse::u32_addr(s) {
-            Ok(a) => Some(a),
-            // The ordinary path reports a bad --at the same way.
-            Err(_) => return Ok(None),
-        },
-        None => None,
+/// en: Whether the image is for a BOOT area: every segment in the system span. No for one for code
+/// flash (the ordinary path) or none at all; an image with both is refused (exit 2) - the two are
+/// written by separate commands.
+/// ja: BOOT 領域向けの image か。code flash 向けや、読めない image なら違う。両方を持つ image は断る。
+pub(crate) fn for_boot_area(cli: &Cli, image: Option<&Image>) -> Result<bool, ExitCode> {
+    let Some(image) = image else {
+        return Ok(false);
     };
-    let Ok(bytes) = std::fs::read(&args.file) else {
-        return Ok(None);
-    };
-    let Ok(image) = crate::cmd_flash::parse_image(
-        &bytes,
-        args.format,
-        &args.file,
-        bin_offset,
-        CODE_FLASH_START,
-    ) else {
-        return Ok(None);
-    };
-    let in_system = |s: &Segment| SYSTEM_SPAN.contains(&s.addr);
-    let n = image.segments.iter().filter(|s| in_system(s)).count();
-    if n == 0 {
-        return Ok(None);
-    }
-    if n != image.segments.len() {
+    let n = image
+        .segments
+        .iter()
+        .filter(|s| SYSTEM_SPAN.contains(&s.addr))
+        .count();
+    if n != 0 && n != image.segments.len() {
         return Err(fail(
             cli,
             CMD,
@@ -65,7 +47,7 @@ pub(crate) fn image_for_boot_area(cli: &Cli, args: &FlashArgs) -> Result<Option<
             Some("write the bootloader and the application as two images, one `flash` each"),
         ));
     }
-    Ok(Some(image))
+    Ok(n != 0)
 }
 
 /// en: The flags this path cannot honour. It always erases the pages it writes and keeps their

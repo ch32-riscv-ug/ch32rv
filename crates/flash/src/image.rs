@@ -87,6 +87,54 @@ impl Image {
         Ok(img)
     }
 
+    /// en: Whether the image starts at the start of code flash. One that does not goes behind
+    /// something - a bootloader - which an erase of the whole flash would take with it.
+    /// ja: code flash の先頭から始まるか。始まらない像の前には bootloader などが居て、全消去では
+    /// それも消える。
+    pub fn from_flash_start(&self) -> bool {
+        self.base_addr()
+            .is_none_or(|a| matches!(a, 0 | crate::CODE_FLASH_START))
+    }
+
+    /// en: The image as a UF2 file (Microsoft's UF2 specification) for a bootloader of `family`:
+    /// 256-byte payloads, whole and aligned (`0xff` in the gaps of a page), numbered from 0.
+    /// `base` is what the bootloader calls the first byte of code flash (0, or `0x0800_0000`).
+    /// ja: UF2 のファイルにする。payload は 256 byte で揃え、隙間は 0xff。`base` は bootloader が
+    /// code flash の先頭と呼ぶ番地(0 か `0x0800_0000`)。
+    pub fn to_uf2(&self, family: u32, base: u32) -> Vec<u8> {
+        let pages: Vec<(u32, Vec<u8>)> = self
+            .program_blocks(UF2_PAYLOAD as u32)
+            .iter()
+            .flat_map(|b| {
+                b.data
+                    .chunks(UF2_PAYLOAD)
+                    .enumerate()
+                    .map(|(i, c)| (b.addr + (i * UF2_PAYLOAD) as u32, c.to_vec()))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        let mut out = Vec::with_capacity(pages.len() * UF2_BLOCK);
+        for (n, (addr, data)) in pages.iter().enumerate() {
+            let head = [
+                UF2_MAGIC[0],
+                UF2_MAGIC[1],
+                UF2_FAMILY_PRESENT,
+                addr.wrapping_sub(crate::CODE_FLASH_START)
+                    .wrapping_add(base),
+                UF2_PAYLOAD as u32,
+                n as u32,
+                pages.len() as u32,
+                family,
+            ];
+            let at = out.len();
+            out.extend(head.iter().flat_map(|w| w.to_le_bytes()));
+            out.extend_from_slice(data);
+            out.resize(at + UF2_BLOCK - 4, 0);
+            out.extend_from_slice(&UF2_MAGIC[2].to_le_bytes());
+        }
+        out
+    }
+
     /// en: The blocks to actually program, derived from [`Self::segments`]: runs that are
     /// contiguous, overlapping, or merely share an `align`-sized programming unit are merged into
     /// one, and every block is grown to whole `align` units (padded with `0xff`). Programming a
@@ -733,6 +781,34 @@ fn decode_hex(s: &str) -> Option<Vec<u8>> {
 
 // ---- UF2 ----
 
+const UF2_BLOCK: usize = 512;
+/// The payload every UF2 bootloader takes.
+const UF2_PAYLOAD: usize = 256;
+/// The first two words of a block, and its last.
+const UF2_MAGIC: [u32; 3] = [0x0A32_4655, 0x9E5D_5157, 0x0AB1_6F30];
+/// Flag: the last word of the header is a family ID.
+const UF2_FAMILY_PRESENT: u32 = 0x2000;
+
+/// What the first block of a UF2 file says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Uf2Head {
+    pub family: Option<u32>,
+    /// The address its payload goes to, as the file has it.
+    pub target: u32,
+}
+
+/// The head of a UF2 file, or `None` when `bytes` is not one.
+pub fn uf2_head(bytes: &[u8]) -> Option<Uf2Head> {
+    let word = |at| u32le(bytes, at);
+    ([word(0)?, word(4)?, word(508)?] == UF2_MAGIC).then_some(())?;
+    Some(Uf2Head {
+        family: (word(8)? & UF2_FAMILY_PRESENT != 0)
+            .then(|| word(28))
+            .flatten(),
+        target: word(12)?,
+    })
+}
+
 fn parse_uf2(bytes: &[u8], code_flash_start: u32) -> Result<Image, ImageError> {
     // 512-byte blocks. Layout: magic0=0x0A324655, magic1=0x9E5D5157, flags, targetAddr,
     // payloadSize, blockNo, numBlocks, familyID/size, data[476], magicEnd=0x0AB16F30.
@@ -767,6 +843,62 @@ fn parse_uf2(bytes: &[u8], code_flash_start: u32) -> Result<Image, ImageError> {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn uf2_there_and_back() {
+        // Behind a 16 KiB bootloader: a page and a bit, then a run of its own.
+        let img = Image {
+            segments: vec![
+                Segment {
+                    addr: 0x0800_4000,
+                    data: (0..300u32).map(|i| i as u8).collect(),
+                },
+                Segment {
+                    addr: 0x0800_5010,
+                    data: vec![0x5a; 4],
+                },
+            ],
+        };
+        let f = img.to_uf2(0x699b_62ec, 0);
+        assert_eq!(f.len(), 3 * 512);
+        let word = |b: usize, at: usize| u32le(&f, b * 512 + at).unwrap();
+        for (n, target) in [0x4000, 0x4100, 0x5000].into_iter().enumerate() {
+            assert_eq!(
+                [0, 4, 8, 12, 16, 20, 24, 28, 508].map(|at| word(n, at)),
+                [
+                    0x0A32_4655,
+                    0x9E5D_5157,
+                    0x2000,
+                    target,
+                    256,
+                    n as u32,
+                    3,
+                    0x699b_62ec,
+                    0x0AB1_6F30
+                ]
+            );
+        }
+        // The tail of a page is 0xff, what follows the payload 0.
+        assert_eq!(f[512 + 32 + 43..][..2], [299u32 as u8, 0xff]);
+        assert_eq!(f[512 + 32 + 256], 0);
+        assert_eq!(
+            uf2_head(&f),
+            Some(Uf2Head {
+                family: Some(0x699b_62ec),
+                target: 0x4000
+            })
+        );
+        assert_eq!(uf2_head(&f[..100]), None);
+        assert!(!img.from_flash_start());
+        let back = Image::parse(&f, ImageFormat::Auto, None, 0x0800_0000).unwrap();
+        assert_eq!(back.base_addr(), Some(0x0800_4000));
+        assert_eq!(back.program_blocks(256), img.program_blocks(256));
+        // A bootloader that counts from the memory map's address.
+        assert_eq!(
+            uf2_head(&img.to_uf2(1, 0x0800_0000)).unwrap().target,
+            0x0800_4000
+        );
+    }
 
     /// The defect this exists for: a linked ELF hands over `.text` and the `.data` initialiser at
     /// its LMA as two segments that meet mid-page. They must come out as one page-aligned block.

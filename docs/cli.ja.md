@@ -55,9 +55,11 @@ ch32rv
 │  ├─ flash <file> / verify <file> / erase
 │  └─ config <get|set>
 │
-├─ boot                        custom bootloader 経路                              [dfu-util, rv003usb]
+├─ boot                        custom bootloader 経路                              [dfu-util, rv003usb, uf2conv]
 │  ├─ dfu <flash|info>
-│  └─ hid flash <file>
+│  ├─ hid flash <file>
+│  ├─ iap <flash|select|reboot>
+│  └─ uf2 <flash|convert>
 │
 ├─ ota                         ネットワーク経路(走っているスケッチへ。§4.13)       [espota.py]
 │  ├─ flash <file>
@@ -106,10 +108,10 @@ ch32rv
 | `--duration <s>` | | Ctrl-C まで | streaming コマンド(`monitor` / `run`、`flash --monitor`)の実行時間。ほかのコマンドには当てはまらない |
 | `--capture <path>` | | - | USB transaction（bulkおよびHID feature report）をNDJSONで記録(replay fixture用) |
 | `--replay <path>` | | - | 記録した capture を HW 無しで再生(`enumerate`〜転送を fixture から供給)。`--capture` と排他。CI/バグ再現用 |
-| `--dry-run` | | off | device を開かず計画のみ表示。対応は `probe firmware update`(image の版・USB id・frame 数を出して終了)、`boot hid flash`、`boot dfu flash`(書く byte 数と block 0 の番地)、`boot iap flash`、`ota flash`(`ch32rv-ota://` は HELLO だけ送り、型番・空き・パスワードの有無まで確かめる。`espota://` には何も送らない)だけ。**ほかのコマンドは device に触れる前に exit 2(usage)で断る** |
+| `--dry-run` | | off | device を開かず計画のみ表示。対応は `probe firmware update`(image の版・USB id・frame 数を出して終了)、`boot hid flash`、`boot dfu flash`(書く byte 数と block 0 の番地)、`boot iap flash`、`boot uf2 flash`(書く byte 数と先頭番地)、`ota flash`(`ch32rv-ota://` は HELLO だけ送り、型番・空き・パスワードの有無まで確かめる。`espota://` には何も送らない)だけ。**ほかのコマンドは device に触れる前に exit 2(usage)で断る** |
 | `-v` / `-q` | 重ね掛け | | 冗長度 |
 
-**像の対象**: 像がどのチップ向けかを名乗っていれば、像を書くコマンド(`flash`・`run`・`isp flash`・`boot hid|dfu|iap flash`・`ota flash`・`recover --image`)は書く前に照合し、合わなければ exit 23。名乗り方は 2 つで、どちらも ArduinoCore-CH32RV が入れる:
+**像の対象**: 像がどのチップ向けかを名乗っていれば、像を書くコマンド(`flash`・`run`・`isp flash`・`boot hid|dfu|iap|uf2 flash`・`boot uf2 convert`・`ota flash`・`recover --image`)は書く前に照合し、合わなければ exit 23。名乗り方は 2 つで、どちらも ArduinoCore-CH32RV が入れる:
 
 - ELF の `.ch32rv.info`(読み込まれない section。`名前=値` の行)の `chip=<系列>/<型番>`。型番を選ばないボードは `<系列>/ANY`。
 - 像の先頭から 0x18 の 8 バイトの印(`.bin`・`.hex`・`.uf2` にも残る。上の section が無いときに見る)。「CH32」を除いた型番(`V307VCT6`)、型番を選ばないボードは系列の 4 文字と 0x00 が 4 つ。印とみなすのは、先頭が英大文字 1 つと数字 3 つ、残りが英大文字と数字か全部 0 で、系列が DB にあるときだけ。場所はベクター表の予約欄 6・7(CH32H41x は core が空けている)。
@@ -118,7 +120,7 @@ ch32rv
 
 - `--chip` があるとき: device を開く前に、像と `--chip` を family で比べる。実物とは `--chip` も像も照合する。
 - 実物の chip id とは、`--chip` と同じ規則で比べる(型番は下の「型番の照合」、`ANY` と DB に無い型番は系列の family で)。`--chip` が無くても(`auto` も)同じ。UDP の OTA は HELLO の `系列/型番` と比べる(どちらかが `ANY` なら系列で)。
-- 実物が何かを知らせない経路(`boot dfu`・`boot iap`・espota)では、像と `--chip` の比較だけ。
+- 実物が何かを知らせない経路(`boot dfu`・`boot iap`・`boot uf2`・espota)では、像と `--chip` の比較だけ。
 - 名乗らない像(ch32fun など、ほかの道具で作ったもの)は照合せずに書く。引数は要らない。UDP の OTA で `--chip` も無いときだけ `image-chip-unknown` の warning を出す。section が名乗る系列が DB に無い ELF も同じ warning だけ。
 - 承知の上で別のチップ向けの像を書くときは `--allow-other-chip`(複数の系列で動く像など)。像の対象を見なくなるだけで、`--chip` と実物の照合は残る。
 
@@ -222,7 +224,7 @@ chip = "CH32V203C8T6"
 - **stderr**: log・進捗・警告。`--progress ndjson` 時は 1 行 1 event の NDJSON。
 - **streaming command(`monitor` / `run` / `flash --monitor`)の target 出力**: human 時は stdout へ生 byte。`--json` 時は stdout を envelope に譲り、stderr へ `{"ev":"output","source":"<uart|sdi|dmdata|rtt|semihosting>","data":"<text>"}` を 1 chunk 1 行で流す(`data` は UTF-8 文字境界で分割、不正列は U+FFFD)。envelope は stream の終わり(`--duration` 満了 / semihosting exit)に 1 つ。
 - JSON には必ず `contract`(契約版。`ch32rv-contract` の `CONTRACT_VERSION`。下の例の値はその一例)と `ok` を含む。schema は `docs/contract/` に置き、CLI の版とは独立に versioning する。`result` を出すコマンドは、すべて `docs/contract/commands.schema.json` に形がある(`cmd` で引く)。
-- **`--unprotect`(読み出し保護を外してから書く)**: `flash`(WCH-Link / OEP)、`isp flash`、`boot hid flash`、`boot dfu flash` のどれも受ける。chip が読み出し保護されていれば外し(code flash は全部消える)、その後に書く。保護が無ければ何もしない。利用者が明示して選ぶものなので、それ自体を同意とみなし、`--non-interactive` でも `--yes` は要らない。`--erase chip` と一緒でもよい。経路ごと: debug probe は書く前に `target protect off` をこの ch32rv の子 process で走らせる。ISP は bootloader の WriteConfig で RDPR を外し、読み直して外れたのを確かめ、bootloader を抜けて chip を reset する(保護を外した設定が効くのは次の reset から。同じ session で書くと照合がまた失敗した。CH32X035G8U6、bootloader 2.60、Windows、2026-11-27)。そして BOOT で入れ直すよう案内し(stderr)、同じ USB の位置に bootloader が戻るのを少なくとも 60 秒待って書く。reset の後は `read-protect off` で、書き込み・照合・起動まで通った。HID の bootloader は保護を外せないので、保護されていれば外し方(debug probe の `recover --method unprotect`)を添えて断る。DFU(アプリ自身が書く)では何もしない。`--unprotect` が無いときは、debug probe と ISP は保護を書く前に見つけて exit 21(`target-protected`)で断る(以前は debug probe では転送の fault、ISP では照合の不一致で終わっていた)。出荷時に読み出し保護の掛かった板がある(PPVision の CH32X035 や一部の開発ボード。WeAct の CH32X035 は掛かっていない)ので、最初の書き込みでこれに当たることがある(2026-11-27、Windows で BOOT キーから入れた ISP。保護中でも BOOT キーで入れた bootloader は列挙され、書き込みを受けて照合で失敗した)。OEP の CH32V203 で、保護を掛けてからの `flash`(断る)、`flash --unprotect`(外して書き照合)、保護の無いときの `--unprotect`(何もしない)、`--unprotect --erase chip` を確かめた。ArduinoCore-CH32RV はツールメニューの「Remove Read Protection Before Sketch Upload」で渡す。
+- **`--unprotect`(読み出し保護を外してから書く)**: `flash`(WCH-Link / OEP)、`isp flash`、`boot hid flash`、`boot dfu flash`、`boot uf2 flash`、`boot iap flash`、`ota flash` のどれも受ける(後ろの 3 つでは何もしない。保護を外す手段も、知る手段も無い)。chip が読み出し保護されていれば外し(code flash は全部消える)、その後に書く。保護が無ければ何もしない。利用者が明示して選ぶものなので、それ自体を同意とみなし、`--non-interactive` でも `--yes` は要らない。`--erase chip` と一緒でもよい。経路ごと: debug probe は書く前に `target protect off` をこの ch32rv の子 process で走らせる。ISP は bootloader の WriteConfig で RDPR を外し、読み直して外れたのを確かめ、bootloader を抜けて chip を reset する(保護を外した設定が効くのは次の reset から。同じ session で書くと照合がまた失敗した。CH32X035G8U6、bootloader 2.60、Windows、2026-11-27)。そして BOOT で入れ直すよう案内し(stderr)、同じ USB の位置に bootloader が戻るのを少なくとも 60 秒待って書く。reset の後は `read-protect off` で、書き込み・照合・起動まで通った。HID の bootloader は保護を外せないので、保護されていれば外し方(debug probe の `recover --method unprotect`)を添えて断る。DFU(アプリ自身が書く)では何もしない。`--unprotect` が無いときは、debug probe と ISP は保護を書く前に見つけて exit 21(`target-protected`)で断る(以前は debug probe では転送の fault、ISP では照合の不一致で終わっていた)。出荷時に読み出し保護の掛かった板がある(PPVision の CH32X035 や一部の開発ボード。WeAct の CH32X035 は掛かっていない)ので、最初の書き込みでこれに当たることがある(2026-11-27、Windows で BOOT キーから入れた ISP。保護中でも BOOT キーで入れた bootloader は列挙され、書き込みを受けて照合で失敗した)。OEP の CH32V203 で、保護を掛けてからの `flash`(断る)、`flash --unprotect`(外して書き照合)、保護の無いときの `--unprotect`(何もしない)、`--unprotect --erase chip` を確かめた。ArduinoCore-CH32RV はツールメニューの「Remove Read Protection Before Sketch Upload」で渡す。
 - **`flash --probe <書き込み先の住所>`**: IDE は選ばれた port をそのまま `--probe` に渡すので、`flash` は書き込み先の住所も受ける。`ch32rv-app://`・`ch32rv-isp://`・`ch32rv-bootloader://WAIT_FOR_BOOT` は `isp flash --entry auto --device <住所>`、`ch32rv-hid://` は `boot hid flash --device <住所>` として書く(0.35.9 までは「debug probe ではない」と exit 2 で断っていた)。ほかのコマンドの `--probe` では、今までどおり断る。
 - **`flash --probe <アプリの serial port>`**: `--probe` の serial port が、WCH-Link や OEP の probe のものではなく、走っている CH32RV のアプリ(名前 `CH32RV` の DFU run-time interface を持つ device)のものなら、`isp flash --entry auto --device <port>` として書く(erase / verify はそのまま、reset は run だけを run に、他は bootloader に残す)。IDE は選ばれた port をそのまま `--probe` に渡すので、アプリの CDC(Windows の COMx)を選んでも書ける。以前は OEP の probe とみなして話しかけ、タイムアウトした(Windows で「セマフォがタイムアウトしました」)。
 - `flash` の結果は経路(`isp flash`、`boot dfu flash`、`boot hid flash` を含む)によらず `result.flash` の 1 つの形。envelope の `cmd` は利用者が実行したコマンド(`flash --probe ch32rv-hid://…` なら `flash`、待つポートで HID に回った `isp flash` なら `isp.flash`)で、経路は `result.flash.programmer`(`stub` / `isp` / `hid` など)が言う(0.55.0 までは回った先の経路の名前を `cmd` にしていて、同じ呼び出しでも回る前の失敗と後の結果で `cmd` が違った)。検証の結果はどのコマンドでも `verified`(bool。検証しなかったら null)。
@@ -329,10 +331,14 @@ ch32rv flash <FILE>
   | WCH-Link + ch32rv の loader(V006 / V205 / X315 / V407 / H417、`--programmer loader`) | DM で FLASH_CTLR の MER + STRT(`flash_mass_erase`)の後、loader が書く。MER の無い H417 は Link の全消去(`Program 0x01`。960 KiB で 0.3 s、実測) | loader が書く page を消す | sector と同じ(STORE は image の外なので触れない) | 断る(loader は書く page を必ず消す) |
   | OEP の probe(loader) | DM の MER。MER の無い H417 は code flash 全体の page(8 KiB)を DM で順に消す(大きさは chip id から DB で引く。分からなければ exit 24) | 同上 | 同上 | 断る |
   | 工場 ISP(`isp flash`。code flash の先頭から始まらない image は断る(exit 24)。`0xa4` は個数だけを取り、必ず先頭から消すので、image の前に居る bootloader(TinyUF2 など)が消えるため。`isp verify`・`boot hid flash` も断る) | `isp erase` と同じ全 sector の消去の後に書く(flash の大きさが分からない chip は exit 24) | image の長さ分の 1 KiB sector(最小 8) | sector と同じ。ただし最小の 8 sector が STORE に届くときは image の分だけ消す | 消さない |
+  | UF2(`boot uf2 flash`) | 断る(exit 24) | bootloader が、受けた block の page だけを消す | sector と同じ | 断る |
+  | WeAct の IAP(`boot iap flash`) | 断る(exit 24) | 書くスロットを消す | sector と同じ | 断る |
+  | ネットワーク(`ota flash`) | 断る(exit 24。走っているスケッチが自分を書き換える) | 空きに置き、再起動のときに書く分だけを消す | sector と同じ | 断る |
   | HID(`boot hid flash`)/ DFU(`boot dfu flash`) | 断る(exit 24。全体を消す手段が無い) | bootloader / device が書く page / block だけを消す | sector と同じ | 断る(必ず消す) |
 
+- **先頭から始まらない像と `--erase chip`**: 像が code flash の先頭から始まらない(UF2 の bootloader の後ろの 0x08004000、WeAct の IAP のスロットなど)なら、probe を開く前に断る(exit 24)。像の前にあり、像を起動する bootloader も消えるため。全部を消したいときは先に `erase --all`。
 - **STORE**: ArduinoCore-CH32RV が flash の末尾に置く、リセットをまたいで残す領域。ELF の section `.ch32rv_store`(NOLOAD なので image には入らない)、無ければ記号 `_ch32rv_store_start` / `_ch32rv_store_end` で範囲を知る。**bin / hex / UF2、section も記号も無い ELF、大きさ 0 の STORE は「STORE 無し」**で、keep-store は sector とまったく同じに動く(image の外はすべて残る。`store.method` は `none-present`)。
-- **WCH の stub の経路の keep-store の選び方**(stub が自分で消す family): stub は書く page を自分で消し、全消去の直後の flash でだけ速く書く(実測: V307 の 97 KB で全消去 4.0 s、ch32rv が消さないと 14.4 s。V003 の 16 KB で 2.2 s と 3.0 s)。STORE があれば次の 2 つの見積もりを比べ、(a) が大きければ (b) を選ぶ。`--restore-unwritten` のとき、STORE の範囲が書く範囲に重なるときは (a)。
+- **WCH の stub の経路の keep-store の選び方**(stub が自分で消す family): stub は書く page を自分で消し、全消去の直後の flash でだけ速く書く(実測: V307 の 97 KB で全消去 4.0 s、ch32rv が消さないと 14.4 s。V003 の 16 KB で 2.2 s と 3.0 s)。STORE があれば次の 2 つの見積もりを比べ、(a) が大きければ (b) を選ぶ。`--restore-unwritten` のとき、STORE の範囲が書く範囲に重なるとき、像が code flash の先頭から始まらないとき(全消去では前の bootloader も消える)は (a)。
   - (a) ch32rv は消さない(sector と同じ。`method` は `untouched`)。見積もり = 書く page 数 × page の自己消去の時間。
   - (b) STORE を(stub の page に広げた範囲で)高速読み出しで退避 → 全消去 → image を stub で書く → reset-halt して STORE を ch32rv の RAM loader(DMI。`--programmer loader` と同じもの。page ごとに消して書いて読み戻す)で書き戻す → image と STORE の両方を読み戻して照合する(`--verify none` でも STORE は照合する)。退避した中身がすべて消去済みの値(0xff、または family の消去済み word。V20x / V30x は 0xe339)なら書き戻しは省き、`method` は `blank`。書き戻したときは `restored`。2 回目の stub で書き戻すと効かなかった(V307、LinkE 2.22: STORE が消えたまま読めた)ので loader を使う。family に loader の plan が無ければ (a)。見積もり = 1.8 s + STORE 1 KiB あたり 50 ms。
   - page の自己消去の時間: V003 64 B で 3.1 ms、V30x 256 B で 27 ms、V20x 256 B で 19.5 ms、L103 256 B で 13 ms(stub で実測。LinkE 2.22、(sector − chip) / 書いた page 数)。表は `ch32rv_flash::erase_plan`。V003 の 16 KB は (a)(0.8 s)、V307 の 97 KB は (b)(10 s 超)になる。
@@ -691,9 +697,11 @@ ch32rv isp config set <key>=<v>...                  option bytes を変更して
 ch32rv boot dfu flash <FILE> [--format auto|elf|hex|bin|uf2] [--at <addr>] [--device <住所>] [--erase sector|keep-store] [--unprotect]   DFU 1.1 の download(--erase chip / none は exit 24)
 ch32rv boot dfu info [--device <住所>]
 ch32rv boot hid flash <FILE> [--usb-id <VID:PID>] [--wait <SECS>] [--device <住所>] [--erase sector|keep-store] [--unprotect]  rv003usb / b003fun 系(UIAPduino 等。--erase chip / none は exit 24)
-ch32rv boot iap flash <FILE> [--format auto|elf|hex|bin|uf2] [--slot 0|1|2] [--device <住所>] [--wait <SECS>] [--no-activate]   WeAct の CH32H417 ロジアナ V2 の IAP(1a86:fe17)
+ch32rv boot iap flash <FILE> [--format auto|elf|hex|bin|uf2] [--slot 0|1|2] [--device <住所>] [--wait <SECS>] [--erase sector|keep-store] [--unprotect] [--no-activate]   WeAct の CH32H417 ロジアナ V2 の IAP(1a86:fe17。--erase chip / none は exit 24)
 ch32rv boot iap select --slot 0|1|2 [--device <住所>] [--wait <SECS>]
 ch32rv boot iap reboot [--device <住所>] [--wait <SECS>]
+ch32rv boot uf2 flash <FILE> [--format auto|elf|hex|bin|uf2] [--at <addr>] [--family <ID>] [--board-id <ID>] [--device <住所>] [--wait <SECS>] [--erase sector|keep-store] [--unprotect] [--entry-hint <TEXT>]   UF2 の bootloader(USB ドライブになるもの。TinyUF2。--erase chip / none は exit 24)
+ch32rv boot uf2 convert <FILE> -o <OUT.uf2> [--family <ID>] [--format auto|elf|hex|bin|uf2] [--at <addr>]   UF2 のファイルを作るだけ(device 不要)
 ```
 
 書く device は `--device` で名指す。boot は debug probe を通らないので、`--probe` を付けると exit 2 で断り、hint に `--device <その値>` を出す(環境変数 `CH32RV_PROBE` は他のコマンドの probe なので、boot では見ない)。
@@ -703,6 +711,13 @@ ch32rv boot iap reboot [--device <住所>] [--wait <SECS>]
 - `boot hid flash` の書き込みの単位: bootloader の上で chip id(V003 は `0x1FFFF7C4`、ほかは `0x1FFFF704`)を読み、device DB で型番・消去のページ(fast page erase: V003 は 64 B、CH32V00x は 256 B)・code flash の大きさを決める(引けなければ今までどおり V003 として 64 B・16 KiB)。ページごとに石の上で取った CRC-32(stub `crc32.S`、zlib と同じ。1 回のやりとりで 6 ページまで)を image のものと比べ、違えば EVT の FLASH_ROM_WRITE と同じ形で書く: 1 回だけ消し、page buffer を空にし、報告ごとに 64 B ずつ積み(stub `crates/boot/stubs/load64.S`。word ごとの BUF_LOAD をその番地を読んで待つ。BSY を読む待ちは V003 で終わらなかった)、ページに STRT を 1 回(`start.S`)、もう一度 CRC-32 で照合する(0.53.0 までは前後ともページ全体を 64 B ずつ読み戻していた。256 B のページで 4 往復ずつ)。消去・STRT の後 10 ms は USB で話しかけず(bootloader は flash から走り、controller が忙しい間は USB に答えられない。V006 でも V003 でも、その間の転送で書き直すページが出た)、64 B の塊は USB の bit stuffing が最も少なくなる 1 byte の鍵で XOR して送り、stub が戻す(rv003usb のソフトの USB は、0xFF や 0x7F が並ぶような 1 の長く続く報告を毎回拒む)。全部 0xFF の 64 B は送らない。照合で違うページは 2 回まで書き直す。報告は終わりの印(`0x1234abcd`)までしか送らない(rv003usb の bootloader は 8 B のパケットごとに後ろ 4 B の印を見て命令を走らせる。word の読み書きは 128 B が 64〜72 B に)。開いたとき、切った HALT_WAIT を 3 回まで送り、走ったか(答えの先頭が -1)で受けるかを決め(Windows の hidapi は feature report を 128 B に詰めて送るので、SET が通っても走らないことがある)、受けない bootloader(UIAPduino の `1209:b803` は毎回 EPROTO で断り、印も 128 B の最後の 4 B でしか見ない)には今までどおり 128 B 全体を送る。stub は a0〜a5・s0・s1・t1 しか使わず、ra は入口で控えて t1 で戻る(rv003usb の USB 割り込み 7f78d7b は、V00x で 1 ms ごとの SE0 keepalive が t0 を壊して戻り、preamble で諦めたときは t2・ra を前の割り込みの控えで書き戻す。t0 に多項式を置いた CRC は V006 で毎回違う値になった)。CH32V006(rv003usb の bootloader、bench の hub の下)で 35 ページ書き換える 8.9 KB の書き込みが 9.0〜10.1 秒から 4.6〜6.6 秒、同じ像の書き込みが約 2.7 秒から 1.5 秒(10 回と 3 回、どれも verified)。V003(UIAPduino)は 64 B のページなので速さはほぼ変わらない(135 ページで 13〜15 秒)。0.51.0 までは 64 B ごとに消してから書いていたので、256 B のページの V00x では次の 64 B を書くたびに前の分が消え、それでも 64 B ごとの照合は書いた直後に通るので「verified」と出ていた(CH32V006 の rv003usb の bootloader で、11 KB の像の 3/4 が 0xFF のまま。[core] の報告)。Linux で位置の指定があるときは、bootloader を HID の列挙ではなく sysfs の位置(USB device とその下の hidraw)で探し、既知の ID はそのノードで開く(DFU_DETACH の後に待つ間は 50 ms ごとに見る。列挙は 1 回数百 ms かかり、hidraw ができてから見つけるまで 0.7 秒かかっていた)。結果の行は `N page(s) of <page> B changed`、`--json` は `part`・`sector_size`(= ページ)。
 - `boot hid flash` の `--device`: 位置だけ。`ch32rv-hid://<bus>-<ports>`(discovery の住所)か `topology:<bus>-<ports>`。無ければ最初に見つかった 1 台。`ch32rv-bootloader://WAIT_FOR_BOOT`(待つポート)は、位置を決めずに、少なくとも 60 s 待つ(入り方と、10 s ごとに残り時間を stderr に出す)。
 - **`boot iap`(WeAct の CH32H417 ロジアナ V2 の IAP、`1a86:fe17`)**: IAP は 0x08000000〜0x08005FFF、アプリのスロットは 304 KiB が 3 つ(0: 0x08006000、1: 0x08052000、2: 0x0809E000)、IAP の設定は 0x080EA000〜。64 B の report(report ID 無し)を割り込み EP 0x02 / 0x82 でやりとりする(Linux では usbhid が付かず hidraw が出ないので endpoint を直接。Windows / macOS は hidapi を先に試す)。`flash` は 0x81 でスロットを消し、0x80 で 62 B ずつ書き、長さ 0 で終え、0x82 で 56 B ずつ照合し(番地の欄は無視され、読み位置は消した番地から進むので、同じ流れの中でだけ照合できる)、0x83 で書いたスロットを起動スロットにして走らせる。像は WeAct の更新ツールと同じく 8 KiB まで 0xFF で埋める。ELF / HEX は先頭番地がスロットの基底でなければ断り(0x08000000 向けの像は IAP を置き換えるので debug probe で書く)、`--slot` があれば一致を求め、スロットの終わりを越える像も断る(exit 2)。bin は `--slot` が要る。`--no-activate` は 0x83 を送らず IAP に残す(起動スロットは変えない)。`select` は 0x86(空のスロットは断られる)、`reboot` は 0x85。入り方: `--device` のものが IAP ならそのまま。WeAct のロジアナ(`1a86:5537`)は interface 0 の bulk EP1 OUT に `0xAE`、USB-UART + DAP(`1a86:5540`)は CDC を 2048 baud で開き、ArduinoCore-CH32RV のスケッチは serial port への 1200 bps のタッチ(無ければ DFU_DETACH)。そのあと IAP を同じ位置で待ち、1 秒後からは唯一の IAP を取る(USBSS のアプリは USB 3 のバス、IAP は USB 2 のバスに出る)。`--device` は `ch32rv-iap://<位置>`(discovery の住所。fe17・5537・5540 を出す)、`topology:`、serial port / `ch32rv-app://`、`VID:PID[:SERIAL]`、待つポート。無ければ唯一の IAP、それも無ければ唯一の WeAct のアプリ、どちらも無ければ `--wait` 秒 IAP を待つ(KEY を押しながら電源を入れる)。`flash --probe ch32rv-iap://…` は `boot iap flash --device <住所>` として書く。JSON の `programmer` は `weact-iap`、`scope` は `slot`。プロトコルは WeAct の更新ツール(github.com/WeActStudio/CH32H417_LogicAnalyzer_Upgrade)と実機から。
+- **`boot uf2`(USB ドライブになる UF2 の bootloader。TinyUF2。XIAO CH32X035 は出荷時からこれ)**: 像を 256 B ずつの UF2 の block にし(番地は 256 B に揃え、隙間は 0xFF、番地は code flash の先頭から数える。0x0800_4000 は 0x4000)、ドライブに `CH32RV.UF2` として写す。フラッシュに書くのも、全部受けた後に再起動してスケッチを走らせるのも bootloader がする。bootloader 自身は書き換えない。
+  - **書く前の照合**: ドライブの `CURRENT.UF2`(あれば先頭の 1 block だけ読む)から、受ける family とスケッチの先頭番地を知る。family が違えば exit 23、像の先頭がそこでなければ exit 24(bin は `--at` の値を添えて exit 2)。`INFO_UF2.TXT` の `Flash Size` があれば、像がそれを越えるときも exit 24。bootloader は合わない block を何も言わずに捨てるので、ここで断る。`CURRENT.UF2` が無ければ先頭番地は確かめられない。
+  - **family**: `--family`、UF2 のファイルならそれが名乗るもの、ドライブの `CURRENT.UF2` の順。どれも無ければ exit 2。CH32X035 は `0x699b62ec`。
+  - **ドライブの探し方**: 根に `INFO_UF2.TXT` のある USB の mass storage。Linux は sysfs で USB の位置まで分かり、1 GiB より大きいドライブは見ない。2.5 秒たってもマウントされなければ `udisksctl mount` に 1 回頼み、だめなら exit 11(手でのマウントの仕方を出す)。Windows と macOS はマウント済みのドライブの Model と USB の製品名を合わせて位置を決め、同じ板が 2 枚あって決まらなければ exit 14。
+  - `--device`: `ch32rv-uf2://<bus>-<ports>`(ドライブの USB の位置。`arduino discovery` には出さない。ほかの板の UF2 のドライブまで IDE に並ぶため)、スケッチの serial port / `ch32rv-app://<id>`、`topology:`、`VID:PID[:SERIAL]`、待つポート。スケッチなら DFU_DETACH(無ければ 1200 bps のタッチ)で bootloader を頼み、同じ位置でドライブを待つ。代わりに工場の ISP が出たら、すぐにそう言って exit 10(UF2 の bootloader 向けに作っていないスケッチ)。無ければ唯一の UF2 のドライブ(2 つ以上は exit 14)。
+  - `--board-id`: `INFO_UF2.TXT` の `Board-ID` がこれのドライブだけに書く(位置を名指していて別の板なら exit 23)。`--entry-hint`: ドライブを待つ間と、出なかったとき(exit 10)に見せる、その板の bootloader の出し方。`--wait` は 30 秒(スケッチに頼んだ後は少なくとも 15 秒、待つポートでは少なくとも 60 秒)。
+  - **書いた後**: ドライブが 10 秒で消えないか、bootloader としてまた出てくれば exit 50(全部は受けなかったか、起動できるスケッチが無い)。写す途中でボードが居なくなれば、何 block まで書けたかを出して exit 40(書きかけのスケッチを bootloader が起動しようとして止まることがある。そのときは手で bootloader を出す)。同じ位置に別の USB device が出れば `running` は true、何も出なければ null(USB を使わないスケッチ)。読み戻す手段は無いので `verified` は null。JSON の `programmer` は `uf2`、`scope` は `sector`。`flash --probe ch32rv-uf2://…` は `boot uf2 flash --device <住所>` として書く。
 - `boot dfu flash` の block 0: 像の最低番地(bin は `--at`、無ければ 0x08000000)。ArduinoCore-CH32RV の H41x は block 0 を走っているスケッチのリンク先の番地(既定 0x08000000、App Start で 0x08006000 / 0x08052000 / 0x0809E000)にし、device はそれを知らせないので、像の番地をそれとみなす。像はそこから平らに並べ、隙間は 0xFF。`--json` の `address` が block 0 の番地。
 - `boot dfu` の `--device` に待つポート(`ch32rv-bootloader://WAIT_FOR_BOOT`)を渡すと exit 2(hint に `isp flash`)。
 - **待つポート `ch32rv-bootloader://WAIT_FOR_BOOT`**(IDE のための住所。[freeze-decisions](freeze-decisions.ja.md) §2): 書き込みを押してから BOOT で入れる、ボードのブートローダーに書く。どのブートローダー(工場の USB ISP か、HID)かは口と `--chip` で ch32rv が決める: USB の周辺を持つチップは工場の USB ISP、持たないチップはソフトウェア USB の HID ブートローダー(下の `isp flash`)。`boot hid flash` に渡しても HID を待つ。
@@ -865,7 +880,7 @@ ch32rv broker serve --probe <sel>               ブローカー本体(利用者�
 ### 4.13 ota(ネットワーク経路)
 
 ```text
-ch32rv ota flash <FILE> --device <住所> [--format auto|elf|hex|bin|uf2] [--password <P>] [--host-port <PORT>]
+ch32rv ota flash <FILE> --device <住所> [--format auto|elf|hex|bin|uf2] [--password <P>] [--host-port <PORT>] [--erase sector|keep-store] [--unprotect]   --erase chip / none は exit 24
 ch32rv ota list [--port <PORT>] [--wait <MS>]
 ```
 

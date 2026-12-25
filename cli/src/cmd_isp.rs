@@ -1494,6 +1494,7 @@ pub(crate) fn find_usb_device(sel: &str) -> Result<AppDevice, Miss> {
     for (scheme, what) in [
         (crate::cmd_boot::HID_SCHEME, "boot hid flash"),
         (crate::cmd_iap::IAP_SCHEME, "boot iap flash"),
+        (crate::cmd_uf2::UF2_SCHEME, "boot uf2 flash"),
         (ISP_SCHEME, "isp"),
         (BOOTLOADER_SCHEME, "isp flash"),
         (crate::cmd_ota::OTA_SCHEME, "ota flash"),

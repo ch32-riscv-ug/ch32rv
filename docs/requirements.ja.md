@@ -182,7 +182,7 @@ wchisp は GPL-2.0 のため**コードは取り込まない**。protocol(0xa1 I
 | 既存 | ch32rv | 状態 | 備考 |
 |---|---|---|---|
 | dfu-util(DFU 1.1) | `boot dfu flash\|info` | 提供 | run-time interface があれば先に DFU_DETACH |
-| UF2 file copy(wch-uf2) | - | 未提供 | `flash` / `verify` は UF2 の image を読める |
+| UF2 file copy(wch-uf2) | `boot uf2 flash` / `boot uf2 convert` | 提供 | cli.ja.md §4.8。`flash` / `verify` も UF2 の image を読める |
 | tinyboot CLI(UART/RS-485) | - | 未提供 | |
 | minichlink `-C b003boot`(rv003usb HID) | `boot hid flash` | 提供 | |
 | 1200bps touch / double reset / RAM magic | - | 一部 | ISP 経路の `isp --entry touch1200\|dfu-detach` はある。bootloader 共通の entry コマンドは無い |

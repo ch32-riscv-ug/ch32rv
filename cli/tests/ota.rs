@@ -152,6 +152,7 @@ fn an_elf_for_another_chip_is_refused() {
         &["boot", "hid", "flash"],
         &["boot", "dfu", "flash"],
         &["boot", "iap", "flash"],
+        &["boot", "uf2", "flash"],
         &["ota", "flash", "--device", "espota://127.0.0.1:9"],
     ] {
         let mut a = cmd.to_vec();
@@ -228,6 +229,7 @@ fn a_bin_for_another_chip_is_refused_unless_allowed() {
         &["boot", "hid", "flash"],
         &["boot", "dfu", "flash"],
         &["boot", "iap", "flash", "--slot", "0"],
+        &["boot", "uf2", "flash", "--at", "0x4000"],
         &["recover", "--method", "nrst", "--yes", "--image"],
     ] {
         let mut a = cmd.to_vec();

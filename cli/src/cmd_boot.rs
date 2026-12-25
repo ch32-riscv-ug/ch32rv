@@ -15,7 +15,7 @@ use crate::cmd_probe::fail;
 /// sector and keep-store say what it does; chip (it has no whole-flash erase) and none (it always
 /// erases what it writes) are refused, exit 24, before any device is opened.
 /// ja: 書く page / block を自分で消し、残りを保つ bootloader。chip と none は断る(exit 24)。
-fn refuse_erase(cli: &Cli, cmd: &str, path: &str, erase: EraseMode) -> Option<ExitCode> {
+pub(crate) fn refuse_erase(cli: &Cli, cmd: &str, path: &str, erase: EraseMode) -> Option<ExitCode> {
     matches!(erase, EraseMode::Chip | EraseMode::None).then(|| {
         fail(
             cli,

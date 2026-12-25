@@ -112,9 +112,16 @@ pub struct KeepStoreChoice {
 /// en: Choose how `keep-store` runs on the stub path for a family, the bytes the stub will write
 /// and the STORE's size: (b) when est_a = pages_written × page_self_erase_ms > est_b =
 /// [`RESTORE_FIXED_MS`] + store_bytes × [`RESTORE_PER_BYTE_MS`]. A family with no figure takes (a)
-/// (never erases what it was not asked to).
+/// (never erases what it was not asked to), and so does an image that does not start at the start
+/// of code flash (`from_start` false): a chip erase would take the bootloader it goes behind.
 /// ja: est_a(書く page 数 × page の自己消去)が est_b(固定費 + STORE の byte 分)より大きければ (b)。
-pub fn choose_keep_store(family_byte: u8, written_bytes: u32, store_bytes: u32) -> KeepStoreChoice {
+/// code flash の先頭から始まらない像(`from_start` が false)は、前の bootloader が消えるので (a)。
+pub fn choose_keep_store(
+    family_byte: u8,
+    from_start: bool,
+    written_bytes: u32,
+    store_bytes: u32,
+) -> KeepStoreChoice {
     let est_restore_ms = RESTORE_FIXED_MS + f64::from(store_bytes) * RESTORE_PER_BYTE_MS;
     let Some(se) = page_self_erase(family_byte) else {
         return KeepStoreChoice {
@@ -126,7 +133,7 @@ pub fn choose_keep_store(family_byte: u8, written_bytes: u32, store_bytes: u32) 
     let pages = written_bytes.div_ceil(se.page);
     let est_stub_erase_ms = f64::from(pages) * se.ms;
     KeepStoreChoice {
-        way: if est_stub_erase_ms > est_restore_ms {
+        way: if from_start && est_stub_erase_ms > est_restore_ms {
             KeepStoreWay::ChipAndRestore
         } else {
             KeepStoreWay::StubErase
@@ -169,7 +176,7 @@ mod tests {
     #[test]
     fn v003_16k_keeps_the_stub_erase() {
         // 16 KB / 64 B = 256 pages x 3.1 ms = 0.8 s < 1.8 s + 1 KiB.
-        let c = choose_keep_store(0x09, 16 * 1024, 1024);
+        let c = choose_keep_store(0x09, true, 16 * 1024, 1024);
         assert_eq!(c.way, KeepStoreWay::StubErase);
         assert!(c.est_stub_erase_ms < c.est_restore_ms);
     }
@@ -177,19 +184,22 @@ mod tests {
     #[test]
     fn v307_97k_takes_chip_and_restore() {
         // 97 KB / 256 B = 388 pages x 27 ms = 10.5 s > 1.8 s + 4 KiB.
-        let c = choose_keep_store(0x06, 97 * 1024, 4096);
+        let c = choose_keep_store(0x06, true, 97 * 1024, 4096);
         assert_eq!(c.way, KeepStoreWay::ChipAndRestore);
         assert!(c.est_stub_erase_ms > 10_000.0);
+        // Behind a bootloader: no chip erase, however long the stub takes.
+        let c = choose_keep_store(0x06, false, 97 * 1024, 4096);
+        assert_eq!(c.way, KeepStoreWay::StubErase);
     }
 
     #[test]
     fn small_images_and_unknown_families_keep_the_stub_erase() {
         assert_eq!(
-            choose_keep_store(0x06, 4096, 4096).way,
+            choose_keep_store(0x06, true, 4096, 4096).way,
             KeepStoreWay::StubErase
         );
         assert_eq!(
-            choose_keep_store(0xC6, 1 << 20, 4096).way,
+            choose_keep_store(0xC6, true, 1 << 20, 4096).way,
             KeepStoreWay::StubErase
         );
     }
