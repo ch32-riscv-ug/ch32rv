@@ -140,6 +140,7 @@ dependencies = [
  "clap",
  "clap_complete",
  "ctrlc",
+ "fs4",
  "gdbstub",
  "hidapi",
  "if-addrs",
@@ -216,6 +217,7 @@ version = "0.68.0"
 dependencies = [
  "ch32rv-dmi",
  "ch32rv-flash",
+ "fs4",
  "serde_json",
  "serialport",
  "thiserror",

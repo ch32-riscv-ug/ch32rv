@@ -62,52 +62,41 @@ pub fn client_dir() -> Option<PathBuf> {
     )
 }
 
-/// Coordinate installation between test processes. A timeout fails preparation and does not
-/// unlink a lock another live process might still own.
-struct Lock(PathBuf);
-
-impl Lock {
-    fn take(path: &Path) -> Self {
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let started = std::time::Instant::now();
-        loop {
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(path)
-            {
-                Ok(_) => return Self(path.to_path_buf()),
-                Err(error) => {
-                    assert_eq!(
-                        error.kind(),
-                        std::io::ErrorKind::AlreadyExists,
-                        "cannot create virtual environment lock: {error}"
-                    );
-                    assert!(
-                        started.elapsed().as_secs() < 180,
-                        "virtual environment lock is busy: {}",
-                        path.display()
-                    );
-                    std::thread::sleep(std::time::Duration::from_millis(100));
-                }
-            }
-        }
+/// Coordinate installation between test processes: an OS lock on the file, which goes with the
+/// process that holds it (a file made and removed stayed behind a killed test run, and every later
+/// run failed on it). A timeout fails preparation.
+fn lock(path: &Path) -> std::fs::File {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
     }
-}
-
-impl Drop for Lock {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+        .expect("cannot open the virtual environment's lock");
+    let started = std::time::Instant::now();
+    // fs4's, named in full: std has its own from Rust 1.89 on (see crates/usb/src/lock.rs).
+    while let Err(error) = fs4::FileExt::try_lock(&file) {
+        assert!(
+            matches!(error, fs4::TryLockError::WouldBlock),
+            "cannot lock the virtual environment: {error}"
+        );
+        assert!(
+            started.elapsed().as_secs() < 180,
+            "virtual environment lock is busy: {}",
+            path.display()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(100));
     }
+    file
 }
 
 pub fn uv_run(dir: &Path) -> Command {
     static SYNCED: OnceLock<()> = OnceLock::new();
     let env = venv(dir);
     SYNCED.get_or_init(|| {
-        let _guard = Lock::take(&env.with_extension("lock"));
+        let _guard = lock(&env.with_extension("lock"));
         let status = Command::new("uv")
             .args(["sync", "--locked", "--quiet", "--project"])
             .arg(dir)

@@ -43,5 +43,8 @@ ch32rv-usb-wch-win = { workspace = true }
 [target.'cfg(unix)'.dependencies]
 rustix = { workspace = true }
 
+[dev-dependencies]
+fs4 = { workspace = true }
+
 [lints]
 workspace = true
