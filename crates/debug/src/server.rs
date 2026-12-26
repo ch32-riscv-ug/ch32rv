@@ -126,6 +126,12 @@ pub struct Ch32Target<T: DtmAccess> {
     /// en: A `monitor reset` / `resume` let the hart run while GDB takes it for stopped
     /// ([`Ch32Target::hold`]). ja: GDB が止まっていると思っている間に `monitor` で走らせた。
     let_go: bool,
+    /// en: Flash was rewritten on a CH32V103, whose prefetch may still hold what was there
+    /// ([`Ch32Target::refetch_flash`]). Looked after when the hart next runs, not in the answer to
+    /// the breakpoint: GDB waits 2 s for that one, which the page rewrite nearly takes by itself.
+    /// ja: V103 の flash を書き換えた。先読みに前の内容が残りうる。次に走らせる時に片付ける。breakpoint
+    /// への返事の中ではしない(GDB が待つのは 2 秒で、page の書き換えだけでほぼ使う)。
+    stale_fetch: bool,
     /// `monitor shutdown`: the server ends after answering (as OpenOCD does).
     shutdown: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
@@ -165,6 +171,7 @@ impl<T: DtmAccess> Ch32Target<T> {
             pending_flash: Vec::new(),
             sync: false,
             let_go: false,
+            stale_fetch: false,
             shutdown: Default::default(),
         };
         t.dm().halt()?;
@@ -303,8 +310,10 @@ impl<T: DtmAccess> Ch32Target<T> {
         Ok(())
     }
 
-    /// Put DATA0 / DATA1 back as the hart left them (right before it runs again).
+    /// Right before the hart runs again: rewritten flash is fetched anew where that needs help, and
+    /// DATA0 / DATA1 are put back as the hart left them.
     fn restore_mailbox(&mut self) {
+        let _ = self.refetch_flash();
         if let Some((d0, d1)) = self.mailbox.take() {
             let _ = self.dtm.dmi_write(0x05, d1);
             let _ = self.dtm.dmi_write(0x04, d0);
@@ -431,7 +440,56 @@ impl<T: DtmAccess> Ch32Target<T> {
             dm.flash_program_page(phys, &desired, mode)
         })??;
         self.flash_pages[idx].current = desired;
+        self.stale_fetch |= mode == FlashProgMode::V103;
         Ok(true)
+    }
+
+    /// en: Make a CH32V103 fetch its flash anew after a page was rewritten under it. Its flash
+    /// prefetch keeps the lines around the last fetch, and neither the rewrite, `fence.i`,
+    /// ACTLR.PRFTBE off and on, nor an instruction run from RAM drops them (measured 2026-12-26):
+    /// a step from a breakpoint taken out still met its `c.ebreak`, and went on 2 bytes into the
+    /// 4-byte instruction there. Fetching elsewhere in flash does drop them, so an instruction that
+    /// only writes a register is stepped at two places away from there, and pc and that register
+    /// are put back. Without such places nothing is done.
+    /// ja: page を書き換えた後、CH32V103 に flash を読み直させる。flash の先読みは最後の fetch の辺りを
+    /// 持ち続け、書き換えでも `fence.i` でも PRFTBE の入れ直しでも RAM の命令の実行でも消えない(実測)。
+    /// 外した breakpoint からの step が残った `c.ebreak` に当たり、4 byte の命令の途中へ 2 byte だけ進んだ。
+    /// flash の別の所を fetch すると消えるので、離れた 2 か所で register に書くだけの命令を 1 つずつ
+    /// 進め、pc とその register を戻す。そういう所が無ければ何もしない。
+    fn refetch_flash(&mut self) -> Result<(), DmiError> {
+        /// Further apart than what the prefetch holds.
+        const APART: u32 = 64;
+        if !std::mem::take(&mut self.stale_fetch) {
+            return Ok(());
+        }
+        let page = self.flash_page_size.unwrap_or(APART);
+        let gprs = self.gpr_count;
+        let pc = self.dm().read_reg(RegName::Pc)?;
+        // Past the vector table, in the alias the program runs from.
+        let base = (pc & 0x0800_0000) + 0x100;
+        let mut left = 2;
+        for at in (base..base + 0x1000).step_by(APART as usize) {
+            let managed = |p: &FlashPage| (p.page_addr ^ at) & 0x07ff_ffff & !(page - 1) == 0;
+            if at.abs_diff(pc) < 2 * APART || self.flash_pages.iter().any(managed) {
+                continue;
+            }
+            let code = self.dm().read_mem(at, 16)?;
+            let Some((off, rd)) = register_only(&code, gprs) else {
+                continue;
+            };
+            let mut dm = self.dm();
+            let kept = dm.read_reg(RegName::Gpr(rd))?;
+            dm.write_reg(RegName::Pc, at + off)?;
+            let stepped = dm.step();
+            dm.write_reg(RegName::Gpr(rd), kept)?;
+            dm.write_reg(RegName::Pc, pc)?;
+            stepped?;
+            left -= 1;
+            if left == 0 {
+                break;
+            }
+        }
+        Ok(())
     }
 
     /// en: Add a flash software breakpoint by rewriting the containing page. Returns Ok(false)
@@ -441,13 +499,15 @@ impl<T: DtmAccess> Ch32Target<T> {
         let Some(page) = self.flash_page_size else {
             return Ok(false);
         };
+        // Only code flash is rewritten: never the option bytes or a boot ROM, which do not take the
+        // RAM patch either.
+        if !(0x0800_0000..0x1000_0000).contains(&Self::flash_phys(addr)) {
+            return Ok(false);
+        }
         let page_addr = addr & !(page - 1);
         // Load the pristine page the first time we touch it (it has no breakpoint yet).
         if !self.flash_pages.iter().any(|p| p.page_addr == page_addr) {
-            let content = self
-                .dm()
-                .read_mem(page_addr, page)
-                .map_err(TargetError::Fatal)?;
+            let content = self.dm().read_mem(page_addr, page).map_err(memory_error)?;
             self.flash_pages.push(FlashPage {
                 page_addr,
                 pristine: content.clone(),
@@ -458,10 +518,7 @@ impl<T: DtmAccess> Ch32Target<T> {
         self.reprogram_flash_page(page, page_addr)
             .map_err(TargetError::Fatal)?;
         // Verify the ebreak actually landed (flash programming can silently fail on protect).
-        let back = self
-            .dm()
-            .read_mem(addr, len as u32)
-            .map_err(TargetError::Fatal)?;
+        let back = self.dm().read_mem(addr, len as u32).map_err(memory_error)?;
         if back != Self::ebreak_patch(len) {
             // Roll back: drop this bp and restore the page.
             self.flash_bps.pop();
@@ -494,6 +551,37 @@ impl<T: DtmAccess> Ch32Target<T> {
             self.flash_pages.retain(|p| p.page_addr != page_addr);
         }
         Ok(true)
+    }
+}
+
+/// en: The first instruction in `code` that does nothing but write one register below `gprs`:
+/// its offset and that register. ja: `code` の中で、register を 1 つ書くだけの最初の命令。
+fn register_only(code: &[u8], gprs: u8) -> Option<(u32, u8)> {
+    (0..code.len().saturating_sub(1)).step_by(2).find_map(|i| {
+        let half = u16::from_le_bytes([code[i], code[i + 1]]);
+        let rd = ((half >> 7) & 0x1f) as u8;
+        let plain = match half & 3 {
+            // c.addi / c.li
+            1 => matches!(half >> 13, 0 | 2),
+            // lui / auipc / addi, whole within `code`
+            3 if i + 4 <= code.len() => match half & 0x7f {
+                0x37 | 0x17 => true,
+                0x13 => (half >> 12) & 7 == 0,
+                _ => false,
+            },
+            _ => false,
+        };
+        (plain && rd != 0 && rd < gprs).then_some((i as u32, rd))
+    })
+}
+
+/// en: A memory access that failed on the target (no memory at that address) is an answer for GDB
+/// (EFAULT), not the end of the session; a probe that is lost is. ja: target 側で失敗した
+/// memory access は GDB への返事(EFAULT)にする。session を終わらせるのは probe を失ったときだけ。
+fn memory_error(e: DmiError) -> TargetError<DmiError> {
+    match e {
+        DmiError::OperationFailed(_) => TargetError::Errno(14),
+        e => TargetError::Fatal(e),
     }
 }
 
@@ -740,7 +828,7 @@ impl<T: DtmAccess> SingleThreadBase for Ch32Target<T> {
         let bytes = self
             .dm()
             .read_mem(start, data.len() as u32)
-            .map_err(TargetError::Fatal)?;
+            .map_err(memory_error)?;
         let n = bytes.len().min(data.len());
         data[..n].copy_from_slice(&bytes[..n]);
         Ok(n)
@@ -748,9 +836,7 @@ impl<T: DtmAccess> SingleThreadBase for Ch32Target<T> {
 
     fn write_addrs(&mut self, start: u32, data: &[u8]) -> TargetResult<(), Self> {
         self.hold().map_err(TargetError::Fatal)?;
-        self.dm()
-            .write_mem(start, data)
-            .map_err(TargetError::Fatal)?;
+        self.dm().write_mem(start, data).map_err(memory_error)?;
         Ok(())
     }
 
@@ -784,6 +870,7 @@ impl<T: DtmAccess> SingleThreadSingleStep for Ch32Target<T> {
             return Ok(());
         }
         self.hold()?;
+        self.refetch_flash()?;
         self.dm().step()
     }
 }
@@ -815,7 +902,7 @@ impl<T: DtmAccess> HwBreakpoint for Ch32Target<T> {
         self.hold().map_err(TargetError::Fatal)?;
         let Some(slot) = self.alloc_hw_slot() else {
             // Out of trigger slots (or none): a flash breakpoint, when the address is in flash.
-            if self.host.is_some() && Self::flash_phys(addr) >= 0x0800_0000 && addr < 0x1000_0000 {
+            if self.host.is_some() {
                 return self.add_flash_breakpoint(addr, if kind == 2 { 2 } else { 4 });
             }
             return Ok(false);
@@ -866,10 +953,10 @@ impl<T: DtmAccess> SwBreakpoint for Ch32Target<T> {
         // Try a RAM memory-patch first. Scope the DM borrow so we can touch other fields after.
         let (stuck, original) = {
             let mut dm = self.dm();
-            let original = dm.read_mem(addr, len as u32).map_err(TargetError::Fatal)?;
-            dm.write_mem(addr, patch).map_err(TargetError::Fatal)?;
+            let original = dm.read_mem(addr, len as u32).map_err(memory_error)?;
+            dm.write_mem(addr, patch).map_err(memory_error)?;
             // The patch lands only in writable memory; a flash `sw` silently no-ops.
-            let back = dm.read_mem(addr, len as u32).map_err(TargetError::Fatal)?;
+            let back = dm.read_mem(addr, len as u32).map_err(memory_error)?;
             let stuck = back == patch;
             if !stuck {
                 let _ = dm.write_mem(addr, &original); // restore best-effort
@@ -898,7 +985,7 @@ impl<T: DtmAccess> SwBreakpoint for Ch32Target<T> {
             let bp = self.breakpoints.remove(pos);
             self.dm()
                 .write_mem(addr, &bp.original)
-                .map_err(TargetError::Fatal)?;
+                .map_err(memory_error)?;
             return Ok(true);
         }
         // It may have been satisfied by a hardware-trigger fallback (flash address).
@@ -926,6 +1013,8 @@ mod tests {
         running: bool,
         data: [u32; 2],
         cmderr: u32,
+        /// Memory accesses (commands that run the program buffer) raise an exception.
+        no_memory: bool,
         /// Abstract commands that met a running hart.
         refused: u32,
         tselect: u32,
@@ -967,6 +1056,7 @@ mod tests {
                     self.cmderr = 4;
                     self.refused += 1;
                 }
+                0x17 if self.no_memory && value & (1 << 18) != 0 => self.cmderr = 3,
                 0x17 => {
                     let (n, write, v) = (value & 0xffff, value & (1 << 16) != 0, self.data[0]);
                     let got = match self.csr(n) {
@@ -1016,6 +1106,74 @@ mod tests {
                 assert_eq!(slot[0], 0);
             }
             assert_eq!(t.dtm.running, running);
+        }
+    }
+
+    /// An address with no memory behind it is an error for GDB; the session goes on.
+    #[test]
+    fn a_failed_memory_access_does_not_end_the_session() {
+        let mut core = Core {
+            no_memory: true,
+            ..Default::default()
+        };
+        let mut t = Ch32Target::new(&mut core, None).unwrap();
+        let mut buf = [0; 16];
+        assert!(matches!(
+            t.read_addrs(0x2000_0000, &mut buf),
+            Err(TargetError::Errno(14))
+        ));
+        assert!(matches!(
+            t.write_addrs(0x2000_0000, &buf),
+            Err(TargetError::Errno(14))
+        ));
+        assert!(matches!(
+            t.add_sw_breakpoint(0x2000_0000, 2),
+            Err(TargetError::Errno(14))
+        ));
+        assert!(t.add_hw_breakpoint(0x100, 2).unwrap_or(false));
+    }
+
+    /// The page rewrite is for code flash only: a breakpoint asked for at the option bytes or in a
+    /// boot ROM is refused, whichever kind GDB asks for.
+    #[test]
+    fn a_breakpoint_outside_code_flash_rewrites_nothing() {
+        let mut core = Core::default();
+        let map = FlashMap {
+            size: 0x1_0000,
+            block: 128,
+        };
+        let mut t = Ch32Target::new(&mut core, Some((128, FlashProgMode::V103)))
+            .unwrap()
+            .with_host(Box::new(Resets), map);
+        t.hw_trigger_count = 0;
+        for addr in [0x1fff_f800, 0x1fff_f000, 0x4002_2000] {
+            assert!(matches!(t.add_sw_breakpoint(addr, 2), Ok(false)));
+            assert!(matches!(t.add_hw_breakpoint(addr, 2), Ok(false)));
+        }
+        assert!(t.flash_pages.is_empty() && t.flash_bps.is_empty());
+    }
+
+    /// Only an instruction that writes one register and nothing else is stepped for a refetch.
+    #[test]
+    fn a_refetch_steps_only_an_instruction_that_writes_a_register() {
+        // lui s9 / addi s9, s9, 0x34 / c.addi s0, -1 / c.li a5, 1
+        assert_eq!(register_only(&[0xb7, 0x2c, 0x00, 0x20], 32), Some((0, 25)));
+        assert_eq!(register_only(&[0x93, 0x8c, 0x4c, 0x03], 32), Some((0, 25)));
+        assert_eq!(register_only(&[0x7d, 0x14], 32), Some((0, 8)));
+        assert_eq!(register_only(&[0x85, 0x47], 32), Some((0, 15)));
+        // x25 does not exist on RV32E; a 4-byte instruction cut off at the end is not taken.
+        assert_eq!(register_only(&[0xb7, 0x2c, 0x00, 0x20], 16), None);
+        assert_eq!(register_only(&[0xb7, 0x2c], 32), None);
+        // jal, lw, sb, c.beqz, c.ebreak, c.nop
+        for code in [
+            &[0xef, 0xf0, 0xcf, 0xf1][..],
+            &[0x03, 0x25, 0xcb, 0xff],
+            &[0xa3, 0x8b, 0x0b, 0x00],
+            &[0x0d, 0xcd],
+            &[0x02, 0x90],
+            &[0x01, 0x00],
+        ] {
+            assert_eq!(register_only(code, 32), None, "{code:x?}");
         }
     }
 

@@ -8,6 +8,12 @@
 - (EN) Fix: GDB's `monitor reset` (`reset run`) wrote the debug settings to a core that was already running, which refuses them, and so did a `continue` after it. A CH32V103 on an OEP probe then answered nothing any more until its power was cut, every time. The core is now held at its reset vector, set up, and let run, and it is halted before GDB next touches it.
 - (JA) 修正: GDB の `monitor reset`(`reset run`)が、すでに走っているコアにデバッグの設定を書こうとしていた(走っているコアは受けない)。その後の `continue` でも同じ。OEP の probe につないだ CH32V103 は、その後、電源を切るまで何にも応答しなくなった(毎回)。reset vector で止めて設定してから走らせ、次に GDB が触る前には止めるようにした。
 
+- (EN) Fix: on a CH32V103, a GDB step from a breakpoint at a 4-byte instruction went only 2 bytes, into the middle of it, and the program went astray from there (stopping in `main` and stepping looked like a broken sketch). The chip's flash prefetch still held the breakpoint after it was taken out; it is now made to fetch again before it runs. Reported by [core].
+- (JA) 修正: CH32V103 で、4 バイトの命令に置いたブレークポイントから GDB でステップすると、2 バイトしか進まず、命令の途中から走ってプログラムがおかしくなっていた(`main` で止めてステップすると、スケッチが壊れて見えた)。ブレークポイントを外した後も、チップの flash の先読みに残っていたため。走らせる前に読み直させるようにした。[core] の報告。
+
+- (EN) Fix: reading or writing an address with no memory behind it (a watch or a memory view in an IDE) ended the GDB session with `Target threw a fatal error`. GDB is now told that the address cannot be accessed, and the session goes on. Reported by [core].
+- (JA) 修正: メモリの無い番地を読み書きすると(IDE のウォッチやメモリの表示など)、GDB の session が `Target threw a fatal error` で終わっていた。その番地に届かないことを GDB に伝え、session は続けるようにした。[core] の報告。
+
 ## 0.70.0 - 2026-12-26
 
 - (EN) Fix: `arduino monitor` ended when it opened while another tool was using the same OEP probe (`stopped: the probe holds its lock for another session`, after `--lock-timeout`, 10 s), for example another chip being written through it. It now says once who has the probe (`waiting: another session holds the probe (...)`), waits for as long as it takes, and starts when the probe is free; the same with a WCH-Link another ch32rv is using. With the source `auto`, the default, it was worse: the monitor stayed open and silent for good. `auto` now also says why when the probe cannot be reached at all, instead of opening. Reported by [core].
