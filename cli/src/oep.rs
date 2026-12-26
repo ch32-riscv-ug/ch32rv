@@ -3105,13 +3105,10 @@ struct GdbHost {
 }
 
 impl ch32rv_debug::Host<&mut OepDtm<'_>> for GdbHost {
-    fn reset(&mut self, dtm: &mut &mut OepDtm<'_>, halt: bool) -> Result<(), String> {
-        let mode = if halt {
-            ResetMode::HaltAtReset
-        } else {
-            ResetMode::Run
-        };
-        dtm.reset(mode).map(|_| ()).map_err(|e| e.to_string())
+    fn reset_halt(&mut self, dtm: &mut &mut OepDtm<'_>) -> Result<(), String> {
+        dtm.reset(ResetMode::HaltAtReset)
+            .map(|_| ())
+            .map_err(|e| e.to_string())
     }
 
     fn program(

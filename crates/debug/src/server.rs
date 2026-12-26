@@ -70,8 +70,8 @@ struct FlashPage {
 /// ja: session の持ち主にしかできないこと(target の reset と code flash の書き込み)。これがあると
 /// `load`(vFlash と memory map)と、GDB の front end が OpenOCD に送る `monitor` コマンドを受ける。
 pub trait Host<T> {
-    /// en: Reset the target; with `halt`, hold it at its reset vector. ja: reset。`halt` なら reset vector で止める。
-    fn reset(&mut self, dtm: &mut T, halt: bool) -> Result<(), String>;
+    /// en: Reset the target and hold it at its reset vector. ja: reset して reset vector で止める。
+    fn reset_halt(&mut self, dtm: &mut T) -> Result<(), String>;
     /// en: Write `segments` (physical code-flash addresses, sorted, not overlapping) into code
     /// flash, erasing the pages they touch. The hart is halted. ja: code flash へ書く(hart は停止中)。
     fn program(&mut self, dtm: &mut T, segments: &[(u32, Vec<u8>)]) -> Result<(), String>;
@@ -123,6 +123,9 @@ pub struct Ch32Target<T: DtmAccess> {
     pending_flash: Vec<(u32, Vec<u8>)>,
     /// `monitor gdb_sync`: the next step reports a stop without stepping (as OpenOCD does).
     sync: bool,
+    /// en: A `monitor reset` / `resume` let the hart run while GDB takes it for stopped
+    /// ([`Ch32Target::hold`]). ja: GDB が止まっていると思っている間に `monitor` で走らせた。
+    let_go: bool,
     /// `monitor shutdown`: the server ends after answering (as OpenOCD does).
     shutdown: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
@@ -161,6 +164,7 @@ impl<T: DtmAccess> Ch32Target<T> {
             host: None,
             pending_flash: Vec::new(),
             sync: false,
+            let_go: false,
             shutdown: Default::default(),
         };
         t.dm().halt()?;
@@ -211,14 +215,21 @@ impl<T: DtmAccess> Ch32Target<T> {
             return Err("this session cannot reset the target".to_owned());
         };
         // Breakpoints stay: those in flash are still there, and GDB still counts them all.
-        let r = host.reset(&mut self.dtm, halt);
+        // en: Always held at the reset vector first: what the reset cleared (dcsr.ebreakm, the
+        // triggers) can only be set on a halted hart. Set on one just let go, it was refused, and
+        // on a CH32V103 the debug port then held SWDIO low through every reset: the chip answered
+        // nothing until its power was cut (OEP probe, every time, 2026-12-26).
+        // ja: いつもまず reset vector で止める。reset で消えたもの(dcsr.ebreakm、trigger)は、止まった
+        // hart にしか設定できない。走らせた直後に書いていて、V103 ではその後 SWDIO が low のままになり、
+        // 電源を切るまで何にも答えなかった。
+        let r = host.reset_halt(&mut self.dtm);
         self.host = Some((host, map));
         r?;
-        if halt {
-            self.after_reset();
-        } else {
-            self.mailbox = None;
-            let _ = self.dm().enable_ebreak_debug();
+        self.after_reset();
+        self.let_go = !halt;
+        if !halt {
+            self.restore_mailbox();
+            self.resume_hart().map_err(|e| e.to_string())?;
         }
         Ok(())
     }
@@ -244,8 +255,20 @@ impl<T: DtmAccess> Ch32Target<T> {
     /// Request a halt (used for Ctrl-C).
     pub fn halt(&mut self) -> Result<(), DmiError> {
         self.dm().halt()?;
+        self.let_go = false;
         self.save_mailbox();
         Ok(())
+    }
+
+    /// en: Before GDB's own access to registers, memory or breakpoints: halt a hart that a
+    /// `monitor` command let go, which GDB still takes for stopped. An abstract command on a
+    /// running hart fails, and a CH32V103 behind an OEP probe then answered nothing until its
+    /// power was cut (`monitor reset`, `continue`, 2026-12-26).
+    /// ja: GDB が register・memory・breakpoint に触る前に、`monitor` で走らせた hart を止める(GDB は
+    /// 止まっていると思っている)。走る hart への abstract command は失敗し、V103 はその後、電源を
+    /// 切るまで答えなくなった。
+    fn hold(&mut self) -> Result<(), DmiError> {
+        if self.let_go { self.halt() } else { Ok(()) }
     }
 
     /// en: Keep DATA0 / DATA1 the first time the hart is seen stopped (before any register
@@ -598,6 +621,7 @@ impl<T: DtmAccess> Flash for Ch32Target<T> {
         let total: usize = joined.iter().map(|(_, d)| d.len()).sum();
         eprintln!("gdb: load: writing {total} bytes to code flash");
         let r = host.program(&mut self.dtm, &joined);
+        self.let_go = false;
         self.host = Some((host, map));
         self.after_reset();
         match r {
@@ -643,6 +667,7 @@ impl<T: DtmAccess> MonitorCmd for Ch32Target<T> {
                 said(r, &mut out, "target halted");
             }
             ["resume"] => {
+                self.let_go = true;
                 self.restore_mailbox();
                 let r = self.resume_hart().map_err(|e| e.to_string());
                 said(r, &mut out, "target running");
@@ -684,6 +709,7 @@ impl<T: DtmAccess> TargetDescriptionXmlOverride for Ch32Target<T> {
 
 impl<T: DtmAccess> SingleThreadBase for Ch32Target<T> {
     fn read_registers(&mut self, regs: &mut Rv32CoreRegs) -> TargetResult<(), Self> {
+        self.hold().map_err(TargetError::Fatal)?;
         let gpr_count = self.gpr_count;
         let mut dm = self.dm();
         regs.x = [0; 32];
@@ -697,6 +723,7 @@ impl<T: DtmAccess> SingleThreadBase for Ch32Target<T> {
     }
 
     fn write_registers(&mut self, regs: &Rv32CoreRegs) -> TargetResult<(), Self> {
+        self.hold().map_err(TargetError::Fatal)?;
         let gpr_count = self.gpr_count;
         let mut dm = self.dm();
         for i in 1..gpr_count {
@@ -709,6 +736,7 @@ impl<T: DtmAccess> SingleThreadBase for Ch32Target<T> {
     }
 
     fn read_addrs(&mut self, start: u32, data: &mut [u8]) -> TargetResult<usize, Self> {
+        self.hold().map_err(TargetError::Fatal)?;
         let bytes = self
             .dm()
             .read_mem(start, data.len() as u32)
@@ -719,6 +747,7 @@ impl<T: DtmAccess> SingleThreadBase for Ch32Target<T> {
     }
 
     fn write_addrs(&mut self, start: u32, data: &[u8]) -> TargetResult<(), Self> {
+        self.hold().map_err(TargetError::Fatal)?;
         self.dm()
             .write_mem(start, data)
             .map_err(TargetError::Fatal)?;
@@ -733,6 +762,10 @@ impl<T: DtmAccess> SingleThreadBase for Ch32Target<T> {
 
 impl<T: DtmAccess> SingleThreadResume for Ch32Target<T> {
     fn resume(&mut self, _signal: Option<Signal>) -> Result<(), Self::Error> {
+        // Let go by a `monitor` command: it runs already, unless it stopped since.
+        if std::mem::take(&mut self.let_go) && !self.is_halted()? {
+            return Ok(());
+        }
         self.restore_mailbox();
         self.resume_hart()
     }
@@ -750,6 +783,7 @@ impl<T: DtmAccess> SingleThreadSingleStep for Ch32Target<T> {
         if std::mem::take(&mut self.sync) {
             return Ok(());
         }
+        self.hold()?;
         self.dm().step()
     }
 }
@@ -778,6 +812,7 @@ impl<T: DtmAccess> Breakpoints for Ch32Target<T> {
 
 impl<T: DtmAccess> HwBreakpoint for Ch32Target<T> {
     fn add_hw_breakpoint(&mut self, addr: u32, kind: usize) -> TargetResult<bool, Self> {
+        self.hold().map_err(TargetError::Fatal)?;
         let Some(slot) = self.alloc_hw_slot() else {
             // Out of trigger slots (or none): a flash breakpoint, when the address is in flash.
             if self.host.is_some() && Self::flash_phys(addr) >= 0x0800_0000 && addr < 0x1000_0000 {
@@ -793,6 +828,7 @@ impl<T: DtmAccess> HwBreakpoint for Ch32Target<T> {
     }
 
     fn remove_hw_breakpoint(&mut self, addr: u32, _kind: usize) -> TargetResult<bool, Self> {
+        self.hold().map_err(TargetError::Fatal)?;
         if let Some(pos) = self.hw_breakpoints.iter().position(|b| b.addr == addr) {
             let bp = self.hw_breakpoints.remove(pos);
             self.dm()
@@ -820,6 +856,7 @@ impl<T: DtmAccess> SwBreakpoint for Ch32Target<T> {
     /// 持たない core(V203 等)でも flash 上のコードに通常 `break` が効く(flash 書き換えの摩耗あり)。
     /// 順序は RAM → HW trigger → flash-patch。どれも不可なら未対応を返す。
     fn add_sw_breakpoint(&mut self, addr: u32, kind: usize) -> TargetResult<bool, Self> {
+        self.hold().map_err(TargetError::Fatal)?;
         // kind is the instruction size GDB expects (2 for RVC, 4 otherwise).
         let (patch, len): (&[u8], usize) = if kind == 2 {
             (&[0x02, 0x90], 2) // c.ebreak (0x9002, little-endian)
@@ -856,6 +893,7 @@ impl<T: DtmAccess> SwBreakpoint for Ch32Target<T> {
     }
 
     fn remove_sw_breakpoint(&mut self, addr: u32, _kind: usize) -> TargetResult<bool, Self> {
+        self.hold().map_err(TargetError::Fatal)?;
         if let Some(pos) = self.breakpoints.iter().position(|b| b.addr == addr) {
             let bp = self.breakpoints.remove(pos);
             self.dm()
@@ -888,6 +926,8 @@ mod tests {
         running: bool,
         data: [u32; 2],
         cmderr: u32,
+        /// Abstract commands that met a running hart.
+        refused: u32,
         tselect: u32,
         tdata: [[u32; 2]; 4],
     }
@@ -923,7 +963,10 @@ mod tests {
                 0x10 if value & (1 << 31) != 0 => self.running = false,
                 0x10 if value & (1 << 30) != 0 => self.running = true,
                 0x16 => self.cmderr &= !(value >> 8),
-                0x17 if self.running => self.cmderr = 4,
+                0x17 if self.running => {
+                    self.cmderr = 4;
+                    self.refused += 1;
+                }
                 0x17 => {
                     let (n, write, v) = (value & 0xffff, value & (1 << 16) != 0, self.data[0]);
                     let got = match self.csr(n) {
@@ -974,5 +1017,50 @@ mod tests {
             }
             assert_eq!(t.dtm.running, running);
         }
+    }
+
+    /// A host whose reset stops the hart at its reset vector.
+    struct Resets;
+
+    impl Host<&mut Core> for Resets {
+        fn reset_halt(&mut self, dtm: &mut &mut Core) -> Result<(), String> {
+            dtm.running = false;
+            Ok(())
+        }
+        fn program(&mut self, _: &mut &mut Core, _: &[(u32, Vec<u8>)]) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    /// `monitor reset` lets the hart run while GDB takes it for stopped: whatever GDB does next, no
+    /// abstract command meets a running hart (a CH32V103 is lost by one).
+    #[test]
+    fn after_a_monitor_reset_no_command_meets_a_running_hart() {
+        let mut core = Core::default();
+        let map = FlashMap {
+            size: 0x1_0000,
+            block: 128,
+        };
+        let mut t = Ch32Target::new(&mut core, None)
+            .unwrap()
+            .with_host(Box::new(Resets), map);
+        t.host_reset(false).unwrap();
+        assert!(t.dtm.running);
+        // `continue`: it runs already, and goes on.
+        t.resume(None).unwrap();
+        assert!(t.dtm.running);
+        // A breakpoint (or registers) in between stops it, and `continue` lets it run again.
+        t.host_reset(false).unwrap();
+        assert!(t.add_hw_breakpoint(0x100, 2).unwrap_or(false));
+        assert!(!t.dtm.running);
+        t.resume(None).unwrap();
+        assert!(t.dtm.running);
+        // Stopped by the breakpoint after a reset, before GDB says `continue`: it is let go.
+        t.host_reset(false).unwrap();
+        t.dtm.running = false;
+        t.resume(None).unwrap();
+        assert!(t.dtm.running);
+        assert_eq!(t.dtm.refused, 0);
+        assert_eq!(t.dtm.tdata[0], [0x2800_105c, 0x100]);
     }
 }
