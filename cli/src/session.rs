@@ -121,6 +121,20 @@ impl SessionError {
         )
     }
 
+    /// en: Who has the Link, when that is why it did not open: another ch32rv (its lock) or another
+    /// program (the USB interface). A lock file that could not be opened is no such case: waiting
+    /// does not help. ja: ほかが Link を使っているために開けなかったときの、使っているもの。lock の
+    /// ファイルを開けないのは、待っても直らないので含めない。
+    pub(crate) fn in_use(&self) -> Option<&'static str> {
+        match self {
+            SessionError::Busy(LockError::Timeout(_)) => Some("another ch32rv"),
+            SessionError::Open(WchLinkError::Usb(ch32rv_usb::UsbError::Busy(_))) => {
+                Some("another program")
+            }
+            _ => None,
+        }
+    }
+
     /// The one-line text, with [`access_denied_fix`] when access was denied.
     pub(crate) fn with_fix(&self) -> String {
         if self.access_denied() {
@@ -144,7 +158,10 @@ impl std::fmt::Display for SessionError {
             | SessionError::ImageMismatch(m)
             | SessionError::ChipNotInDb(m)
             | SessionError::DbOverlay(m) => f.write_str(m),
-            SessionError::Busy(e) => write!(f, "{e} (another ch32rv is using this probe)"),
+            SessionError::Busy(e @ LockError::Timeout(_)) => {
+                write!(f, "{e} (another ch32rv is using this probe)")
+            }
+            SessionError::Busy(e) => write!(f, "{e}"),
         }
     }
 }
@@ -1120,5 +1137,22 @@ mod fast_read_tests {
         assert!(!link_fast_read_ok(Variant::Ch549, 0x19, 0x2000_0000, 4));
         assert!(link_fast_read_ok(Variant::Ch549, 0x19, 0x0800_0000, 4));
         assert!(!link_fast_read_ok(Variant::LinkE, 0xc6, 0x0800_0000, 4));
+    }
+}
+
+#[cfg(test)]
+mod in_use_tests {
+    use super::*;
+
+    /// A monitor waits for a Link in use for as long as it takes: only a holder counts as one, not
+    /// a lock file that cannot be opened (it would wait for good).
+    #[test]
+    fn only_a_link_someone_uses_is_in_use() {
+        let timeout = SessionError::Busy(LockError::Timeout(10.0));
+        assert_eq!(timeout.in_use(), Some("another ch32rv"));
+        let io = SessionError::Busy(LockError::Io(std::io::Error::other("no such directory")));
+        assert_eq!(io.in_use(), None);
+        assert!(!io.to_string().contains("another ch32rv"), "{io}");
+        assert_eq!(SessionError::NoTarget.in_use(), None);
     }
 }

@@ -206,6 +206,7 @@ ch32rv は attach せずに分かること(unit_id、口の名前)だけで口�
 - 読み始める位置は、最後の reset mark から(書き込みの直後に開いたとき、最初の行を落とさない)。
 - IDE の入力は console write で送る(dmseq は 1 回に 2 byte まで。残りは送り直す)。
 - 接続を失う(link-lost の mark、boot_id が変わる、transport が消える)と、`[ch32rv monitor] stopped: …` を流して終わる。
+- 開くときに、ほかの session が probe の lock を持っていれば、持ち主の名前を 1 行流して、空くまで待つ(cli.ja.md §4.11)。
 
 ### 7.2 ブローカー
 

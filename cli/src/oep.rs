@@ -927,13 +927,7 @@ pub(crate) fn broker_fail(cli: &Cli, cmd: &str, e: crate::broker::ClientLinkErro
             Some(OTHER_VERSION_HINT),
         )
     } else if e.busy {
-        fail(
-            cli,
-            cmd,
-            ErrorKind::DeviceBusy,
-            e.msg,
-            Some("another host holds the probe; wait for it, or raise --lock-timeout"),
-        )
+        fail(cli, cmd, ErrorKind::DeviceBusy, e.msg, Some(HELD_HINT))
     } else {
         fail(
             cli,
@@ -946,6 +940,9 @@ pub(crate) fn broker_fail(cli: &Cli, cmd: &str, e: crate::broker::ClientLinkErro
         )
     }
 }
+
+/// The hint for a probe another host holds.
+const HELD_HINT: &str = "another host holds the probe; wait for it, or raise --lock-timeout";
 
 /// en: The hint for a broker of another ch32rv. ja: 別の版の ch32rv のブローカーのときの案内。
 const OTHER_VERSION_HINT: &str = "another ch32rv (an IDE's bundled one, or one on PATH) uses the probe through its broker; close what it runs (monitor, gdb), or use that ch32rv";
@@ -2213,9 +2210,93 @@ enum Backing {
     },
 }
 
+/// en: Why a monitor's source did not open. ja: monitor の source が開かなかった理由。
+#[derive(Debug)]
+pub(crate) enum NotOpen {
+    /// en: Another session, or another ch32rv, has the probe: it opens once that one lets go.
+    /// ja: ほかの session か ch32rv が probe を使っている(手放せば開ける)。
+    Busy(String),
+    Failed(String),
+}
+
+impl From<String> for NotOpen {
+    fn from(m: String) -> Self {
+        NotOpen::Failed(m)
+    }
+}
+
+impl From<&str> for NotOpen {
+    fn from(m: &str) -> Self {
+        NotOpen::Failed(m.to_owned())
+    }
+}
+
+impl From<crate::broker::ClientLinkError> for NotOpen {
+    fn from(e: crate::broker::ClientLinkError) -> Self {
+        if e.busy {
+            NotOpen::Busy(e.msg)
+        } else {
+            NotOpen::Failed(e.msg)
+        }
+    }
+}
+
+impl From<OepError> for NotOpen {
+    fn from(e: OepError) -> Self {
+        match e {
+            OepError::Locked { owner, .. } => NotOpen::Busy(held_text(owner.as_deref())),
+            e => NotOpen::Failed(e.to_string()),
+        }
+    }
+}
+
+impl From<crate::session::SessionError> for NotOpen {
+    fn from(e: crate::session::SessionError) -> Self {
+        match e.in_use() {
+            Some(who) => NotOpen::Busy(held_text(Some(who))),
+            None => NotOpen::Failed(e.with_fix()),
+        }
+    }
+}
+
+impl From<NotOpen> for String {
+    fn from(e: NotOpen) -> Self {
+        match e {
+            NotOpen::Busy(m) | NotOpen::Failed(m) => m,
+        }
+    }
+}
+
+/// en: Who holds the probe, without the lease left: a holder that keeps renewing reads the same
+/// each time. ja: probe の持ち主。残りの lease は言わない(更新し続ける相手でも同じ文になる)。
+pub(crate) fn held_text(owner: Option<&str>) -> String {
+    match owner {
+        Some(o) => format!("another session holds the probe ({o})"),
+        None => "another session holds the probe".to_owned(),
+    }
+}
+
+/// An attach that failed for a monitor.
+fn attach_not_open(e: OepError) -> NotOpen {
+    match e {
+        OepError::Locked { .. } => e.into(),
+        e => NotOpen::Failed(attach_text(&e)),
+    }
+}
+
+/// en: A monitor of the command line whose source did not open: exit 13 while another holds the
+/// probe (after `--lock-timeout`), else `otherwise`.
+/// ja: コマンドの monitor の source が開かなかった。他が持っていれば exit 13、ほかは `otherwise`。
+pub(crate) fn not_open_fail(cli: &Cli, cmd: &str, e: NotOpen, otherwise: ErrorKind) -> ExitCode {
+    match e {
+        NotOpen::Busy(m) => fail(cli, cmd, ErrorKind::DeviceBusy, m, Some(HELD_HINT)),
+        NotOpen::Failed(m) => fail(cli, cmd, otherwise, m, None),
+    }
+}
+
 /// en: A monitor's link to the probe through its broker, with a session open (shared).
 /// ja: monitor の probe への link(ブローカー経由)と、開いた session(相乗り)。
-fn monitor_probe(a: &OepAddr) -> Result<Probe, String> {
+fn monitor_probe(a: &OepAddr) -> Result<Probe, NotOpen> {
     crate::cmd_arduino::mlog(format_args!("oep: linking to the broker"));
     let mut link = match (a.broker_target(), a) {
         (Some(t), _) => crate::broker::client_link_for(&t)?,
@@ -2240,9 +2321,16 @@ fn monitor_probe(a: &OepAddr) -> Result<Probe, String> {
     // A probe on TCP may still be held by another host's session - a broker on its other
     // transport lingering after its last client, ending it seconds later: wait out its
     // lease as the other commands do (a broker answers open itself and never refuses).
-    open_with_lock_rule(&mut probe, false, &owner, 3000).map_err(|e| e.to_string())?;
+    open_with_lock_rule(&mut probe, false, &owner, 3000)?;
     crate::cmd_arduino::mlog(format_args!("oep: session open"));
     Ok(probe)
+}
+
+/// en: Whether a monitor can reach the probe at all: `auto` asks first, since each path of its own
+/// may be missing. ja: monitor が probe に届くか。`auto` は経路が無くてもよいので、先に確かめる。
+pub(crate) fn monitor_reaches(a: &OepAddr) -> Result<(), NotOpen> {
+    let _ = monitor_probe(a)?.end();
+    Ok(())
 }
 
 /// en: The target's mailbox (DATA0 / DATA1) read through the probe's riscv-dm, without halting
@@ -2264,12 +2352,12 @@ impl MailboxPeek {
         a: &OepAddr,
         chip: Option<&str>,
         max_speed_hz: Option<u32>,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, NotOpen> {
         let mut probe = monitor_probe(a)?;
-        let place = choose_place(&mut probe, a, chip)?;
+        let place = choose_place(&mut probe, a, chip).map_err(String::from)?;
         let wire = place.wire;
         let at = attach_at(&mut probe, wire, place.options(false, max_speed_hz))
-            .map_err(|e| attach_text(&e))?;
+            .map_err(attach_not_open)?;
         check_family_text(at.wch_chip_id, chip)?;
         let parts = OepDtm::new(&mut probe, at.connection)
             .map_err(|e| e.to_string())?
@@ -2312,7 +2400,7 @@ impl ConsoleSession {
         wanted: StreamWanted,
         chip: Option<&str>,
         max_speed_hz: Option<u32>,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, NotOpen> {
         let mut probe = monitor_probe(a)?;
         let mut relink = None;
         let mut source_name = match wanted {
@@ -2342,11 +2430,11 @@ impl ConsoleSession {
                 (Backing::Stream(s), None)
             }
             StreamWanted::Rtt => {
-                let place = choose_place(&mut probe, a, chip)?;
+                let place = choose_place(&mut probe, a, chip).map_err(String::from)?;
                 crate::cmd_arduino::mlog(format_args!("oep: place chosen"));
                 let wire = place.wire;
                 let at = attach_at(&mut probe, wire, place.options(false, max_speed_hz))
-                    .map_err(|e| attach_text(&e))?;
+                    .map_err(attach_not_open)?;
                 check_family_text(at.wch_chip_id, chip)?;
                 let mut t = OepDtm::new(&mut probe, at.connection).map_err(|e| e.to_string())?;
                 let mut warnings = Vec::new();
@@ -2392,7 +2480,7 @@ impl ConsoleSession {
                 )
             }
             StreamWanted::Console(_) | StreamWanted::ConsoleDefault => {
-                let place = choose_place(&mut probe, a, chip)?;
+                let place = choose_place(&mut probe, a, chip).map_err(String::from)?;
                 crate::cmd_arduino::mlog(format_args!("oep: place chosen"));
                 let mech = match wanted {
                     StreamWanted::Console(m) => m,
@@ -2404,7 +2492,7 @@ impl ConsoleSession {
                 let wire = place.wire;
                 crate::cmd_arduino::mlog(format_args!("oep: attaching ({wire:?})"));
                 let at = attach_at(&mut probe, wire, place.options(false, max_speed_hz))
-                    .map_err(|e| attach_text(&e));
+                    .map_err(attach_not_open);
                 crate::cmd_arduino::mlog(format_args!(
                     "oep: attach {:?}",
                     at.as_ref().map(|a| (a.connection, a.existing))

@@ -462,17 +462,29 @@ fn write_status(key: &str, error: &str, busy: bool) {
     }
 }
 
-/// The start-up failure a broker of `key` reported at or after `since` (ms): (error, busy).
-fn read_status(key: &str, since: u64) -> Option<(String, bool)> {
+/// A start-up failure a broker reported.
+struct StartFailure {
+    error: String,
+    busy: bool,
+    time: u64,
+}
+
+/// The start-up failure a broker of `key` reported at or after `since` (ms).
+fn read_status(key: &str, since: u64) -> Option<StartFailure> {
     let v: Value = serde_json::from_str(&std::fs::read_to_string(status_file(key)).ok()?).ok()?;
-    if v.get("time")?.as_u64()? + 50 < since {
+    let time = v.get("time")?.as_u64()?;
+    if time + STATUS_SLACK_MS < since {
         return None;
     }
-    Some((
-        v.get("error")?.as_str()?.to_owned(),
-        v.get("busy").and_then(Value::as_bool).unwrap_or(false),
-    ))
+    Some(StartFailure {
+        error: v.get("error")?.as_str()?.to_owned(),
+        busy: v.get("busy").and_then(Value::as_bool).unwrap_or(false),
+        time,
+    })
 }
+
+/// How much older than its client's start a broker's failure may read (ms).
+const STATUS_SLACK_MS: u64 = 50;
 
 /// en: Now as RFC 3339 in UTC (`2026-11-13T04:05:06Z`), for a record's `started`.
 /// ja: 今の時刻を RFC 3339(UTC)で。
@@ -610,7 +622,7 @@ impl BrokerTarget {
 }
 
 /// Start `ch32rv broker serve` for `target`, detached from this process and its group.
-fn spawn_broker(target: &BrokerTarget) -> Result<(), String> {
+fn spawn_broker(target: &BrokerTarget) -> Result<std::process::Child, String> {
     let exe = std::env::current_exe().map_err(|e| format!("current exe: {e}"))?;
     let mut cmd = std::process::Command::new(exe);
     cmd.args(["broker", "serve", "--probe", &target.selector()])
@@ -658,13 +670,10 @@ fn spawn_broker(target: &BrokerTarget) -> Result<(), String> {
             }
             r => r,
         };
-        started
-            .map(|_| ())
-            .map_err(|e| format!("could not start the probe's broker: {e}"))
+        started.map_err(|e| format!("could not start the probe's broker: {e}"))
     }
     #[cfg(not(windows))]
     cmd.spawn()
-        .map(|_| ())
         .map_err(|e| format!("could not start the probe's broker: {e}"))
 }
 
@@ -815,9 +824,12 @@ pub(crate) fn client_link_for(target: &BrokerTarget) -> Result<Link, ClientLinkE
         }
     }
     crate::cmd_arduino::mlog(format_args!("broker: starting one"));
-    let t0 = now_ms();
-    spawn_broker(target)?;
+    let began = Instant::now();
+    let mut t0 = now_ms();
+    let mut child = spawn_broker(target)?;
     let mut spawned = Instant::now();
+    // Who held the probe when a broker last gave up on it.
+    let mut held: Option<String> = None;
     // The broker may wait `--lock-timeout` for a probe another host holds before it answers.
     let mut deadline = Instant::now() + START_WAIT + lock_wait;
     loop {
@@ -826,17 +838,32 @@ pub(crate) fn client_link_for(target: &BrokerTarget) -> Result<Link, ClientLinkE
         {
             return Err(other_version_busy(who));
         }
+        if held.is_some() && began.elapsed() >= lock_wait {
+            break;
+        }
         if Instant::now() >= deadline {
             break;
         }
-        if let Some((error, busy)) = read_status(&spot.key, t0) {
-            return Err(ClientLinkError {
-                msg: error,
-                busy,
-                other_version: false,
-            });
+        // en: Not again while the one we started runs (it waits for the probe's lock, perhaps for
+        // long). ja: 起動したものが動いている間(lock を待っている)は、もう起動しない。
+        let mut respawn =
+            spawned.elapsed() >= RESPAWN_EVERY && !matches!(child.try_wait(), Ok(None));
+        if let Some(f) = read_status(&spot.key, t0) {
+            // en: The broker that gave up may be another command's, started before this one (a
+            // waiting monitor's): this command still has the rest of its own `--lock-timeout`.
+            // ja: 諦めたブローカーは、先に始まった別のコマンド(待っている monitor など)のものかも
+            // しれない。こちらの `--lock-timeout` が残っていれば、もう一度起動して待つ。
+            if !f.busy || began.elapsed() >= lock_wait {
+                return Err(ClientLinkError {
+                    msg: f.error,
+                    busy: f.busy,
+                    other_version: false,
+                });
+            }
+            t0 = f.time + STATUS_SLACK_MS + 1;
+            held = Some(f.error);
+            respawn = true;
         }
-        let mut respawn = spawned.elapsed() >= RESPAWN_EVERY;
         let record = read_endpoint(&spot).filter(rec_alive);
         if let Some(v) = record {
             match connect_endpoint(&spot, &v) {
@@ -861,10 +888,17 @@ pub(crate) fn client_link_for(target: &BrokerTarget) -> Result<Link, ClientLinkE
         // while the first runs: the lock). ja: 起動したものが古いブローカーの lock に当たって
         // 終わったかもしれないので、もう一度起動する(動いていれば lock で 2 つ目はすぐ終わる)。
         if respawn {
-            spawn_broker(target)?;
+            child = spawn_broker(target)?;
             spawned = Instant::now();
         }
         std::thread::sleep(Duration::from_millis(30));
+    }
+    if let Some(msg) = held {
+        return Err(ClientLinkError {
+            msg,
+            busy: true,
+            other_version: false,
+        });
     }
     Err(format!(
         "the broker for {} did not start within {} s",
@@ -1128,13 +1162,11 @@ fn serve_target(
     // en: The probe's lock, held by another host through `--lock-timeout`: its clients exit 13.
     // ja: probe の lock を `--lock-timeout` の間 他の host が持っていた。client は exit 13。
     let report_lock = |e: ch32rv_oep::session::OepError| {
-        let busy = matches!(e, ch32rv_oep::session::OepError::Locked { .. });
-        write_status(&key, &e.to_string(), busy);
-        let kind = if busy {
-            ErrorKind::DeviceBusy
-        } else {
-            ErrorKind::DeviceOpenFailed
+        let (msg, kind) = match crate::oep::NotOpen::from(e) {
+            crate::oep::NotOpen::Busy(m) => (m, ErrorKind::DeviceBusy),
+            crate::oep::NotOpen::Failed(m) => (m, ErrorKind::DeviceOpenFailed),
         };
+        write_status(&key, &msg, kind == ErrorKind::DeviceBusy);
         ExitCode::from(kind.exit_code())
     };
     let mut transport = "wchlink";

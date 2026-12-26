@@ -18,8 +18,9 @@ pub enum OepError {
     #[error(transparent)]
     Link(#[from] LinkError),
     #[error(
-        "the probe holds its lock for another session{} ({remaining_ms} ms of lease left)",
-        owner.as_deref().map(|o| format!(" ({o})")).unwrap_or_default()
+        "the probe holds its lock for another session{}{}",
+        owner.as_deref().map(|o| format!(" ({o})")).unwrap_or_default(),
+        if *remaining_ms == 0 { String::new() } else { format!(" ({remaining_ms} ms of lease left)") }
     )]
     Locked {
         remaining_ms: u32,

@@ -129,7 +129,8 @@ fn run_auto(cli: &Cli, args: &MonitorArgs, addr: Option<crate::oep::OepAddr>) ->
             cli.chip.as_deref(),
             Some(crate::oep::speed_hz(speed)),
             args.baud,
-        ),
+        )
+        .map_err(|e| (e, ErrorKind::DeviceOpenFailed)),
         _ => {
             let entry = match select_entry(cli, CMD) {
                 Ok(e) => e,
@@ -160,11 +161,12 @@ fn run_auto(cli: &Cli, args: &MonitorArgs, addr: Option<crate::oep::OepAddr>) ->
                 },
                 ok => ok,
             }
+            .map_err(|m| (m.into(), ErrorKind::TargetNoResponse))
         }
     };
     let mut auto = match opened {
         Ok(a) => a,
-        Err(m) => return fail(cli, CMD, ErrorKind::TargetNoResponse, m, None),
+        Err((e, otherwise)) => return crate::oep::not_open_fail(cli, CMD, e, otherwise),
     };
     let mut warnings = warnings;
     warnings.append(&mut auto.warnings);
@@ -473,6 +475,18 @@ fn run_dmi(cli: &Cli, source: MonitorSource) -> ExitCode {
     // en: CH32V103: the attach overwrote s1, so restart the program before watching it (the
     // session's warning says so). ja: V103 は attach が s1 を壊すので、見る前に起動し直す。
     session.keep_running();
+    // en: That Link reads SRAM slowly (`link_fast_read_clobbers`): 9 s for 64 KiB, far more on
+    // a busy PC.
+    // ja: この Link は SRAM を読むのが遅い(64 KiB で 9 秒、PC が混んでいるとずっと長い)。
+    if !cli.json
+        && source == MonitorSource::Rtt
+        && session.probe_info.variant == ch32rv_wchlink::Variant::Ch549
+    {
+        eprintln!(
+            "monitor: looking for the RTT control block in the target's RAM (on a WCH-Link (CH549) \
+             this takes 10 s or more when the sketch has none)"
+        );
+    }
     let mut src = match DmiSource::open(&mut session, source, &mut warnings) {
         Ok(s) => s,
         Err(e) => return open_error(cli, CMD, e),
@@ -542,7 +556,7 @@ fn run_oep(cli: &Cli, args: &MonitorArgs, a: &crate::oep::OepAddr) -> ExitCode {
     let mut c = match crate::oep::ConsoleSession::open(a, wanted, cli.chip.as_deref(), max_speed_hz)
     {
         Ok(c) => c,
-        Err(m) => return fail(cli, CMD, ErrorKind::DeviceOpenFailed, m, None),
+        Err(e) => return crate::oep::not_open_fail(cli, CMD, e, ErrorKind::DeviceOpenFailed),
     };
     if !cli.json {
         eprintln!(

@@ -455,3 +455,174 @@ fn the_arduino_monitor_opens_a_tcp_port() {
     }
     drop(out);
 }
+
+/// A virtual probe on TCP with a dmseq console ("uptime") and a fixture UART ("rx"), its address,
+/// and its stdout (kept open: a closed pipe would end it). `tag` tells the tests' probes apart.
+fn fake_tcp(tag: &str) -> Option<(Kill, String, String, BufReader<ChildStdout>)> {
+    let dir = uv::client_dir()?;
+    let unit = format!("{:08x}{tag}", std::process::id());
+    let mut child = uv::uv_run(&dir)
+        .args([
+            "python",
+            "-m",
+            "oep_client.virtual_bench_serve",
+            "--tcp",
+            "0",
+        ])
+        .args(["--unit-id", &unit])
+        .args(["--target-id", "0x20310500"])
+        .args(["--console", "uptime %d\r\n", "--every", "50"])
+        .args(["--uart-rx", "rx %d\r\n"])
+        .args(["--label", "22=v003.rx", "--label", "21=v003.tx"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    let mut out = BufReader::new(child.stdout.take().unwrap());
+    out.read_line(&mut line).unwrap();
+    let port = line.trim().strip_prefix("PORT ").unwrap().to_owned();
+    let address = format!("oep://{unit}?via=tcp:127.0.0.1:{port}");
+    Some((Kill(child), format!("127.0.0.1:{port}"), address, out))
+}
+
+/// Another host's session on the probe at `at`, as `oep-client` holds one while it writes a chip.
+fn hold(at: &str) -> ch32rv_oep::session::Probe {
+    let link = ch32rv_oep::link::open_tcp(at).unwrap();
+    let mut p = ch32rv_oep::session::Probe::connect(link).unwrap();
+    let sid = ch32rv_oep::session::random_session_id();
+    p.open(sid, 60_000, false, Some("rp2 flash")).unwrap();
+    p
+}
+
+/// Read `sock` until `what` came; everything read.
+fn read_until(sock: &mut std::net::TcpStream, what: &str, within: Duration) -> String {
+    sock.set_read_timeout(Some(Duration::from_millis(200)))
+        .unwrap();
+    let mut got = Vec::new();
+    let mut buf = [0u8; 512];
+    let end = Instant::now() + within;
+    while !String::from_utf8_lossy(&got).contains(what) {
+        assert!(
+            Instant::now() < end,
+            "no {what:?} in {:?}",
+            String::from_utf8_lossy(&got)
+        );
+        match sock.read(&mut buf) {
+            Ok(0) => panic!("the monitor closed: {:?}", String::from_utf8_lossy(&got)),
+            Ok(n) => got.extend_from_slice(&buf[..n]),
+            Err(_) => {}
+        }
+    }
+    String::from_utf8_lossy(&got).into_owned()
+}
+
+#[test]
+fn the_monitor_waits_for_a_probe_another_session_holds() {
+    // A test's oep-client was writing another chip through the same probe when the monitor
+    // opened: the monitor gave up after --lock-timeout and ended ([core] 2026-12-26). It says who
+    // has the probe, once, and its output follows when the probe is free - with the source named
+    // and with `auto`, which opened all the same and stayed silent for good.
+    for (source, tag, line) in [("dmseq", "0a1d", "uptime "), ("auto", "0a1e", "rx ")] {
+        let Some((_fake, at, address, _out)) = fake_tcp(tag) else {
+            return;
+        };
+        let mut holder = hold(&at);
+        let mut m = Monitor::start_with(&["--lock-timeout", "1"]);
+        m.cmd("HELLO 1 \"test\"");
+        assert_eq!(
+            m.cmd(&format!("CONFIGURE source {source}"))["message"],
+            "OK"
+        );
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let t0 = Instant::now();
+        let r = m.cmd(&format!("OPEN {} {address}", l.local_addr().unwrap()));
+        assert_eq!(r["message"], "OK", "{source}: {r}");
+        assert!(t0.elapsed() < Duration::from_secs(9), "{source}");
+        let (mut sock, _) = l.accept().unwrap();
+        let said = read_until(
+            &mut sock,
+            "waiting: another session holds the probe (rp2 flash); the output follows when it is free",
+            Duration::from_secs(10),
+        );
+        assert!(!said.contains("stopped"), "{source}: {said}");
+
+        // Another command meanwhile has its own --lock-timeout, not what is left of the monitor's.
+        let t0 = Instant::now();
+        let out = uv::with_runtime(Command::new(env!("CARGO_BIN_EXE_ch32rv")))
+            .args(["target", "info", "--probe", &address, "--json"])
+            .args(["--lock-timeout", "3"])
+            .output()
+            .unwrap();
+        let v: serde_json::Value = common::envelope(&out.stdout);
+        assert_eq!(out.status.code(), Some(13), "{source}: {v}");
+        let took = t0.elapsed();
+        assert!(
+            took >= Duration::from_millis(2900) && took < Duration::from_secs(8),
+            "{source}: {took:?}"
+        );
+
+        holder.end().unwrap();
+        let after = read_until(&mut sock, line, Duration::from_secs(15));
+        assert!(!after.contains("waiting: "), "{source}: {after}");
+        assert!(!after.contains("stopped"), "{source}: {after}");
+        drop(m.stdin.take());
+        assert_eq!(m.child.wait().unwrap().code(), Some(0), "{source}");
+    }
+}
+
+#[test]
+fn the_monitor_closed_while_it_waits_ends_at_once() {
+    let Some((_fake, at, address, _out)) = fake_tcp("0a1f") else {
+        return;
+    };
+    let _holder = hold(&at);
+    let mut m = Monitor::start_with(&["--lock-timeout", "1"]);
+    m.cmd("HELLO 1 \"test\"");
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let r = m.cmd(&format!("OPEN {} {address}", l.local_addr().unwrap()));
+    assert_eq!(r["message"], "OK", "{r}");
+    let t0 = Instant::now();
+    assert_eq!(m.cmd("CLOSE")["message"], "OK");
+    drop(m.stdin.take());
+    assert_eq!(m.child.wait().unwrap().code(), Some(0));
+    assert!(t0.elapsed() < Duration::from_secs(4), "{:?}", t0.elapsed());
+}
+
+#[test]
+fn the_cli_monitor_gives_up_after_lock_timeout_with_exit_13() {
+    let Some((_fake, at, address, _out)) = fake_tcp("0a20") else {
+        return;
+    };
+    let _holder = hold(&at);
+    for source in ["dmseq", "auto"] {
+        let out = uv::with_runtime(Command::new(env!("CARGO_BIN_EXE_ch32rv")))
+            .args(["monitor", "--source", source, "--probe", &address])
+            .args(["--lock-timeout", "1", "--duration", "1", "--json"])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let v: serde_json::Value = common::envelope(&out.stdout);
+        assert_eq!(out.status.code(), Some(13), "{source}: {v}");
+        assert_eq!(v["error"]["kind"], "device-busy", "{source}: {v}");
+    }
+}
+
+#[test]
+fn a_monitor_that_cannot_go_on_ends_with_a_failure_code() {
+    // The probe goes while the monitor reads it: the reason as data, and a code that is not 0.
+    let Some((fake, _at, address, _out)) = fake_tcp("0a21") else {
+        return;
+    };
+    let mut m = Monitor::start();
+    m.cmd("HELLO 1 \"test\"");
+    assert_eq!(m.cmd("CONFIGURE source dmseq")["message"], "OK");
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let r = m.cmd(&format!("OPEN {} {address}", l.local_addr().unwrap()));
+    assert_eq!(r["message"], "OK", "{r}");
+    let (mut sock, _) = l.accept().unwrap();
+    read_until(&mut sock, "uptime", Duration::from_secs(10));
+    drop(fake);
+    read_until(&mut sock, "stopped: ", Duration::from_secs(30));
+    assert_eq!(m.child.wait().unwrap().code(), Some(40));
+}

@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+- (EN) Fix: `arduino monitor` ended when it opened while another tool was using the same OEP probe (`stopped: the probe holds its lock for another session`, after `--lock-timeout`, 10 s), for example another chip being written through it. It now says once who has the probe (`waiting: another session holds the probe (...)`), waits for as long as it takes, and starts when the probe is free; the same with a WCH-Link another ch32rv is using. With the source `auto`, the default, it was worse: the monitor stayed open and silent for good. `auto` now also says why when the probe cannot be reached at all, instead of opening. Reported by [core].
+- (JA) 修正: 同じ OEP の probe をほかの道具が使っている間に `arduino monitor` を開くと、`--lock-timeout`(10 秒)の後に `stopped: the probe holds its lock for another session` と出て終わっていた(同じ probe で別のチップに書いている間など)。だれが使っているかを 1 回だけ出し(`waiting: another session holds the probe (...)`)、空くまで待って、空いたら始めるようにした。別の ch32rv が使っている WCH-Link でも同じ。既定の source の `auto` ではもっと悪く、開いたまま、空いた後も黙ったままだった。`auto` は、probe にまったく届かないときも、開かずに理由を返すようにした。[core] の報告。
+
+- (EN) `arduino monitor` that cannot go on after it opened ends with a failure code (11 the source did not open, 10 no such port, 40 lost while reading) instead of 0. arduino-cli itself still ends with 0 whatever the monitor's code is; the `stopped:` line tells.
+- (JA) 開いた後に続けられなくなった `arduino monitor` が、0 ではなく失敗の終了コードで終わるようにした(11 は source が開けない、10 は port が無い、40 は読んでいる途中で失った)。arduino-cli 自身は、monitor のコードによらず 0 で終わる。見分けるには `stopped:` の行を見る。
+
+- (EN) `monitor --source auto` on an OEP probe another tool holds exits 13 (device-busy) after `--lock-timeout`, and so does `monitor` with a named source (it exited 11).
+- (JA) ほかの道具が持っている OEP の probe での `monitor --source auto` が、`--lock-timeout` の後に exit 13(device-busy)で終わる。source を指定した `monitor` も同じ(今までは 11)。
+
+- (EN) Fix: a command that started while another one was already waiting for the same probe gave up when that one's `--lock-timeout` ran out; it now waits its own. A command waiting for a probe no longer starts a helper process every 0.4 s.
+- (JA) 修正: 同じ probe を別のコマンドがすでに待っているときに始めたコマンドが、先のコマンドの `--lock-timeout` が切れた時点で諦めていた。自分の分を最後まで待つようにした。待っている間、0.4 秒ごとに補助のプロセスを起動し続けることもなくした。
+
+- (EN) A WCH-Link that another ch32rv is using directly is reported as in use (exit 13) by commands that go through its broker, not as a target that does not answer.
+- (JA) 別の ch32rv が直接使っている WCH-Link を、ブローカーを通るコマンドが「target が答えない」ではなく、使用中(exit 13)と伝えるようにした。
+
+- (EN) `monitor --source rtt` and `arduino monitor` with `rtt` say sooner that the sketch has no RTT control block: a scan that takes long is no longer done twice in full. Through a WCH-Link (CH549), which reads RAM slowly, a CH32V203RB took 19 s and now takes 13 s (minutes on a very busy PC); `monitor` now also says there what it is doing.
+- (JA) `monitor --source rtt` と、`rtt` を選んだ `arduino monitor` が、スケッチに RTT の control block が無いことを早く言うようにした。時間のかかる走査を、丸ごと 2 回はしない。RAM を読むのが遅い WCH-Link(CH549)では、CH32V203RB で 19 秒かかっていたのが 13 秒になった(PC がとても混んでいると数分かかる)。この Link では、`monitor` が何をしているかも表示する。
+
 ## 0.69.0 - 2026-12-25
 
 - (EN) Fix: writing an image that goes behind a bootloader (linked at 0x08004000, or in a slot of WeAct's IAP) could erase that bootloader. With `--erase keep-store`, the default, a WCH-Link writing a larger sketch with a STORE to a CH32V20x, V30x or L103 erases the whole chip where that is faster; it no longer does so for an image that does not start at the start of code flash. `flash --erase chip` with such an image is now refused (exit 24) before the probe is opened: it left the sketch with nothing to start it. `ch32rv erase --all` erases everything.

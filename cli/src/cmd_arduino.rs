@@ -1068,10 +1068,12 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+use ch32rv_contract::ErrorKind;
 use ch32rv_contract::policy::MonitorSource;
 use serialport::SerialPort;
 
 use crate::cmd_probe::Entry;
+use crate::oep::NotOpen;
 use crate::session::Session;
 use crate::source::{self, DmiSource};
 
@@ -1443,6 +1445,11 @@ pub fn monitor(cli: &Cli, protocol: &str) -> ExitCode {
                         running = Some((handle, sock));
                         memit(&mut out, &json!({"eventType":"open","message":"OK"}));
                     }
+                    Opened::Held(sock) => {
+                        mlog(format_args!("open: waiting for the probe, answered OK"));
+                        running = Some((handle, sock));
+                        memit(&mut out, &json!({"eventType":"open","message":"OK"}));
+                    }
                     Opened::Gone => {
                         mlog(format_args!("stdin closed while opening"));
                         shared.live.store(0, Ordering::SeqCst);
@@ -1709,13 +1716,13 @@ enum Leave {
 }
 
 impl Backend {
-    fn open(r: &Resolved, s: Settings, env: &Env) -> Result<Self, String> {
+    fn open(r: &Resolved, s: Settings, env: &Env) -> Result<Self, NotOpen> {
         if s.source == MonitorSource::Auto {
             return Self::open_auto(r, s, env);
         }
         if s.source == MonitorSource::Hid {
             let Some(at) = r.hid.clone() else {
-                return Err(HID_NOT_A_PROBE.to_owned());
+                return Err(HID_NOT_A_PROBE.into());
             };
             let link = crate::hid_serial::Link::open(&crate::hid_serial::Which::At(at.clone()))
                 .ok()
@@ -1756,11 +1763,11 @@ impl Backend {
                 MonitorSource::FixtureUart => StreamWanted::FixtureUart(s.baud),
                 MonitorSource::Rtt => StreamWanted::Rtt,
                 MonitorSource::Auto => unreachable!("auto opens in open_auto"),
-                MonitorSource::Hid => return Err(HID_NOT_A_PROBE.to_owned()),
+                MonitorSource::Hid => return Err(HID_NOT_A_PROBE.into()),
                 MonitorSource::Uart => {
                     return Err(
                         "uart is not available on an OEP probe (it offers dmseq, dmdata, sdi, fixture-uart and rtt)"
-                            .to_owned(),
+                            .into(),
                     );
                 }
             };
@@ -1779,9 +1786,9 @@ impl Backend {
         }
         match s.source {
             MonitorSource::Auto => unreachable!("auto opens in open_auto"),
-            MonitorSource::Hid => Err(HID_NOT_A_PROBE.to_owned()),
+            MonitorSource::Hid => Err(HID_NOT_A_PROBE.into()),
             MonitorSource::FixtureUart => {
-                Err("fixture-uart is an OEP probe's source (this port is not one)".to_owned())
+                Err("fixture-uart is an OEP probe's source (this port is not one)".into())
             }
             MonitorSource::Uart => {
                 let path = r
@@ -1822,7 +1829,10 @@ impl Backend {
                     None,
                     &mut warnings,
                 )
-                .map_err(|e| format!("attach: {}", e.with_fix()))?;
+                .map_err(|e| match NotOpen::from(e) {
+                    NotOpen::Failed(m) => NotOpen::Failed(format!("attach: {m}")),
+                    busy => busy,
+                })?;
                 // CH32V103: the attach overwrote s1; restart the program before watching it.
                 session.keep_running();
                 let src = DmiSource::open(&mut session, s.source, &mut warnings)
@@ -1842,7 +1852,7 @@ impl Backend {
     /// confirm: it may be anyone's device).
     /// ja: `auto`。WCH-Link は CDC とデバッグの経路(reset して走らせる)、OEP は fixture の UART と
     /// console、それ以外は serial の口だけ(WCH-Link のものでない口に OEP の confirm は送らない)。
-    fn open_auto(r: &Resolved, s: Settings, env: &Env) -> Result<Self, String> {
+    fn open_auto(r: &Resolved, s: Settings, env: &Env) -> Result<Self, NotOpen> {
         use crate::auto_console::Auto;
         let open_port = |path: &str| -> Result<Box<dyn SerialPort>, String> {
             let mut port = serialport::new(path, s.baud)
@@ -1862,7 +1872,7 @@ impl Backend {
                 // The debug paths do not open (no USB access, no target): the UART still does.
                 Err(why) => match r.port.as_deref() {
                     Some(p) => Auto::open_uart_only(open_port(p)?, &why),
-                    None => return Err(why),
+                    None => return Err(why.into()),
                 },
             }
         } else if let Some(oep @ crate::oep::OepAddr::Named { .. }) = r.oep.as_ref() {
@@ -2069,6 +2079,8 @@ struct OpenSlot {
 struct OpenState {
     sock: Option<TcpStream>,
     result: Option<Result<(), String>>,
+    /// The session waits for a probe in use, and has said so.
+    held: bool,
     answered: bool,
 }
 
@@ -2078,6 +2090,8 @@ enum Opened {
     Ready(TcpStream),
     /// Still opening past [`OPEN_ANSWER_WITHIN`]: OK, and the session goes on.
     Still(TcpStream),
+    /// Waiting for a probe in use, as the session has told the user: OK.
+    Held(TcpStream),
     /// The open failed in time: the error.
     Failed(String),
     /// arduino-cli went away (stdin closed) before the answer: nobody to answer.
@@ -2113,6 +2127,12 @@ impl OpenSlot {
         false
     }
 
+    /// The session waits for a probe in use, and has said so: OPEN need not wait for the result.
+    fn held(&self) {
+        self.lock().held = true;
+        self.changed.notify_all();
+    }
+
     /// OPEN's side: the result within `within`, else (once the socket is there) answer anyway.
     /// `gone` is asked every 100 ms whether arduino-cli has left meanwhile.
     fn wait(&self, within: Duration, mut gone: impl FnMut() -> bool) -> Opened {
@@ -2136,6 +2156,12 @@ impl OpenSlot {
             if gone() {
                 g.answered = true;
                 return Opened::Gone;
+            }
+            if g.held
+                && let Some(sock) = g.sock.take()
+            {
+                g.answered = true;
+                return Opened::Held(sock);
             }
             let now = std::time::Instant::now();
             if now >= deadline
@@ -2191,7 +2217,7 @@ fn session(client: &str, address: &str, shared: &Shared, id: u64, env: &Env, slo
         Ok(r) => r,
         Err(m) => {
             if fail(m.clone()) {
-                lost(&mut sock, &m);
+                lost(&mut sock, &m, ErrorKind::DeviceNotFound);
             }
             return;
         }
@@ -2201,11 +2227,11 @@ fn session(client: &str, address: &str, shared: &Shared, id: u64, env: &Env, slo
         fail("monitor closed while opening".to_owned());
         return;
     }
-    let mut backend = match Backend::open(&resolved, shared.settings(), env) {
+    let mut backend = match open_when_free(&resolved, shared, id, env, slot, &mut sock) {
         Ok(b) => b,
         Err(m) => {
             if fail(m.clone()) {
-                lost(&mut sock, &m);
+                lost(&mut sock, &m, ErrorKind::DeviceOpenFailed);
             }
             return;
         }
@@ -2228,17 +2254,16 @@ fn session(client: &str, address: &str, shared: &Shared, id: u64, env: &Env, slo
             Leave::Stop => return,
             Leave::Switch => {
                 drop(backend);
-                let next = shared.settings();
-                match Backend::open(&resolved, next.clone(), env) {
+                match open_when_free(&resolved, shared, id, env, slot, &mut sock) {
                     Ok(b) => {
                         backend = b;
-                        say_reclock(&mut sock, next.source, wch);
+                        say_reclock(&mut sock, shared.settings().source, wch);
                     }
                     Err(m) if shared.stopped(id) => {
                         mlog(format_args!("session: closed while switching: {m}"));
                         return;
                     }
-                    Err(m) => lost(&mut sock, &m),
+                    Err(m) => lost(&mut sock, &m, ErrorKind::DeviceOpenFailed),
                 }
             }
             Leave::Failed(m) => {
@@ -2247,7 +2272,7 @@ fn session(client: &str, address: &str, shared: &Shared, id: u64, env: &Env, slo
                     mlog(format_args!("session: closed, then failed: {m}"));
                     return;
                 }
-                lost(&mut sock, &m);
+                lost(&mut sock, &m, ErrorKind::TransferFailed);
             }
         }
     }
@@ -2273,13 +2298,60 @@ fn say_reclock(sock: &mut TcpStream, source: MonitorSource, wch_link: bool) {
     let _ = sock.flush();
 }
 
-/// Tell the IDE why the monitor stops, then end the process.
-fn lost(sock: &mut TcpStream, why: &str) -> ! {
+/// en: Open the selected source, for as long as another session (or another ch32rv) has the probe:
+/// a monitor stays open for hours, so it says once who has the probe and waits, `--lock-timeout`
+/// a try, instead of giving up (a monitor opened while a test wrote another chip through the same
+/// probe ended after 10 s, [core] 2026-12-26). Err: why it did not open, or that it was closed.
+/// ja: 選ばれた source を開く。ほかの session や ch32rv が probe を使っている間は、だれが使っているかを
+/// 一度言って待つ(1 回の試しが `--lock-timeout`)。monitor は長く開いておくものなので、諦めない。
+fn open_when_free(
+    resolved: &Resolved,
+    shared: &Shared,
+    id: u64,
+    env: &Env,
+    slot: &OpenSlot,
+    sock: &mut TcpStream,
+) -> Result<Backend, String> {
+    let mut said = String::new();
+    loop {
+        let why = match Backend::open(resolved, shared.settings(), env) {
+            Ok(b) => return Ok(b),
+            Err(NotOpen::Failed(m)) => return Err(m),
+            Err(NotOpen::Busy(why)) => why,
+        };
+        if why != said && !shared.stopped(id) {
+            mlog(format_args!("session: waiting: {why}"));
+            // One write, so no other output cuts into the line.
+            let line =
+                format!("[ch32rv monitor] waiting: {why}; the output follows when it is free\r\n");
+            let _ = sock.write_all(line.as_bytes());
+            let _ = sock.flush();
+            slot.held();
+            said = why;
+        }
+        let next = std::time::Instant::now() + HELD_AGAIN;
+        while std::time::Instant::now() < next {
+            if shared.stopped(id) {
+                return Err("closed while waiting for the probe".to_owned());
+            }
+            std::thread::sleep(TICK);
+        }
+    }
+}
+
+/// The pause between two tries of a source whose probe is in use.
+const HELD_AGAIN: Duration = Duration::from_millis(300);
+
+/// en: Tell the IDE why the monitor stops, then end the process, with the exit code of `kind`
+/// (arduino-cli itself ends with 0 whatever the tool's code is).
+/// ja: 止まる理由を IDE に伝え、`kind` の終了コードで process を終える(arduino-cli 自身は、tool の
+/// コードによらず 0 で終わる)。
+fn lost(sock: &mut TcpStream, why: &str, kind: ErrorKind) -> ! {
     mlog(format_args!("session: stopped, process exits: {why}"));
     let _ = write!(sock, "\r\n[ch32rv monitor] stopped: {why}\r\n");
     let _ = sock.flush();
     let _ = sock.shutdown(Shutdown::Both);
-    std::process::exit(0)
+    std::process::exit(i32::from(kind.exit_code().code()))
 }
 
 #[cfg(test)]

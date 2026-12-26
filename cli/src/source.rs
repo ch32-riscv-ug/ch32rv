@@ -280,39 +280,58 @@ pub(crate) fn rtt_find(
     window: RttWindow,
     warnings: &mut Vec<Warning>,
 ) -> Result<RttChannels, OpenError> {
-    rtt_find_tries(t, window, warnings, 10)
+    rtt_find_within(t, window, warnings, 10, RTT_START_WAIT)
 }
 
-/// en: How long a target may take to publish its control block: past this, and two whole scans,
-/// it is not coming. A scan of 64 KiB takes 9 s through a WCH-Link(CH549), and ten of them held
-/// back "no control block" for 90 s. ja: control block を待つ時間。CH549 の Link では 64 KiB の走査に
-/// 9 秒かかり、10 回で 90 秒待たせていた。
+/// en: How long a target may take to publish its control block: past this it is not coming, and
+/// what was read later than this needs no second look.
+/// ja: control block を待つ時間。これより後に読んだ所は、見直さなくてよい。
 const RTT_START_WAIT: Duration = Duration::from_secs(3);
 
-/// [`rtt_find`] with up to `tries` scans (100 ms apart, two at least, no new one after
-/// [`RTT_START_WAIT`]); the core runs between and after a failed one.
-/// Each scan goes in [`RttScan`] steps, so the hart stops only briefly at a time.
-pub(crate) fn rtt_find_tries(
+/// en: [`rtt_find`] with up to `tries` scans (100 ms apart, two at least, no new one after `wait`);
+/// the core runs between and after a failed one. Each scan goes in [`RttScan`] steps, so the hart
+/// stops only briefly at a time. A scan that outlasts `wait` is repeated only up to where it was
+/// then: 64 KiB take 9 s through a WCH-Link (CH549), whose SRAM is read through the Debug Module,
+/// and ten times that on a busy PC; "no control block" came after 19 s, now 13 s (CH32V203RB,
+/// 2026-12-26).
+/// ja: `tries` 回まで走査する(100 ms おき、2 回は見る、`wait` を過ぎたら新しく始めない)。`wait` を
+/// 過ぎても続いた走査は、過ぎた時点で読んでいた所までだけ見直す。CH549 の Link では 64 KiB に
+/// 9 秒(PC が混んでいるとその 10 倍)かかり、「無い」と言うまで 19 秒だったのが 13 秒になった。
+fn rtt_find_within(
     t: &mut impl RttTarget,
     window: RttWindow,
     warnings: &mut Vec<Warning>,
     tries: usize,
+    wait: Duration,
 ) -> Result<RttChannels, OpenError> {
     let started = std::time::Instant::now();
+    let mut len = window.len;
     for i in 0..tries {
-        if i >= 2 && started.elapsed() >= RTT_START_WAIT {
+        if i >= 2 && started.elapsed() >= wait {
             break;
         }
         if i > 0 {
             std::thread::sleep(Duration::from_millis(100));
         }
-        let mut scan = RttScan::new(window);
+        let mut scan = RttScan::new(RttWindow { len, ..window });
+        // Where this scan was when `wait` had passed.
+        let mut late: Option<u32> = None;
         loop {
+            if late.is_none() && started.elapsed() >= wait {
+                late = Some(scan.at);
+            }
             match scan.step(t, warnings)? {
                 ScanStep::Found(ch) => return Ok(ch),
                 ScanStep::More => {}
                 ScanStep::Done => break,
             }
+        }
+        if let Some(at) = late {
+            if at == 0 {
+                break;
+            }
+            // A block that starts just before `at` ends past it.
+            len = len.min(at + RTT_HEADER_LEN + RTT_DESC_LEN);
         }
     }
     Err(OpenError::NoControlBlock { window })
@@ -1010,6 +1029,80 @@ mod tests {
         assert_eq!(le32(&t.ram, 0x130 + 12), 2);
         // Nothing new: nothing out.
         assert!(rtt_poll(&mut t, ch, &mut Vec::new()).unwrap().is_empty());
+    }
+
+    /// en: A target whose RAM reads are slow (a WCH-Link CH549), with the control block put in RAM
+    /// after `appears` reads. ja: 読むのが遅い target。`appears` 回読んだ後に control block が現れる。
+    struct SlowTarget {
+        ram: Vec<u8>,
+        per_read: Duration,
+        appears: usize,
+        block: (usize, Vec<u8>),
+        reads: Vec<u32>,
+    }
+
+    impl RttTarget for SlowTarget {
+        fn is_halted(&mut self) -> Result<bool, DmiError> {
+            Ok(false)
+        }
+        fn halt(&mut self) -> Result<(), DmiError> {
+            Ok(())
+        }
+        fn resume(&mut self) -> Result<(), DmiError> {
+            Ok(())
+        }
+        fn read(&mut self, addr: u32, len: u32) -> Result<Vec<u8>, DmiError> {
+            std::thread::sleep(self.per_read);
+            if self.reads.len() == self.appears {
+                let (at, b) = &self.block;
+                self.ram[*at..*at + b.len()].copy_from_slice(b);
+            }
+            self.reads.push(addr - RTT_RAM_BASE);
+            let a = (addr - RTT_RAM_BASE) as usize;
+            Ok(self.ram[a..a + len as usize].to_vec())
+        }
+        fn write(&mut self, _: u32, _: &[u8]) -> Result<(), DmiError> {
+            Ok(())
+        }
+    }
+
+    /// 32 steps of 20 ms, against a `wait` of 100 ms: some 5 of them are read before it.
+    fn slow_scan(appears: usize, at: usize) -> (Result<RttChannels, OpenError>, Vec<u32>) {
+        let mut t = SlowTarget {
+            ram: vec![0; 0x2000],
+            per_read: Duration::from_millis(20),
+            appears,
+            block: (at, rtt_ram()[0x100..0x148].to_vec()),
+            reads: Vec::new(),
+        };
+        let window = RttWindow {
+            base: RTT_RAM_BASE,
+            len: 0x2000,
+        };
+        let wait = Duration::from_millis(100);
+        let r = rtt_find_within(&mut t, window, &mut Vec::new(), 10, wait);
+        (r, t.reads)
+    }
+
+    #[test]
+    fn a_scan_that_outlasts_the_wait_is_repeated_only_where_it_was_early() {
+        let (r, reads) = slow_scan(usize::MAX, 0);
+        assert!(matches!(
+            r,
+            Err(OpenError::NoControlBlock { window }) if window.len == 0x2000
+        ));
+        // The whole window once, then only its start; never a third time.
+        assert_eq!(reads.iter().filter(|a| **a == 0).count(), 2, "{reads:?}");
+        assert_eq!(reads.iter().filter(|a| **a == 0x1f00).count(), 1);
+        assert!((33..=39).contains(&reads.len()), "{}", reads.len());
+    }
+
+    #[test]
+    fn a_block_published_behind_a_slow_scan_is_found_by_the_second_look() {
+        // At 0x20, put there once the scan is past it.
+        let (r, reads) = slow_scan(2, 0x20);
+        assert!(r.is_ok_and(|ch| ch.up == RTT_RAM_BASE + 0x20 + RTT_HEADER_LEN));
+        assert_eq!(reads.len(), 33);
     }
 
     /// A target whose memory cannot be read at all (a CH32H417 V5F build through core 0).

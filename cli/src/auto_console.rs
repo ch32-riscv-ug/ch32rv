@@ -28,7 +28,8 @@ use ch32rv_dmi::MailboxShape;
 use serialport::SerialPort;
 
 use crate::cmd_probe::Entry;
-use crate::session::{Session, SessionError};
+use crate::oep::NotOpen;
+use crate::session::Session;
 use crate::source::DmiSource;
 
 /// en: How long a word that fits both dmseq and dmdata may stay before it is taken as dmseq (a
@@ -150,13 +151,6 @@ const SAY_AWAY_AFTER: Duration = Duration::from_secs(4);
 /// How long the attach after another's use may fail (the target restarting, the Link coming back).
 const ATTACH_AGAIN_WITHIN: Duration = Duration::from_secs(10);
 
-/// Why the debug paths are not open.
-enum NotOpen {
-    /// Another ch32rv has the Link.
-    Busy(String),
-    Failed(String),
-}
-
 /// DMSTATUS `allresumeack`.
 const ALLRESUMEACK: u32 = 1 << 17;
 
@@ -197,11 +191,13 @@ struct Oep {
     /// opening the console): done in the round, an open held the fixture UART back (3.2 s of a
     /// CH32V203's lines came out at once, 2026-11-30). ja: 別 thread で見分けて console を開く。
     finding: Option<Finding>,
+    /// The user has been told that another session holds the probe.
+    held_said: bool,
 }
 
 /// A framing being told apart: its answer, and the flag that stops it.
 struct Finding {
-    rx: Receiver<Result<(crate::oep::ConsoleSession, MonitorSource), String>>,
+    rx: Receiver<Result<(crate::oep::ConsoleSession, MonitorSource), NotOpen>>,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -227,7 +223,7 @@ fn find_console(addr: &crate::oep::OepAddr, chip: Option<&str>, speed: Option<u3
             let mut vote = Vote::default();
             let source = loop {
                 if flag.load(Ordering::Relaxed) {
-                    return Err("stopped".to_owned());
+                    return Err(NotOpen::from("stopped"));
                 }
                 let (d0, d1) = peek.words()?;
                 match vote.feed(d0, d1) {
@@ -448,22 +444,30 @@ impl Auto {
 
     /// en: An OEP probe: its fixture UART when the port's labels give one, and the console whose
     /// framing the mailbox shows (read without answering, then opened). The target is not reset
-    /// (an OEP attach changes nothing on it).
+    /// (an OEP attach changes nothing on it). A probe that cannot be reached is an error: with
+    /// neither path there is nothing to read (it opened all the same, and stayed silent).
     /// ja: OEP の probe。口のラベルに rx/tx があれば fixture の UART、console は郵便受けの形で方式を
-    /// 決めて開く(読むだけで答えない)。reset しない。
+    /// 決めて開く(読むだけで答えない)。reset しない。probe に届かなければ error(どちらの経路も無いまま
+    /// 開いて、黙っていた)。
     pub(crate) fn open_oep(
         addr: &crate::oep::OepAddr,
         chip: Option<&str>,
         speed: Option<u32>,
         baud: u32,
-    ) -> Result<Self, String> {
-        let fixture = crate::oep::ConsoleSession::open(
+    ) -> Result<Self, NotOpen> {
+        crate::oep::monitor_reaches(addr)?;
+        let fixture = match crate::oep::ConsoleSession::open(
             addr,
             crate::oep::StreamWanted::FixtureUart(baud),
             chip,
             speed,
-        )
-        .ok();
+        ) {
+            Ok(f) => Some(f),
+            // Taken between the two.
+            Err(e @ NotOpen::Busy(_)) => return Err(e),
+            // No pins labelled for it, or no such interface.
+            Err(NotOpen::Failed(_)) => None,
+        };
         let oep = Oep {
             addr: addr.clone(),
             chip: chip.map(str::to_owned),
@@ -472,6 +476,7 @@ impl Auto {
             mail: None,
             heard: Instant::now(),
             finding: Some(find_console(addr, chip, speed)),
+            held_said: false,
         };
         let mut a = Auto::new(Kind::Oep(Box::new(oep)), None);
         a.say();
@@ -754,11 +759,7 @@ fn attach_wch(
         chip,
         None,
         warnings,
-    )
-    .map_err(|e| match e {
-        SessionError::Busy(_) => NotOpen::Busy(e.with_fix()),
-        e => NotOpen::Failed(e.with_fix()),
-    })?;
+    )?;
     // en: A word attach left in DATA0 would keep an SDI_Printf target waiting and make a dmdata
     // target read input nobody typed; 0 is silence to all three framings. A frame the running
     // sketch has posted is left for the reader: cleared, a dmseq frame came out again with a
@@ -990,8 +991,22 @@ impl Oep {
                     self.mail = Some(found);
                     self.heard = Instant::now();
                     self.finding = None;
+                    self.held_said = false;
                 }
-                Ok(Err(e)) => {
+                // en: Another session took the probe while no path of ours was open: say so once,
+                // and go on looking. ja: こちらの経路が 1 つも開いていない間に取られた。一度だけ
+                // 言って、探し続ける。
+                Ok(Err(NotOpen::Busy(why))) => {
+                    if !self.held_said {
+                        self.held_said = true;
+                        got.notices.push((
+                            "probe-in-use",
+                            format!("{why}; the console is read when it lets go"),
+                        ));
+                    }
+                    self.finding = Some(find_console(&self.addr, self.chip.as_deref(), self.speed));
+                }
+                Ok(Err(NotOpen::Failed(e))) => {
                     got.notices.push(("console-not-found", e));
                     self.finding = None;
                 }

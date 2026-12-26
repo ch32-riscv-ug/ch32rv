@@ -473,6 +473,24 @@ impl WchUpstream {
         }
     }
 
+    /// rejected locked (core §4.3): who has the Link, with no lease known.
+    fn in_use(&self, who: &str) -> Reply {
+        let wch = crate::oep::OepAddr::Wch(crate::broker::BrokerTarget::wch(&self.entry));
+        let who = match crate::oep::gdb_holder(&wch) {
+            Some(pid) => format!("a ch32rv gdb session, pid {pid}"),
+            None => who.to_owned(),
+        };
+        let mut payload = 0u32.to_le_bytes().to_vec();
+        payload.extend(tlv(
+            registry::core::tlvs::locked_payload::OWNER,
+            who.as_bytes(),
+        ));
+        Reply {
+            resolution: Resolution::Rejected(reject_reasons::LOCKED),
+            payload,
+        }
+    }
+
     /// Take the Link back (after a lend); true when it is attached again or was not attached.
     fn reclaim(&mut self) -> bool {
         let Some((_, had)) = self.lent.take() else {
@@ -595,8 +613,16 @@ impl WchUpstream {
                             self.session = Some(s);
                             self.dirty = false;
                         }
+                        // en: Another command has the Link itself: locked, naming it, rather than
+                        // a target that did not answer. ja: 別のコマンドが Link を直接使っている。
+                        // target が答えないのではなく、locked と持ち主を答える。
                         // A failed attach answers its status alone (oep-if-common §3).
-                        Err(_) => return failed(vec![status::LINE]),
+                        Err(e) => {
+                            return match e.in_use() {
+                                Some(who) => self.in_use(who),
+                                None => failed(vec![status::LINE]),
+                            };
+                        }
                     }
                 }
                 let Some(chip_id) = self.session.as_ref().map(|s| s.attach.chip_id) else {
