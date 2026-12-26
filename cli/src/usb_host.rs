@@ -61,6 +61,8 @@ enum Controller {
         name: &'static str,
         base: u32,
         pull_up: u8,
+        /// Its clock enable in RCC_AHBPCENR.
+        clock: u32,
     },
     /// The ST-style USBD (fsdev) of the CH32V20x: DADDR at +0x4C (bit 7 EF, the address below).
     Fsdev { name: &'static str, base: u32 },
@@ -70,23 +72,18 @@ enum Controller {
 /// APB1 + 0x5C00). The families not listed are not checked (a reset-halt, as before).
 /// ja: family の device controller(EVT のヘッダ)。無い family は調べない(今までどおり reset-halt)。
 fn controllers(family: &str) -> &'static [Controller] {
-    const FS_AHB: Controller = Controller::Sie {
-        name: "USBFS",
-        base: 0x4002_3400,
-        pull_up: 0x20,
-    };
-    const FS_OTG: Controller = Controller::Sie {
-        name: "USBFS",
-        base: 0x5000_0000,
-        pull_up: 0x20,
-    };
+    const fn sie(name: &'static str, base: u32, pull_up: u8, clock: u32) -> Controller {
+        Controller::Sie {
+            name,
+            base,
+            pull_up,
+            clock,
+        }
+    }
+    const FS_OTG: Controller = sie("USBFS", 0x5000_0000, 0x20, 1 << 12);
     let f = family.to_ascii_uppercase();
     if f.starts_with("CH32V10") {
-        &[Controller::Sie {
-            name: "USBHD",
-            base: 0x4002_3400,
-            pull_up: 0x20,
-        }]
+        &[const { sie("USBHD", 0x4002_3400, 0x20, 1 << 12) }]
     } else if f.starts_with("CH32V20X") {
         &[
             FS_OTG,
@@ -96,22 +93,24 @@ fn controllers(family: &str) -> &'static [Controller] {
             },
         ]
     } else if f.starts_with("CH32V30") {
-        &[
-            FS_OTG,
-            Controller::Sie {
-                name: "USBHS",
-                base: 0x4002_3400,
-                pull_up: 0x10,
-            },
-        ]
+        &[FS_OTG, const { sie("USBHS", 0x4002_3400, 0x10, 1 << 11) }]
     } else if f.starts_with("CH32L103") {
         &[FS_OTG]
-    } else if f.starts_with("CH32X035") || f.starts_with("CH32M030") {
-        &[FS_AHB]
+    } else if f.starts_with("CH32X035") {
+        &[const { sie("USBFS", 0x4002_3400, 0x20, 1 << 12) }]
+    } else if f.starts_with("CH32M030") {
+        // Bit 3 there (EVT `RCC_HBPeriph_USBFS`), bit 12 on the others.
+        &[const { sie("USBFS", 0x4002_3400, 0x20, 1 << 3) }]
     } else {
         &[]
     }
 }
+
+/// RCC_AHBPCENR and RCC_APB1PCENR of the families in [`controllers`] (EVT `RCC_TypeDef`).
+const RCC_AHBPCENR: u32 = 0x4002_1014;
+const RCC_APB1PCENR: u32 = 0x4002_101C;
+/// The USBD's clock enable in RCC_APB1PCENR.
+const APB1_USBD: u32 = 1 << 23;
 
 /// en: The families with no USB peripheral, where a board's USB is software USB (rv003usb).
 /// ja: USB の周辺が無い family(板の USB はソフト USB)。
@@ -138,11 +137,23 @@ fn word<T: TargetAccess>(t: &mut T, addr: u32) -> Option<u32> {
 /// 保留フラグだけは、縁がまた来るかを見るために消す)。
 pub(crate) fn detect<T: TargetAccess>(t: &mut T, family: &str) -> Option<UsbHost> {
     for c in controllers(family) {
+        // en: A peripheral whose clock is off is in use by nobody, and its registers read as what
+        // the bus last carried: a CH32V203's USBFS read `37 00 09 0a`, a pull-up and an address,
+        // under a sketch with no USB (2026-12-26). ja: クロックの切れた周辺は使われていない。読むと
+        // バスの残り値が返り、USB を使わない sketch の V203 で「プルアップあり、アドレスあり」に見えた。
+        let (enable, clock) = match *c {
+            Controller::Sie { clock, .. } => (RCC_AHBPCENR, clock),
+            Controller::Fsdev { .. } => (RCC_APB1PCENR, APB1_USBD),
+        };
+        if word(t, enable).is_none_or(|v| v & clock == 0) {
+            continue;
+        }
         match *c {
             Controller::Sie {
                 name,
                 base,
                 pull_up,
+                ..
             } => {
                 let Some(v) = word(t, base) else { continue };
                 let ctrl = v as u8;
@@ -320,6 +331,30 @@ pub(crate) fn note(cli: &crate::args::Cli, asked: crate::args::BeforeMode, stop:
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cmd_target::mmio_fake::Mmio;
+
+    #[test]
+    fn a_usb_peripheral_without_its_clock_is_not_in_use() {
+        // (family, clock register, clock bit, the word read, its value for an enumerated device)
+        for (family, rcc, clock, at, v) in [
+            ("CH32V20x", 0x4002_1014, 12, 0x5000_0000, 0x0A09_0037),
+            ("CH32V20x", 0x4002_101C, 23, 0x4000_5C4C, 0x0000_0085),
+            ("CH32V307", 0x4002_1014, 12, 0x5000_0000, 0x0500_0020),
+            ("CH32V307", 0x4002_1014, 11, 0x4002_3400, 0x0500_0010),
+            ("CH32V103", 0x4002_1014, 12, 0x4002_3400, 0x0500_0020),
+            ("CH32L103", 0x4002_1014, 12, 0x5000_0000, 0x0500_0020),
+            ("CH32X035", 0x4002_1014, 12, 0x4002_3400, 0x0500_0020),
+            ("CH32M030", 0x4002_1014, 3, 0x4002_3400, 0x0500_0020),
+        ] {
+            let mut t = Mmio::new(&[(at, v), (rcc, !(1u32 << clock))]);
+            assert_eq!(detect(&mut t, family), None, "{family} {at:#x}");
+            let mut t = Mmio::new(&[(at, v), (rcc, 1 << clock)]);
+            assert!(
+                matches!(detect(&mut t, family), Some(UsbHost::Peripheral(_))),
+                "{family} {at:#x}"
+            );
+        }
+    }
 
     #[test]
     fn families_name_their_usb_controllers() {

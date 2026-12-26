@@ -2149,6 +2149,10 @@ fn flash_via_loader(
     }
     // A chip erase comes before the loader, which stretches it again.
     crate::cmd_target::hold_watchdog(&mut ch32rv_dmi::DmTarget::new(session.link()), &family);
+    if family.eq_ignore_ascii_case("CH32H417") {
+        // Halted without a reset: a running DMA would write over the loader.
+        crate::cmd_target::stop_dma(&mut ch32rv_dmi::DmTarget::new(session.link()), &family);
+    }
     let started = std::time::Instant::now();
     if args.erase == EraseMode::Chip {
         // en: A family with no MER (CH32H417): the Link's own chip erase does it whole (0.3 s on

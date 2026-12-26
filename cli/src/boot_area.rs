@@ -184,6 +184,10 @@ fn write(
         }
         _ => None,
     };
+    if loader.is_some() {
+        // Halted without a reset: a running DMA would write over the loader.
+        t.stop_dma(db_family);
+    }
     if let (Some(plan), OnTarget::Oep(x)) = (loader, &mut *t) {
         use ch32rv_dmi::TargetAccess;
         let keys = [

@@ -470,6 +470,15 @@ impl OnTarget<'_, '_> {
         }
     }
 
+    /// [`stop_dma`] on this connection.
+    pub(crate) fn stop_dma(&mut self, family: &str) {
+        match self {
+            OnTarget::Wch(s) => stop_dma(&mut ch32rv_dmi::DmTarget::new(s.link()), family),
+            OnTarget::Oep(x) => stop_dma(&mut x.t, family),
+            OnTarget::OepHart(..) => {}
+        }
+    }
+
     /// A system reset that applies new option bytes (the target runs after it).
     pub(crate) fn system_reset(&mut self) {
         match self {
@@ -827,8 +836,201 @@ pub(crate) fn halt_in_place<T: ch32rv_dmi::TargetAccess>(
         return Ok(());
     }
     hold_watchdog(t, family);
+    stop_dma(t, family);
     halve_hclk_for_flash(t, family);
     Ok(())
+}
+
+/// en: The channel configuration registers (CFGR, EN at bit 0) of a family's DMA controllers, by
+/// controller (EVT `DMAy_Channelx_BASE`): from +8, 0x14 apart, but for the later ones of the
+/// CH32V30x's DMA2 and the CH32V407's, 0x10 apart. A channel a part lacks reads 0.
+/// ja: DMA の各チャネルの CFGR(EN は bit0)。0x14 おきで、V30x の DMA2 と V407 の後ろのほうは 0x10 おき。
+fn dma_channels(family: &str) -> [Vec<u32>; 2] {
+    let f = family.to_ascii_uppercase();
+    let run = |base: u32, wide: u32, narrow: u32| -> Vec<u32> {
+        let tail = base + 8 + 0x14 * wide;
+        (0..wide)
+            .map(|i| base + 8 + 0x14 * i)
+            .chain((0..narrow).map(|i| tail - 4 + 0x10 * i))
+            .collect()
+    };
+    let (one, two) = (0x4002_0000, 0x4002_0400);
+    if f.starts_with("CH32V40") || f.starts_with("CH32V41") {
+        [run(one, 7, 6), run(two, 7, 4)]
+    } else if f.starts_with("CH32V30") || f.starts_with("CH32V31") {
+        [run(one, 7, 0), run(two, 7, 4)]
+    } else if f.starts_with("CH32X31") {
+        [run(one, 11, 0), Vec::new()]
+    } else if f.starts_with("CH32V10") {
+        [run(one, 7, 0), run(two, 5, 0)]
+    } else if f.starts_with("CH32V20") || f.starts_with("CH32H41") {
+        [run(one, 8, 0), run(two, 8, 0)]
+    } else if f.starts_with("CH32L103") || f.starts_with("CH32X035") {
+        [run(one, 8, 0), Vec::new()]
+    } else if f.starts_with("CH32") {
+        [run(one, 7, 0), Vec::new()]
+    } else {
+        [Vec::new(), Vec::new()]
+    }
+}
+
+/// en: Stop the DMA channels of a target halted without a reset, before a stub or loader goes to
+/// its RAM: DMA does not stop with the hart, and a circular one writes over the loader (a
+/// CH32V203's ADC into 8 KB: "did not read back as written", every time, 2026-12-26). Only EN is
+/// cleared, on the controllers whose clock is on; a USB peripheral's own DMA is another one, so
+/// its host sees nothing. The reset after writing starts the program over; with `--reset none` /
+/// `halt` the channels stay stopped. Best effort.
+/// ja: reset せずに止めた target の DMA を、stub や loader を RAM に置く前に止める。DMA は hart を
+/// 止めても動き続け、循環のものは loader を上書きする。落とすのは EN だけ。USB の周辺が持つ DMA は
+/// 別なので、ホストからは何も見えない。`--reset none` / `halt` では止まったまま。できるところだけ。
+pub(crate) fn stop_dma<T: ch32rv_dmi::TargetAccess>(t: &mut T, family: &str) {
+    if ch32rv_usb::replay::active() {
+        return;
+    }
+    // RCC_HBPCENR: after PLLCFGR on the CH32H417.
+    let enable = if family.to_ascii_uppercase().starts_with("CH32H41") {
+        0x4002_1018
+    } else {
+        0x4002_1014
+    };
+    let word = |t: &mut T, a: u32| t.read_words(a, 1).ok().and_then(|w| w.first().copied());
+    let channels = dma_channels(family);
+    if channels[0].is_empty() {
+        return;
+    }
+    let Some(clocks) = word(t, enable) else {
+        return;
+    };
+    for (i, regs) in channels.iter().enumerate() {
+        if clocks & (1 << i) == 0 {
+            continue;
+        }
+        for &reg in regs {
+            if let Some(v) = word(t, reg)
+                && v & 1 != 0
+            {
+                let _ = t.write_words(reg, &[v & !1]);
+            }
+        }
+    }
+}
+
+/// A target that is only its registers, for the tests that read and write a few.
+#[cfg(test)]
+pub(crate) mod mmio_fake {
+    use ch32rv_dmi::{DmiError, DtmAccess, ResetMode, ResetResult, RunResult, TargetAccess};
+    use std::collections::BTreeMap;
+
+    pub(crate) struct Mmio {
+        pub regs: BTreeMap<u32, u32>,
+        pub writes: Vec<(u32, u32)>,
+    }
+
+    impl Mmio {
+        pub(crate) fn new(regs: &[(u32, u32)]) -> Self {
+            Mmio {
+                regs: regs.iter().copied().collect(),
+                writes: Vec::new(),
+            }
+        }
+    }
+
+    impl DtmAccess for Mmio {
+        fn dmi_read(&mut self, _: u8) -> Result<u32, DmiError> {
+            Ok(0)
+        }
+        fn dmi_write(&mut self, _: u8, _: u32) -> Result<(), DmiError> {
+            Ok(())
+        }
+        fn dmi_nop(&mut self) -> Result<(), DmiError> {
+            Ok(())
+        }
+    }
+
+    impl TargetAccess for Mmio {
+        fn max_block_words(&self) -> usize {
+            64
+        }
+        fn read_words(&mut self, addr: u32, count: usize) -> Result<Vec<u32>, DmiError> {
+            Ok((0..count as u32)
+                .map(|i| self.regs.get(&(addr + 4 * i)).copied().unwrap_or(0))
+                .collect())
+        }
+        fn write_words(&mut self, addr: u32, words: &[u32]) -> Result<(), DmiError> {
+            for (i, w) in words.iter().enumerate() {
+                self.regs.insert(addr + 4 * i as u32, *w);
+                self.writes.push((addr + 4 * i as u32, *w));
+            }
+            Ok(())
+        }
+        fn run_until_halt(
+            &mut self,
+            _: u32,
+            _: &[(u16, u32)],
+            _: &[u16],
+            _: std::time::Duration,
+        ) -> Result<RunResult, DmiError> {
+            Err(DmiError::Timeout)
+        }
+        fn halt(&mut self) -> Result<(), DmiError> {
+            Ok(())
+        }
+        fn resume_once(&mut self) -> Result<(), DmiError> {
+            Ok(())
+        }
+        fn reset(&mut self, _: ResetMode) -> Result<ResetResult, DmiError> {
+            Ok(ResetResult { pc: 0 })
+        }
+    }
+}
+
+#[cfg(test)]
+mod dma_tests {
+    use super::mmio_fake::Mmio;
+    use super::*;
+
+    #[test]
+    fn dma_channels_are_where_the_headers_put_them() {
+        assert_eq!(dma_channels("CH32V003")[0].last(), Some(&0x4002_0080));
+        assert!(dma_channels("CH32V006")[1].is_empty());
+        assert_eq!(dma_channels("CH32V20x")[0].last(), Some(&0x4002_0094));
+        assert_eq!(dma_channels("CH32V103")[1].last(), Some(&0x4002_0458));
+        assert_eq!(
+            dma_channels("CH32V307")[1][6..],
+            [
+                0x4002_0480,
+                0x4002_0490,
+                0x4002_04A0,
+                0x4002_04B0,
+                0x4002_04C0
+            ]
+        );
+        assert_eq!(dma_channels("CH32V407")[0].last(), Some(&0x4002_00E0));
+        assert_eq!(dma_channels("CH32H417")[1].last(), Some(&0x4002_0494));
+        assert_eq!(dma_channels("CH32X315")[0].last(), Some(&0x4002_00D0));
+    }
+
+    #[test]
+    fn only_running_channels_of_a_clocked_controller_are_stopped() {
+        let regs = [
+            (0x4002_0008, 0x25A1),
+            (0x4002_001C, 0x25A0),
+            (0x4002_0408, 0x81),
+        ];
+        let mut t = Mmio::new(&regs);
+        t.regs.insert(0x4002_1014, 0x5);
+        stop_dma(&mut t, "CH32V307");
+        assert_eq!(t.writes, [(0x4002_0008, 0x25A0)]);
+        let mut t = Mmio::new(&regs);
+        t.regs.insert(0x4002_1014, 0x4);
+        stop_dma(&mut t, "CH32V307");
+        assert!(t.writes.is_empty());
+        // The CH32H417's clock register is one word further.
+        let mut t = Mmio::new(&regs);
+        t.regs.insert(0x4002_1018, 0x3);
+        stop_dma(&mut t, "CH32H417");
+        assert_eq!(t.writes, [(0x4002_0008, 0x25A0), (0x4002_0408, 0x80)]);
+    }
 }
 
 /// RCC_CFGR0 on the CH32V20x / V30x.
