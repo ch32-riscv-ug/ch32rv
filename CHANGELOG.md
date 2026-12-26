@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.70.0 - 2026-12-26
+
 - (EN) Fix: `arduino monitor` ended when it opened while another tool was using the same OEP probe (`stopped: the probe holds its lock for another session`, after `--lock-timeout`, 10 s), for example another chip being written through it. It now says once who has the probe (`waiting: another session holds the probe (...)`), waits for as long as it takes, and starts when the probe is free; the same with a WCH-Link another ch32rv is using. With the source `auto`, the default, it was worse: the monitor stayed open and silent for good. `auto` now also says why when the probe cannot be reached at all, instead of opening. Reported by [core].
 - (JA) 修正: 同じ OEP の probe をほかの道具が使っている間に `arduino monitor` を開くと、`--lock-timeout`(10 秒)の後に `stopped: the probe holds its lock for another session` と出て終わっていた(同じ probe で別のチップに書いている間など)。だれが使っているかを 1 回だけ出し(`waiting: another session holds the probe (...)`)、空くまで待って、空いたら始めるようにした。別の ch32rv が使っている WCH-Link でも同じ。既定の source の `auto` ではもっと悪く、開いたまま、空いた後も黙ったままだった。`auto` は、probe にまったく届かないときも、開かずに理由を返すようにした。[core] の報告。
 
