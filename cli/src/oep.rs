@@ -1860,6 +1860,7 @@ fn flash_attached(
     }
     // A chip erase comes before the loader, which stretches it again.
     crate::cmd_target::hold_watchdog(&mut t, &family);
+    crate::cmd_target::stop_dma(&mut t, &family);
     let parked = family == "CH32H417" && park_v5f(&mut t);
     if parked && cli.verbose > 0 {
         eprintln!("note: before writing: core 1 (V5F) was running; halted it for the write");
@@ -3061,6 +3062,7 @@ pub(crate) fn gdb(cli: &Cli, args: &crate::args::GdbArgs, a: &OepAddr) -> ExitCo
                 .family
                 .as_deref()
                 .and_then(ch32rv_flash::loader::plan_for_family),
+            family: x.family.clone(),
             no_flash: args.no_flash,
         };
         let map = ch32rv_debug::FlashMap {
@@ -3098,6 +3100,7 @@ const GDB_UNKNOWN_FLASH: u32 = 0x10_0000;
 /// ja: gdb server の reset と code flash の書き込み。probe の reset と、`flash` と同じ RAM loader。
 struct GdbHost {
     plan: Option<ch32rv_flash::loader::LoaderPlan>,
+    family: Option<String>,
     no_flash: bool,
 }
 
@@ -3131,6 +3134,9 @@ impl ch32rv_debug::Host<&mut OepDtm<'_>> for GdbHost {
             .collect();
         dtm.reset(ResetMode::HaltAtReset)
             .map_err(|e| format!("reset-halt: {e}"))?;
+        if let Some(family) = &self.family {
+            crate::cmd_target::stop_dma(&mut **dtm, family);
+        }
         ch32rv_flash::loader::program(&mut **dtm, plan, &segs, &mut |_, _| {})
             .map(|_| ())
             .map_err(|e| e.to_string())

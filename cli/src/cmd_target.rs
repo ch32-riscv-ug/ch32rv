@@ -874,13 +874,16 @@ fn dma_channels(family: &str) -> [Vec<u32>; 2] {
     }
 }
 
-/// en: Stop the DMA channels of a target halted without a reset, before a stub or loader goes to
-/// its RAM: DMA does not stop with the hart, and a circular one writes over the loader (a
+/// en: Stop the DMA channels of a halted target before a stub or loader goes to its RAM - after a
+/// reset too: a CH32V103 goes on with its DMA through an OEP probe's reset-halt (AHBPCENR and
+/// CFGR kept, 2026-12-26), and would write into the next sketch's RAM as well. DMA does not stop
+/// with the hart, and a circular one writes over the loader (a
 /// CH32V203's ADC into 8 KB: "did not read back as written", every time, 2026-12-26). Only EN is
 /// cleared, on the controllers whose clock is on; a USB peripheral's own DMA is another one, so
 /// its host sees nothing. The reset after writing starts the program over; with `--reset none` /
 /// `halt` the channels stay stopped. Best effort.
-/// ja: reset せずに止めた target の DMA を、stub や loader を RAM に置く前に止める。DMA は hart を
+/// ja: 止めた target の DMA を、stub や loader を RAM に置く前に止める。reset の後でも要る(V103 は
+/// OEP の reset-halt の後も DMA が動き続け、次の sketch の RAM も壊しうる)。DMA は hart を
 /// 止めても動き続け、循環のものは loader を上書きする。落とすのは EN だけ。USB の周辺が持つ DMA は
 /// 別なので、ホストからは何も見えない。`--reset none` / `halt` では止まったまま。できるところだけ。
 pub(crate) fn stop_dma<T: ch32rv_dmi::TargetAccess>(t: &mut T, family: &str) {

@@ -1592,6 +1592,7 @@ fn flash_once(cli: &Cli, args: &FlashArgs, addr: Option<crate::oep::OepAddr>) ->
         let family = crate::cmd_target::db_family_of(&mut session);
         let held = keeping_link_buffer(&mut session, |t| {
             crate::cmd_target::hold_watchdog(t, &family);
+            crate::cmd_target::stop_dma(t, &family);
             Ok(())
         });
         if let Err(e) = held {
@@ -1704,7 +1705,9 @@ fn flash_once(cli: &Cli, args: &FlashArgs, addr: Option<crate::oep::OepAddr>) ->
             data: r.backup.clone(),
         }];
         let result = {
+            let family = crate::cmd_target::db_family_of(&mut session);
             let mut t = ch32rv_dmi::DmTarget::new(session.link());
+            crate::cmd_target::stop_dma(&mut t, &family);
             ch32rv_flash::loader::program(&mut t, r.plan, &seg, &mut |_, _| {})
         };
         if let Err(e) = result {
@@ -2149,10 +2152,7 @@ fn flash_via_loader(
     }
     // A chip erase comes before the loader, which stretches it again.
     crate::cmd_target::hold_watchdog(&mut ch32rv_dmi::DmTarget::new(session.link()), &family);
-    if family.eq_ignore_ascii_case("CH32H417") {
-        // Halted without a reset: a running DMA would write over the loader.
-        crate::cmd_target::stop_dma(&mut ch32rv_dmi::DmTarget::new(session.link()), &family);
-    }
+    crate::cmd_target::stop_dma(&mut ch32rv_dmi::DmTarget::new(session.link()), &family);
     let started = std::time::Instant::now();
     if args.erase == EraseMode::Chip {
         // en: A family with no MER (CH32H417): the Link's own chip erase does it whole (0.3 s on
@@ -3299,6 +3299,7 @@ fn fill_code_flash(
     let crate::cmd_target::OnTarget::Oep(x) = t else {
         unreachable!("an OEP connection");
     };
+    crate::cmd_target::stop_dma(&mut x.t, family);
     ch32rv_flash::loader::program(&mut x.t, plan, &segments, &mut |_, _| {})
         .map(|_| ())
         .map_err(|e| {

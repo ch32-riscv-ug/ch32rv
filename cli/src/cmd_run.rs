@@ -209,9 +209,7 @@ pub fn run(cli: &Cli, args: &RunArgs) -> ExitCode {
                 );
             }
             let mut target = ch32rv_dmi::DmTarget::new(session.link());
-            if db_family.eq_ignore_ascii_case("CH32H417") {
-                crate::cmd_target::stop_dma(&mut target, &db_family);
-            }
+            crate::cmd_target::stop_dma(&mut target, &db_family);
             if let Err(e) =
                 ch32rv_flash::loader::program(&mut target, plan, &image.segments, &mut |_, _| {})
             {
