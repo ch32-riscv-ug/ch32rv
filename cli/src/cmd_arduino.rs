@@ -1668,10 +1668,12 @@ fn hid_poll(
     said: &mut bool,
     pending: &mut Vec<u8>,
     input: &Receiver<Vec<u8>>,
+    lost: &mut Vec<(&'static str, String)>,
 ) -> Vec<u8> {
     if let Some(l) = link {
         match l.step(pending) {
             Ok(st) => {
+                lost.extend(l.take_losses(false));
                 if st.idle
                     && let Ok(chunk) = input.recv_timeout(Duration::from_millis(2))
                 {
@@ -1917,6 +1919,8 @@ impl Backend {
             }
             let now = shared.settings();
             source::drain_input(input, &mut pending);
+            // What did not arrive this round.
+            let mut lost = Vec::new();
             let got: Result<Vec<u8>, String> = match self {
                 Backend::Uart { port, applied, .. } => {
                     if now.source != MonitorSource::Uart {
@@ -1941,7 +1945,14 @@ impl Backend {
                     }
                     match port.read(&mut buf) {
                         Ok(n) => Ok(buf[..n].to_vec()),
-                        Err(e) if e.kind() == std::io::ErrorKind::TimedOut => Ok(Vec::new()),
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                std::io::ErrorKind::TimedOut | std::io::ErrorKind::Interrupted
+                            ) =>
+                        {
+                            Ok(Vec::new())
+                        }
                         Err(e) => Err(format!("serial port read failed: {e}")),
                     }
                 }
@@ -1959,6 +1970,7 @@ impl Backend {
                     pending.clear();
                     match auto.poll() {
                         Ok(b) => {
+                            lost.extend(auto.take_losses());
                             if b.is_empty()
                                 && let Ok(chunk) = input.recv_timeout(auto.idle())
                             {
@@ -1973,7 +1985,7 @@ impl Backend {
                     if now.source != MonitorSource::Hid {
                         return Leave::Switch;
                     }
-                    Ok(hid_poll(at, link, said, &mut pending, input))
+                    Ok(hid_poll(at, link, said, &mut pending, input, &mut lost))
                 }
                 Backend::Oep {
                     console,
@@ -2000,6 +2012,7 @@ impl Backend {
                     }
                     match console.poll() {
                         Ok(b) => {
+                            lost.extend(console.take_losses(false));
                             // en: Nothing came: wait a little, but for the IDE's input too, so a
                             // line typed (or a test's command) goes to the probe at once rather
                             // than after the wait (it waited up to 20 ms before).
@@ -2026,6 +2039,11 @@ impl Backend {
                     }
                     match src.poll(session, &mut pending) {
                         Ok(b) => {
+                            lost.extend(
+                                src.take_notices()
+                                    .into_iter()
+                                    .filter(|(code, _)| code.starts_with("output-")),
+                            );
                             if b.is_empty() {
                                 std::thread::sleep(src.idle());
                             }
@@ -2035,6 +2053,18 @@ impl Backend {
                     }
                 }
             };
+            // en: Every loss goes to the log; the window gets only bytes that were lost on the way
+            // (a sketch that prints faster than its console carries discards all the time, and the
+            // broken line shows it). ja: log にはすべて、画面には途中で失った分だけを出す。
+            for (code, msg) in lost {
+                mlog(format_args!("session: {code}: {msg}"));
+                if code == crate::source::OUTPUT_LOST {
+                    let line = crate::auto_console::note(&format!("warning: {msg}"));
+                    if sock.write_all(&line).is_err() {
+                        return Leave::Stop;
+                    }
+                }
+            }
             match got {
                 Ok(b) if b.is_empty() => {}
                 Ok(b) => {

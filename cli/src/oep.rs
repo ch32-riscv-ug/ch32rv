@@ -2171,14 +2171,21 @@ pub(crate) struct ConsoleSession {
     source_name: &'static str,
     /// The last byte handed out was not a line end (a discard there breaks the line).
     mid_line: bool,
+    losses: crate::source::Losses,
 }
 
-/// en: A chunk's bytes with a line end put where the target discarded output mid-line (dmseq's D,
+/// en: A chunk's bytes with a line end put where output is missing mid-line: bytes gone before they
+/// were read (the chunk's gap), and what the target discarded (dmseq's D,
 /// reported as a lost mark with detail target_discard: oep-if-console §2), as the WCH-Link path
 /// does from the frame's D (source.rs).
-/// ja: target が行の途中で出力を捨てた所に改行を入れる(WCH-Link 経由と同じ)。
+/// ja: 行の途中で出力が欠けた所(読む前に消えた分と、target が捨てた分)に改行を入れる
+/// (WCH-Link 経由と同じ)。
 fn with_breaks(c: ch32rv_oep::stream::Chunk, mid_line: &mut bool) -> Vec<u8> {
     let mut out = Vec::with_capacity(c.data.len() + c.breaks.len());
+    if c.gap > 0 && *mid_line {
+        out.push(b'\n');
+        *mid_line = false;
+    }
     let mut at = c.breaks.iter().peekable();
     for (i, &b) in c.data.iter().enumerate() {
         while at.next_if(|&&x| x <= i).is_some() {
@@ -2191,6 +2198,20 @@ fn with_breaks(c: ch32rv_oep::stream::Chunk, mid_line: &mut bool) -> Vec<u8> {
         *mid_line = b != b'\n';
     }
     out
+}
+
+/// What a chunk says did not arrive.
+fn count_losses(c: &ch32rv_oep::stream::Chunk, losses: &mut crate::source::Losses) {
+    losses.lost(c.gap);
+    for &at in &c.breaks {
+        if at > 0 {
+            losses.heard();
+        }
+        losses.discarded();
+    }
+    if !c.data.is_empty() {
+        losses.heard();
+    }
 }
 
 /// How long a console reads nothing before the monitor checks that its stream is still open.
@@ -2526,7 +2547,13 @@ impl ConsoleSession {
             max_speed_hz,
             source_name,
             mid_line: false,
+            losses: Default::default(),
         })
+    }
+
+    /// What of the target's output did not arrive ([`crate::source::Losses::take`]).
+    pub(crate) fn take_losses(&mut self, last: bool) -> Vec<(&'static str, String)> {
+        self.losses.take(last)
     }
 
     /// What arrived since the last poll (RTT: one exchange, which also hands over pending input).
@@ -2543,9 +2570,11 @@ impl ConsoleSession {
                         self.relink()?;
                         return Ok(Vec::new());
                     }
-                    r => r
-                        .map(|c| with_breaks(c, &mut self.mid_line))
-                        .map_err(|e| e.to_string())?,
+                    r => {
+                        let c = r.map_err(|e| e.to_string())?;
+                        count_losses(&c, &mut self.losses);
+                        with_breaks(c, &mut self.mid_line)
+                    }
                 };
                 if !data.is_empty() {
                     self.quiet_since = Instant::now();
@@ -2624,6 +2653,9 @@ impl ConsoleSession {
             .map_err(|e| e.to_string())?;
         self.attached = Some((place.wire, at.connection));
         eprintln!("monitor: the target's debug line was lost; attached again");
+        crate::cmd_arduino::mlog(format_args!(
+            "the target's debug line was lost; attached again"
+        ));
         Ok(())
     }
 
@@ -4068,6 +4100,31 @@ mod tests {
     }
 
     #[test]
+    fn a_chunk_tells_what_did_not_arrive() {
+        let chunk = |gap, data: &[u8], breaks: Vec<usize>| ch32rv_oep::stream::Chunk {
+            data: data.to_vec(),
+            gap,
+            breaks,
+            ..Default::default()
+        };
+        let told = |l: &mut crate::source::Losses| {
+            let n = l.take(true);
+            n.iter().map(|x| x.0).collect::<Vec<_>>()
+        };
+        let mut l = crate::source::Losses::default();
+        // Before the first byte read: nobody was there to take it.
+        super::count_losses(&chunk(0, b"abc", vec![0]), &mut l);
+        assert!(told(&mut l).is_empty());
+        super::count_losses(&chunk(0, b"def", vec![0]), &mut l);
+        assert_eq!(told(&mut l), ["output-discarded"]);
+        super::count_losses(&chunk(5, b"", vec![]), &mut l);
+        assert_eq!(told(&mut l), ["output-lost"]);
+        let mut l = crate::source::Losses::default();
+        super::count_losses(&chunk(0, b"abc", vec![2]), &mut l);
+        assert_eq!(told(&mut l), ["output-discarded"]);
+    }
+
+    #[test]
     fn a_discard_mid_line_breaks_the_line() {
         let chunk = |data: &[u8], breaks: Vec<usize>| ch32rv_oep::stream::Chunk {
             data: data.to_vec(),
@@ -4087,5 +4144,10 @@ mod tests {
             b"\ng\nh"
         );
         assert!(mid);
+        // Bytes gone before this chunk: the open line ends there too, once.
+        let mut gone = chunk(b"i\n", vec![0]);
+        gone.gap = 9;
+        assert_eq!(super::with_breaks(gone.clone(), &mut mid), b"\ni\n");
+        assert_eq!(super::with_breaks(gone, &mut mid), b"i\n");
     }
 }

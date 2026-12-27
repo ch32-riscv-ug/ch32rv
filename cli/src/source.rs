@@ -181,6 +181,78 @@ pub(crate) struct SdiStream {
 /// 「何も出ない」に答えられる短さ。
 const DMSEQ_NO_CONSOLE_AFTER: Duration = Duration::from_secs(3);
 
+/// en: The target's output that never reached the reader, for the notices of every monitor: bytes
+/// that left the probe's buffer before they were read (their number is known), and places where the
+/// target itself discarded (it is not). Without them a missing answer in a console's record looks
+/// the same whether the target was silent or its answer was lost ([core] 2026-12-27). At most one
+/// round a [`LOSS_EVERY`], so a console that loses all the time does not flood.
+/// ja: 読み手に届かなかった target の出力。読む前に probe の buffer から消えた分(数が分かる)と、target が
+/// 自分で捨てた所(数は分からない)。これが無いと、返事の無い記録が、target が黙っていたのか、返事が失われた
+/// のか区別できない。失い続ける console で溢れないよう、伝えるのは LOSS_EVERY に 1 回まで。
+#[derive(Default)]
+pub(crate) struct Losses {
+    bytes: u64,
+    discards: u32,
+    /// Output has come: a discard before the first of it was before anyone read, and is no news.
+    heard: bool,
+    said: Option<Instant>,
+}
+
+/// The least time between two rounds of loss notices.
+const LOSS_EVERY: Duration = Duration::from_secs(1);
+
+/// The notice's code for bytes gone before they were read.
+pub(crate) const OUTPUT_LOST: &str = "output-lost";
+/// The notice's code for output the target discarded.
+pub(crate) const OUTPUT_DISCARDED: &str = "output-discarded";
+
+impl Losses {
+    /// Output came.
+    pub(crate) fn heard(&mut self) {
+        self.heard = true;
+    }
+
+    /// `n` bytes were gone before they were read.
+    pub(crate) fn lost(&mut self, n: u64) {
+        self.bytes = self.bytes.saturating_add(n);
+    }
+
+    /// The target discarded output right before what comes next.
+    pub(crate) fn discarded(&mut self) {
+        if self.heard {
+            self.discards = self.discards.saturating_add(1);
+        }
+    }
+
+    /// What to say now; `last` when nothing is read after this (nothing is held back then).
+    pub(crate) fn take(&mut self, last: bool) -> Vec<(&'static str, String)> {
+        let mut out = Vec::new();
+        if (self.bytes, self.discards) == (0, 0)
+            || (!last && self.said.is_some_and(|t| t.elapsed() < LOSS_EVERY))
+        {
+            return out;
+        }
+        self.said = Some(Instant::now());
+        let (bytes, discards) = (
+            std::mem::take(&mut self.bytes),
+            std::mem::take(&mut self.discards),
+        );
+        if bytes > 0 {
+            out.push((
+                OUTPUT_LOST,
+                format!("{bytes} byte(s) of the target's output were lost: read too late, after the probe's buffer had filled"),
+            ));
+        }
+        if discards > 0 {
+            out.push((
+                OUTPUT_DISCARDED,
+                format!("the target discarded some of its output in {discards} place(s): nobody took it in time"),
+            ));
+        }
+        out
+    }
+}
+
 /// One `dmseq` session: the framing state plus what the stream should tell the user about it.
 pub(crate) struct DmseqStream {
     session: DmSeq,
@@ -189,6 +261,9 @@ pub(crate) struct DmseqStream {
     notices: Vec<(&'static str, String)>,
     /// The last byte handed out did not end a line.
     mid_line: bool,
+    losses: Losses,
+    /// Where in the bytes last handed out the target had discarded output (before that byte).
+    discard_at: Option<usize>,
 }
 
 pub(crate) enum OpenError {
@@ -522,6 +597,8 @@ impl DmiSource {
                     no_console_reported: false,
                     mid_line: false,
                     notices: Vec::new(),
+                    losses: Losses::default(),
+                    discard_at: None,
                 })))
             }
             MonitorSource::Sdi => {
@@ -563,9 +640,22 @@ impl DmiSource {
     /// ja: 前回以降に source が利用者へ伝えたいこと(dmseq の TO / console 不在)。取り出したら消える。
     pub(crate) fn take_notices(&mut self) -> Vec<(&'static str, String)> {
         match self {
-            DmiSource::Dmseq(st) => std::mem::take(&mut st.notices),
+            DmiSource::Dmseq(st) => {
+                let mut n = std::mem::take(&mut st.notices);
+                n.append(&mut st.losses.take(false));
+                n
+            }
             DmiSource::Sdi(st) => std::mem::take(&mut st.notices),
             DmiSource::Dmdata | DmiSource::Rtt(_) => Vec::new(),
+        }
+    }
+
+    /// en: Where in the bytes of the last poll the target had discarded output (the offset of the
+    /// first byte after it), for the broker's marks. ja: 直前の poll の中で、target が捨てた位置。
+    pub(crate) fn take_discard(&mut self) -> Option<usize> {
+        match self {
+            DmiSource::Dmseq(st) => st.discard_at.take(),
+            _ => None,
         }
     }
 
@@ -628,10 +718,15 @@ impl DmiSource {
                 // a line left open, so that line ends here (the piece before is kept, cut).
                 // ja: このフレームの前に target が捨てた: 開いた行の続きではないので、そこで改行する。
                 let mut out = r.received;
-                if r.discontinuity && st.mid_line {
-                    out.insert(0, b'\n');
+                if r.discontinuity {
+                    st.losses.discarded();
+                    if st.mid_line {
+                        out.insert(0, b'\n');
+                    }
+                    st.discard_at = Some(usize::from(st.mid_line));
                 }
                 if let Some(&last) = out.last() {
+                    st.losses.heard();
                     st.mid_line = last != b'\n';
                 }
                 if !st.session.synced()
@@ -742,9 +837,7 @@ fn rtt_exchange(
 
 /// Hand the source's notices to the sink. Called from every streaming loop (`monitor` / `run`).
 pub(crate) fn report_notices(src: &mut DmiSource, sink: &mut Sink) {
-    for (code, msg) in src.take_notices() {
-        sink.warn(code, &msg);
-    }
+    sink.warn_all(src.take_notices());
 }
 
 /// Exit code class for a DMI failure while streaming (docs/cli.ja.md §3.6: 40 either way, the
@@ -819,6 +912,12 @@ impl Sink {
                     let _ = writeln!(err, "{line}");
                 }
             }
+        }
+    }
+
+    pub(crate) fn warn_all(&mut self, notices: Vec<(&'static str, String)>) {
+        for (code, msg) in notices {
+            self.warn(code, &msg);
         }
     }
 
@@ -928,6 +1027,9 @@ pub(crate) fn stream(
         if let Some(dl) = deadline
             && Instant::now() >= dl
         {
+            if let DmiSource::Dmseq(st) = src {
+                sink.warn_all(st.losses.take(true));
+            }
             return Ok(());
         }
         drain_input(input, &mut pending);
@@ -992,6 +1094,28 @@ mod tests {
         put(&mut ram, 0x130 + 4, RTT_RAM_BASE + 0x300);
         put(&mut ram, 0x130 + 8, 16);
         ram
+    }
+
+    /// en: Losses are told once a second at most, all of them by the end; a discard before the
+    /// first output is not one. ja: 失った分は 1 秒に 1 回まで、最後には全部伝える。
+    #[test]
+    fn losses_are_told_together_and_none_is_left_out() {
+        let mut l = Losses::default();
+        l.discarded();
+        assert!(l.take(true).is_empty());
+        l.heard();
+        l.discarded();
+        l.lost(1200);
+        let said = l.take(false);
+        assert_eq!(said.len(), 2);
+        assert_eq!(said[0].0, OUTPUT_LOST);
+        assert!(said[0].1.starts_with("1200 byte(s)"));
+        assert_eq!(said[1].0, OUTPUT_DISCARDED);
+        l.lost(3);
+        l.lost(4);
+        assert!(l.take(false).is_empty());
+        assert!(l.take(true)[0].1.starts_with("7 byte(s)"));
+        assert!(l.take(true).is_empty());
     }
 
     #[test]

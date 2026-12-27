@@ -14,6 +14,12 @@
 - (EN) Fix: reading or writing an address with no memory behind it (a watch or a memory view in an IDE) ended the GDB session with `Target threw a fatal error`. GDB is now told that the address cannot be accessed, and the session goes on. Reported by [core].
 - (JA) 修正: メモリの無い番地を読み書きすると(IDE のウォッチやメモリの表示など)、GDB の session が `Target threw a fatal error` で終わっていた。その番地に届かないことを GDB に伝え、session は続けるようにした。[core] の報告。
 
+- (EN) `monitor` and `arduino monitor` tell when some of the target's output did not arrive, so that a missing answer can be told from a silent target: `output-lost` with the number of bytes that left the probe's buffer before they were read, and `output-discarded` where the target itself dropped output nobody took (dmseq, the HID serial). `monitor` prints them as warnings on stderr; `arduino monitor` writes both to the `CH32RV_MONITOR_LOG` file and shows `output-lost` in the window, on a line of its own. The line that was cut now ends there instead of running into a later one. Nothing changes while nothing is lost. Requested by [core].
+- (JA) `monitor` と `arduino monitor` が、target の出力の一部が届かなかったことを伝えるようにした。返事が失われたのか、target が黙っていたのかを区別できる。`output-lost` は読む前に probe の buffer から消えた byte 数、`output-discarded` は誰も受け取らず target が自分で捨てた所(dmseq と HID シリアル)。`monitor` は stderr の warning で出す。`arduino monitor` は両方を `CH32RV_MONITOR_LOG` のファイルに書き、画面には `output-lost` だけを独立した行で出す。途中で切れた行は、後の行とつながらず、そこで終わるようにした。何も失わなければ今までと同じ。[core] の要望。
+
+- (EN) Fix: a monitor that was stopped for a moment and went on (Ctrl-Z, then `fg`) could end with `Interrupted system call`, or, after 15 s or more, with `no answer from the probe within 15s` although the answer was there. It now goes on reading.
+- (JA) 修正: 一時停止して再開した monitor(Ctrl-Z の後に `fg`)が、`Interrupted system call` で終わることがあった。15 秒以上止まっていると、答えが届いているのに `no answer from the probe within 15s` で終わっていた。続きから読むようにした。
+
 ## 0.70.0 - 2026-12-26
 
 - (EN) Fix: `arduino monitor` ended when it opened while another tool was using the same OEP probe (`stopped: the probe holds its lock for another session`, after `--lock-timeout`, 10 s), for example another chip being written through it. It now says once who has the probe (`waiting: another session holds the probe (...)`), waits for as long as it takes, and starts when the probe is free; the same with a WCH-Link another ch32rv is using. With the source `auto`, the default, it was worse: the monitor stayed open and silent for good. `auto` now also says why when the probe cannot be reached at all, instead of opening. Reported by [core].

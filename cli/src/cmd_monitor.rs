@@ -191,10 +191,14 @@ fn run_auto(cli: &Cli, args: &MonitorArgs, addr: Option<crate::oep::OepAddr>) ->
         pending.clear();
         match auto.poll() {
             Ok(out) if out.is_empty() => std::thread::sleep(auto.idle()),
-            Ok(out) => sink.write(&out),
+            Ok(out) => {
+                sink.warn_all(auto.take_losses());
+                sink.write(&out);
+            }
             Err(e) => break Err(e),
         }
     };
+    sink.warn_all(auto.take_losses());
     sink.finish();
     match result {
         Ok(()) => finish_ok(cli, CMD, "auto", warnings),
@@ -341,7 +345,11 @@ fn stream_port(
         match std::io::Read::read(&mut sp, &mut buf) {
             Ok(0) => {}
             Ok(n) => sink.write(&buf[..n]),
-            Err(ref e) if e.kind() == std::io::ErrorKind::TimedOut => {}
+            Err(ref e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::Interrupted
+                ) => {}
             Err(e) => {
                 sink.finish();
                 return fail(
@@ -571,6 +579,7 @@ fn run_oep(cli: &Cli, args: &MonitorArgs, a: &crate::oep::OepAddr) -> ExitCode {
     let deadline = run_duration(cli).map(|d| Instant::now() + d);
     loop {
         if deadline.is_some_and(|d| Instant::now() >= d) {
+            sink.warn_all(c.take_losses(true));
             sink.finish();
             return finish_ok(cli, CMD, source_name, Vec::new());
         }
@@ -589,14 +598,19 @@ fn run_oep(cli: &Cli, args: &MonitorArgs, a: &crate::oep::OepAddr) -> ExitCode {
         match c.poll() {
             // Wait a little for output, but wake at once for input (as `arduino monitor` does).
             Ok(b) if b.is_empty() => {
+                sink.warn_all(c.take_losses(false));
                 // RTT halts the hart per poll, so it goes at RTT's pace (as on a WCH-Link).
                 let idle = Duration::from_millis(if c.is_rtt() { 50 } else { 5 });
                 if let Ok(chunk) = input.recv_timeout(idle) {
                     pending.extend_from_slice(&chunk);
                 }
             }
-            Ok(b) => sink.write(&b),
+            Ok(b) => {
+                sink.warn_all(c.take_losses(false));
+                sink.write(&b);
+            }
             Err(m) => {
+                sink.warn_all(c.take_losses(true));
                 sink.finish();
                 return fail(cli, CMD, ErrorKind::TransferFailed, m, None);
             }

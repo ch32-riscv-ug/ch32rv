@@ -451,6 +451,7 @@ pub(crate) struct Link {
     port: Port,
     host: Host,
     mid_line: bool,
+    losses: source::Losses,
     last_ok: Instant,
     /// Polls since the last valid frame.
     misses: u32,
@@ -481,6 +482,7 @@ impl Link {
             port,
             host: Host::default(),
             mid_line: false,
+            losses: Default::default(),
             last_ok: Instant::now(),
             misses: 0,
             trace: std::env::var_os("CH32RV_HID_TRACE").is_some(),
@@ -559,10 +561,14 @@ impl Link {
                     self.last_ok = Instant::now();
                     self.misses = 0;
                     let t = self.host.take(&f);
-                    if t.discarded && self.mid_line {
-                        data.push(b'\n');
+                    if t.discarded {
+                        self.losses.discarded();
+                        if self.mid_line {
+                            data.push(b'\n');
+                        }
                     }
                     if let Some(&last) = t.data.last() {
+                        self.losses.heard();
                         self.mid_line = last != b'\n';
                     }
                     data.extend_from_slice(&t.data);
@@ -583,6 +589,11 @@ impl Link {
             && self.host.pending.is_empty()
             && self.host.requeue.is_empty();
         Ok(Step { data, idle })
+    }
+
+    /// What of the device's output did not arrive ([`source::Losses::take`]).
+    pub(crate) fn take_losses(&mut self, last: bool) -> Vec<(&'static str, String)> {
+        self.losses.take(last)
     }
 
     fn note(&mut self, took: Duration, set: bool) {
@@ -652,6 +663,7 @@ pub(crate) fn run(cli: &Cli, which: Which, deadline: Option<Instant>) -> ExitCod
         source::drain_input(&input, &mut out);
         match link.step(&mut out) {
             Ok(st) => {
+                sink.warn_all(link.take_losses(false));
                 sink.write(&st.data);
                 if st.idle {
                     std::thread::sleep(Duration::from_millis(2));
@@ -663,6 +675,7 @@ pub(crate) fn run(cli: &Cli, which: Which, deadline: Option<Instant>) -> ExitCod
             }
         }
     }
+    sink.warn_all(link.take_losses(true));
     sink.finish();
     if std::env::var_os("CH32RV_HID_STATS").is_some() {
         eprintln!("{}", link.stats());

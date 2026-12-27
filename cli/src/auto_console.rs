@@ -253,6 +253,8 @@ fn find_console(addr: &crate::oep::OepAddr, chip: Option<&str>, speed: Option<u3
 
 pub(crate) struct Auto {
     kind: Kind,
+    /// What did not arrive, not yet taken by the monitor ([`Auto::take_losses`]).
+    losses: Vec<(&'static str, String)>,
     uart: Option<Box<dyn SerialPort>>,
     /// The path the sketch's output last came from (None: nothing yet).
     last: Option<Path>,
@@ -328,7 +330,7 @@ impl Lines {
     }
 }
 
-fn note(text: &str) -> Vec<u8> {
+pub(crate) fn note(text: &str) -> Vec<u8> {
     format!("\r\n[ch32rv monitor] {text}\r\n").into_bytes()
 }
 
@@ -486,6 +488,7 @@ impl Auto {
     fn new(kind: Kind, uart: Option<Box<dyn SerialPort>>) -> Self {
         Auto {
             kind,
+            losses: Vec::new(),
             uart,
             last: None,
             q_uart: Vec::new(),
@@ -587,6 +590,11 @@ impl Auto {
         Ok(())
     }
 
+    /// What of the target's output did not arrive, on any path ([`crate::source::Losses`]).
+    pub(crate) fn take_losses(&mut self) -> Vec<(&'static str, String)> {
+        std::mem::take(&mut self.losses)
+    }
+
     /// en: One round over every path: send what is queued, read what came. The bytes returned are
     /// the target's output, merged, and the status lines.
     /// ja: 全経路を 1 周: 溜まった入力を送り、来たものを読む。返すのは target の出力と状態の行。
@@ -612,7 +620,11 @@ impl Auto {
                     self.last = Some(Path::Uart);
                 }
                 Ok(_) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {}
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::TimedOut | std::io::ErrorKind::Interrupted
+                    ) => {}
                 Err(e) => return Err(format!("serial port read failed: {e}")),
             }
         }
@@ -671,6 +683,7 @@ impl Auto {
         if !self.has_uart() && !self.q_uart.is_empty() && self.last == Some(Path::Mail) {
             self.q_mail.append(&mut self.q_uart);
         }
+        self.losses.extend(got.losses);
         for (code, msg) in got.notices {
             self.notes.extend(note(&format!("{code}: {msg}")));
         }
@@ -716,6 +729,8 @@ impl Auto {
 /// What one round over the debug paths brought.
 #[derive(Default)]
 struct Got {
+    /// What of the target's output did not arrive.
+    losses: Vec<(&'static str, String)>,
     uart: Vec<u8>,
     mail: Vec<u8>,
     mail_is_sdi: bool,
@@ -960,7 +975,14 @@ impl Wch {
                     .map_err(|e| format!("{} failed: {e}", m.name()))?;
                 got.mail_is_sdi = is_sdi;
                 // A framing that turns out not to be this sketch's: look again.
-                if m.take_notices()
+                let notices = m.take_notices();
+                got.losses.extend(
+                    notices
+                        .iter()
+                        .filter(|(c, _)| c.starts_with("output-"))
+                        .cloned(),
+                );
+                if notices
                     .iter()
                     .any(|(code, _)| code.ends_with("-no-console"))
                 {
@@ -984,6 +1006,7 @@ impl Oep {
                 q_uart.drain(..n.min(q_uart.len()));
             }
             got.uart = f.poll()?;
+            got.losses.extend(f.take_losses(false));
         }
         if let Some(f) = &self.finding {
             match f.rx.try_recv() {
@@ -1021,6 +1044,7 @@ impl Oep {
                 q_mail.drain(..n.min(q_mail.len()));
             }
             got.mail = m.poll()?;
+            got.losses.extend(m.take_losses(false));
             got.mail_is_sdi = is_sdi;
             if !got.mail.is_empty() {
                 self.heard = Instant::now();

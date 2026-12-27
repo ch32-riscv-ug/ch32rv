@@ -89,6 +89,7 @@ pub(crate) fn declared_ops(func: u16) -> Option<&'static [u8]> {
         FN_CONSOLE => &[
             console::op::OPEN,
             console::op::READ,
+            console::op::MARKS,
             console::op::WRITE,
             console::op::CLOSE,
             console::op::STREAMS,
@@ -128,6 +129,46 @@ struct Console {
     base: u64,
     /// Host input waiting to reach the target.
     input: Vec<u8>,
+    marks: Discards,
+}
+
+/// en: The marks a console keeps (oep-if-common §1.3): only where the target discarded output
+/// (dmseq's D), so a client can tell its user that output is missing.
+/// ja: console の持つ印。target が出力を捨てた所だけ(client が欠けたことを利用者に伝えられるように)。
+#[derive(Default)]
+struct Discards {
+    /// (serial, position of the first byte after the discard), oldest first.
+    kept: VecDeque<(u32, u64)>,
+    next: u32,
+}
+
+impl Discards {
+    /// How many are kept, and how many one answer carries.
+    const KEEP: usize = 256;
+    const PER_ANSWER: usize = 32;
+
+    fn add(&mut self, position: u64) {
+        self.kept.push_back((self.next, position));
+        self.next = self.next.wrapping_add(1);
+        if self.kept.len() > Self::KEEP {
+            self.kept.pop_front();
+        }
+    }
+
+    /// more(u8) count(u8) count x mark(22): those from serial `from` on.
+    fn answer(&self, from: u32) -> Vec<u8> {
+        let mut rest = self.kept.iter().filter(|(serial, _)| *serial >= from);
+        let some: Vec<_> = rest.by_ref().take(Self::PER_ANSWER).collect();
+        let mut out = vec![u8::from(rest.next().is_some()), some.len() as u8];
+        for (serial, position) in some {
+            out.extend_from_slice(&serial.to_le_bytes());
+            out.extend_from_slice(&position.to_le_bytes());
+            out.push(registry::common::enum_::mark_kind::LOST);
+            out.extend_from_slice(&0u64.to_le_bytes()); // no clock behind a WCH-Link
+            out.push(console::enums::mark_detail_lost::TARGET_DISCARD);
+        }
+        out
+    }
 }
 
 pub(crate) struct WchUpstream {
@@ -911,6 +952,7 @@ impl WchUpstream {
                         buf: VecDeque::new(),
                         base: 0,
                         input: Vec::new(),
+                        marks: Discards::default(),
                     },
                 );
                 ok(id.to_le_bytes().to_vec())
@@ -927,8 +969,8 @@ impl WchUpstream {
                     return rejected(reject_reasons::MALFORMED);
                 };
                 use registry::common::enum_::read_from as f;
-                // No marks are offered: from 3 (last mark) is unsupported, like any other.
-                if from != f::POSITION && from != f::OLDEST && from != f::NOW {
+                let known = [f::POSITION, f::OLDEST, f::NOW, f::LAST_MARK];
+                if !known.contains(&from) {
                     return rejected_unsupported_fixed();
                 }
                 let Some(x) = self.consoles.get(&id) else {
@@ -938,6 +980,13 @@ impl WchUpstream {
                 let want = match from {
                     f::POSITION => arg,
                     f::OLDEST => x.base,
+                    // The last mark of this kind (0: any), "now" when there is none.
+                    f::LAST_MARK
+                        if arg == 0
+                            || arg == u64::from(registry::common::enum_::mark_kind::LOST) =>
+                    {
+                        x.marks.kept.back().map_or(end, |m| m.1)
+                    }
                     _ => end,
                 };
                 let start = want.clamp(x.base, end);
@@ -950,6 +999,16 @@ impl WchUpstream {
                 out.extend_from_slice(&(n as u16).to_le_bytes());
                 out.extend(x.buf.iter().skip(skip).take(n));
                 ok(out)
+            }
+            // stream(u32) from_serial(u32) (oep-if-common §1.3).
+            o if o == console::op::MARKS => {
+                let (Some(id), Some(from)) = (le32(p, 0), le32(p, 4)) else {
+                    return rejected(reject_reasons::MALFORMED);
+                };
+                match self.consoles.get(&id) {
+                    Some(x) => ok(x.marks.answer(from)),
+                    None => rejected(reject_reasons::NO_RESOURCE),
+                }
             }
             // stream(u32) count(u16) data (oep-if-common §1.4).
             o if o == console::op::WRITE => {
@@ -1021,6 +1080,9 @@ impl WchUpstream {
         let mut next = Duration::from_millis(250);
         for x in self.consoles.values_mut() {
             if let Ok(bytes) = x.src.poll(s, &mut x.input) {
+                if let Some(at) = x.src.take_discard() {
+                    x.marks.add(x.base + (x.buf.len() + at) as u64);
+                }
                 x.buf.extend(bytes);
                 while x.buf.len() > CONSOLE_KEEP {
                     x.buf.pop_front();
@@ -1208,4 +1270,33 @@ pub(crate) fn wch_unit_id(id: &str) -> String {
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
         .take(32)
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    /// The marks come page by page from the serial asked for, the oldest dropped first.
+    #[test]
+    fn a_consoles_discards_are_answered_as_marks() {
+        let mut d = Discards::default();
+        assert_eq!(d.answer(0), [0, 0]);
+        d.add(0x1_0000_0005);
+        let a = d.answer(0);
+        assert_eq!(a[..2], [0, 1]);
+        assert_eq!(a.len(), 2 + 22);
+        assert_eq!(a[2..6], 0u32.to_le_bytes());
+        assert_eq!(a[6..14], 0x1_0000_0005u64.to_le_bytes());
+        assert_eq!((a[14], a[23]), (1, 0x40));
+        assert_eq!(d.answer(1), [0, 0]);
+        for i in 0..300 {
+            d.add(i);
+        }
+        assert_eq!(d.kept.len(), Discards::KEEP);
+        let a = d.answer(0);
+        assert_eq!(a[..2], [1, 32]);
+        assert_eq!(a[2..6], 45u32.to_le_bytes());
+        assert_eq!(d.answer(290)[..2], [0, 11]);
+    }
 }

@@ -21,6 +21,8 @@ use crate::registry::{self, constants, core, timing};
 /// A byte stream to a probe. `read` returns 0 bytes when nothing arrived within `timeout`.
 pub trait ByteStream: Send {
     fn write_all(&mut self, data: &[u8]) -> io::Result<()>;
+    /// What came within `timeout`: 0 for nothing yet, a read a signal broke off (the process was
+    /// stopped and goes on) included.
     fn read_timeout(&mut self, buf: &mut [u8], timeout: Duration) -> io::Result<usize>;
     /// The host side's line speed (a serial port; others have none).
     fn set_baud(&mut self, _baud: u32) -> io::Result<()> {
@@ -49,7 +51,9 @@ impl ByteStream for TcpStream {
             Err(e)
                 if matches!(
                     e.kind(),
-                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                        | io::ErrorKind::Interrupted
                 ) =>
             {
                 Ok(0)
@@ -701,6 +705,12 @@ impl Link {
 
     fn wait_result(&mut self, corr: u16, wait: Duration) -> Result<Reply, LinkError> {
         let deadline = Instant::now() + wait;
+        // en: Past the deadline, what has already arrived is still read (LATE_READ at most): a
+        // process that was stopped, or got no CPU, for that long finds its answer waiting.
+        // ja: 期限を過ぎても、届いている分は読む。止められていた(CPU をもらえなかった)process の
+        // 答えは、もう届いている。
+        const LATE_READ: Duration = Duration::from_millis(500);
+        let mut late: Option<Instant> = None;
         let broken_at_start = self.cobs.dropped;
         loop {
             if self.resend_on_broken
@@ -746,19 +756,20 @@ impl Link {
                 }
             }
             let now = Instant::now();
-            if now >= deadline {
+            let left = deadline.saturating_duration_since(now);
+            let got = self.fill(left.clamp(Duration::from_millis(1), Duration::from_millis(20)))?;
+            if left.is_zero() && (!got || late.get_or_insert(now).elapsed() >= LATE_READ) {
                 return Err(LinkError::Timeout(self.timeout));
             }
-            self.fill((deadline - now).min(Duration::from_millis(20)))?;
         }
     }
 
-    /// Read once and deframe into the inbox.
-    fn fill(&mut self, wait: Duration) -> Result<(), LinkError> {
+    /// Read once and deframe into the inbox; whether anything came.
+    fn fill(&mut self, wait: Duration) -> Result<bool, LinkError> {
         let mut buf = [0u8; 4096];
         let n = self.stream.read_timeout(&mut buf, wait)?;
         if n == 0 {
-            return Ok(());
+            return Ok(false);
         }
         match self.framing {
             Framing::Cobs => {
@@ -775,7 +786,7 @@ impl Link {
                 }
             },
         }
-        Ok(())
+        Ok(true)
     }
 
     /// The serial port's speed at the probe's boot, when this link is a serial port.
@@ -997,7 +1008,14 @@ impl ByteStream for SerialStream {
             .map_err(io::Error::other)?;
         match Read::read(&mut self.0, buf) {
             Ok(n) => Ok(n),
-            Err(e) if e.kind() == io::ErrorKind::TimedOut => Ok(0),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::TimedOut | io::ErrorKind::Interrupted
+                ) =>
+            {
+                Ok(0)
+            }
             Err(e) => Err(e),
         }
     }
@@ -1277,5 +1295,27 @@ mod tests {
         // max_op_ms (1) + the argument's 1000 + host_wait_add_ms.
         let floor = Duration::from_millis(1 + 1000 + u64::from(timing::HOST_WAIT_ADD_MS));
         assert!(t.elapsed() >= floor, "{:?}", t.elapsed());
+    }
+
+    /// The time ran out while this process was stopped, and the answer had come meanwhile.
+    #[test]
+    fn an_answer_already_there_is_taken_after_the_deadline() {
+        let mut l = link(0);
+        let req = Request {
+            corr: 9,
+            func: 2,
+            op: 5,
+            session: Some(7),
+            payload: Vec::new(),
+        };
+        l.stream.write_all(&serial_frame(&req.encode())).unwrap();
+        assert!(l.wait_result(9, Duration::ZERO).unwrap().succeeded());
+        // Nothing there: over at once.
+        let t = std::time::Instant::now();
+        assert!(matches!(
+            l.wait_result(10, Duration::ZERO),
+            Err(LinkError::Timeout(_))
+        ));
+        assert!(t.elapsed() < Duration::from_millis(300));
     }
 }
