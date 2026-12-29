@@ -992,7 +992,12 @@ impl Link {
 }
 
 /// A serial port as an OEP transport (COBS framing).
-struct SerialStream(Box<dyn serialport::SerialPort>);
+struct SerialStream {
+    port: Box<dyn serialport::SerialPort>,
+    /// en: It takes no speed: a pseudo terminal on macOS (the virtual bench's port), which refuses
+    /// one. ja: 速度を設定できない port(macOS の疑似端末。仮想ベンチの port)。
+    no_speed: bool,
+}
 
 impl ByteStream for SerialStream {
     fn write_all(&mut self, data: &[u8]) -> io::Result<()> {
@@ -1000,22 +1005,25 @@ impl ByteStream for SerialStream {
         // flush invokes tcdrain on Unix, which can wait forever for a stalled
         // USB device despite the port timeout. Let the protocol's reply wait
         // detect an unresponsive probe instead of waiting for driver drain.
-        Write::write_all(&mut self.0, data)
+        Write::write_all(&mut self.port, data)
     }
 
     fn set_baud(&mut self, baud: u32) -> io::Result<()> {
-        self.0.set_baud_rate(baud).map_err(io::Error::other)
+        if self.no_speed {
+            return Ok(());
+        }
+        self.port.set_baud_rate(baud).map_err(io::Error::other)
     }
 
     fn clear_input(&mut self) {
-        let _ = self.0.clear(serialport::ClearBuffer::Input);
+        let _ = self.port.clear(serialport::ClearBuffer::Input);
     }
 
     fn read_timeout(&mut self, buf: &mut [u8], timeout: Duration) -> io::Result<usize> {
-        self.0
+        self.port
             .set_timeout(timeout.max(Duration::from_millis(1)))
             .map_err(io::Error::other)?;
-        match Read::read(&mut self.0, buf) {
+        match Read::read(&mut self.port, buf) {
             Ok(n) => Ok(n),
             Err(e)
                 if matches!(
@@ -1037,10 +1045,8 @@ impl ByteStream for SerialStream {
 /// ja: probe の serial port を COBS の link として開く。115200、排他、DTR / RTS は立てる(classic
 /// ESP32 の bridge を再起動させない)。modem 線の無い port(pty)でも失敗にしない。
 pub fn open_serial(path: &str) -> Result<Link, LinkError> {
-    // en: macOS refuses a speed on a pseudo terminal (the virtual bench's port); 0 sets none.
-    // ja: macOS は疑似端末(仮想ベンチの port)への速度の設定を断る。0 なら設定しない。
-    let pty = cfg!(target_os = "macos") && path.starts_with("/dev/ttys");
-    let mut port = serialport::new(path, if pty { 0 } else { 115_200 })
+    let no_speed = cfg!(target_os = "macos") && path.starts_with("/dev/ttys");
+    let mut port = serialport::new(path, if no_speed { 0 } else { 115_200 })
         .timeout(Duration::from_millis(20))
         .open()
         .map_err(|e| {
@@ -1054,7 +1060,7 @@ pub fn open_serial(path: &str) -> Result<Link, LinkError> {
         })?;
     let _ = port.write_data_terminal_ready(true);
     let _ = port.write_request_to_send(true);
-    let mut link = Link::new(Box::new(SerialStream(port)), Framing::Cobs);
+    let mut link = Link::new(Box::new(SerialStream { port, no_speed }), Framing::Cobs);
     link.base_baud = Some(115_200);
     link.baud = Some(115_200);
     Ok(link)
@@ -1086,7 +1092,13 @@ mod tests {
 
         let (mut peer, port) = serialport::TTYPort::pair().unwrap();
         peer.set_timeout(Duration::from_secs(1)).unwrap();
-        let mut link = Link::new(Box::new(SerialStream(Box::new(port))), Framing::Cobs);
+        let mut link = Link::new(
+            Box::new(SerialStream {
+                port: Box::new(port),
+                no_speed: false,
+            }),
+            Framing::Cobs,
+        );
         let started = Instant::now();
         assert!(!link.confirm_raw(Duration::from_millis(30)));
         assert!(started.elapsed() < Duration::from_secs(1));
