@@ -33,6 +33,8 @@ pub struct Session {
     _lock: DeviceLock,
     /// A reset that runs the target was done (`--release-dm` resets once more on drop).
     reset_run: bool,
+    /// The command ends with the hart halted on purpose ([`Session::leave_halted`]).
+    stay_halted: bool,
     /// H417: which harts were running before this session stopped them (see [`hart_ran`]).
     ran_before: [bool; 2],
     /// The live GPR the attach overwrote in the running program, if any
@@ -217,10 +219,12 @@ impl Session {
         if let Some(requested) = chip
             && let Err(e) = check_chip(&db, requested, &attach)
         {
+            let_run(&mut link, attach.family_byte);
             let _ = link.detach_chip();
             return Err(e);
         }
         if let Err(m) = check_image_chip(&db, attach.chip_id) {
+            let_run(&mut link, attach.family_byte);
             let _ = link.detach_chip();
             return Err(SessionError::ImageMismatch(m));
         }
@@ -298,6 +302,7 @@ impl Session {
             db,
             _lock: lock,
             reset_run: false,
+            stay_halted: false,
             ran_before,
             corrupted,
         })
@@ -405,6 +410,14 @@ impl Session {
         self.reset_run = true;
     }
 
+    /// en: The command ends with the hart halted on purpose (`dbg halt`, `reset --halt`,
+    /// `flash --reset halt|none`): the drop does not resume it ([`let_run`]). What the Link's
+    /// DetachChip then does with it is the Link's.
+    /// ja: 止めたまま終えるコマンド用。drop で走らせない。その後の DetachChip の動きは Link 次第。
+    pub fn leave_halted(&mut self) {
+        self.stay_halted = true;
+    }
+
     /// en: The chip's unique ID as hex: the probe's ChipInfo UUID, else (a family the Link does not
     /// answer for: CH32M030) the ESIG UNIID1/UNIID2 words read from memory, as `oep::read_uid`.
     /// Both give `<word0><word1>` in big-endian hex. The hart is left as it was.
@@ -491,6 +504,9 @@ impl Drop for Session {
                     let _ = resume_hart(&mut self.link, hart);
                 }
             }
+        }
+        if !self.stay_halted {
+            let_run(&mut self.link, self.attach.family_byte);
         }
         if RELEASE_DM.load(std::sync::atomic::Ordering::Relaxed) {
             let _ = self.link.dmi_write(DMCONTROL, 0);
@@ -707,6 +723,108 @@ pub(crate) fn resume_running_harts(link: &mut WchLink, family_byte: u8) {
         }
     }
     let _ = link.select_hart(0);
+}
+
+/// en: Before a DetachChip on a CH32V00x: resume the hart when it is still halted. The Link's
+/// DetachChip asks once (`resumereq`, then the debug module off) and does not look, and this line
+/// does not always take the first request ([`DebugModule::resume`] asks again until it runs). A
+/// command that did nothing over DMI after its attach, `target info`, left a CH32V006 stopped until
+/// its reset, and its software USB dead (LinkE 2.22, 2026-12-29: 8 of 8). The other families take
+/// the one request. Not on a replay: the recordings are older than this.
+/// ja: CH32V00x で、DetachChip の前に、hart がまだ止まっていれば走らせる。DetachChip は resumereq を
+/// 1 回書いて DM を切るだけで確かめず、この系列は最初の 1 回を取らないことがある。attach の後に DMI で
+/// 何もしない `target info` は、CH32V006 を reset まで止めたままにした(ソフトウェア USB も落ちた)。
+/// ほかの系列は 1 回で走る。再生ではしない(録音はこれより前)。
+fn let_run(link: &mut WchLink, family_byte: u8) {
+    if needs_resume_before_detach(family_byte) && !ch32rv_usb::replay::active() {
+        run_if_halted(link);
+    }
+}
+
+/// CH32V003 and the rest of the CH32V00x line (the attach family byte).
+fn needs_resume_before_detach(family_byte: u8) -> bool {
+    matches!(family_byte, 0x09 | 0x4e)
+}
+
+/// Resume the selected hart, asking until it runs, when it is halted.
+fn run_if_halted<T: DtmAccess>(link: &mut T) {
+    let mut dm = DebugModule::new(link);
+    if matches!(dm.is_halted(), Ok(true)) {
+        let _ = dm.resume();
+    }
+}
+
+#[cfg(test)]
+mod let_run_tests {
+    use super::*;
+    use ch32rv_dmi::DmiError;
+
+    /// A DM whose hart runs only at the `takes`-th resumereq.
+    struct Dm {
+        halted: bool,
+        takes: u32,
+        asked: u32,
+        writes: u32,
+    }
+
+    impl DtmAccess for Dm {
+        fn dmi_read(&mut self, addr: u8) -> Result<u32, DmiError> {
+            Ok(match addr {
+                0x11 if self.halted => 0x0000_0382,
+                0x11 => 0x0000_0c82,
+                _ => 0,
+            })
+        }
+        fn dmi_write(&mut self, addr: u8, value: u32) -> Result<(), DmiError> {
+            self.writes += 1;
+            if addr == 0x10 && value & 0x4000_0000 != 0 {
+                self.asked += 1;
+                self.halted &= self.asked < self.takes;
+            }
+            Ok(())
+        }
+        fn dmi_nop(&mut self) -> Result<(), DmiError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_hart_that_misses_the_first_request_is_running_before_the_link_lets_it_go() {
+        let mut dm = Dm {
+            halted: true,
+            takes: 2,
+            asked: 0,
+            writes: 0,
+        };
+        run_if_halted(&mut dm);
+        assert!(!dm.halted);
+        assert_eq!(dm.asked, 2);
+    }
+
+    #[test]
+    fn a_running_hart_is_only_looked_at() {
+        let mut dm = Dm {
+            halted: false,
+            takes: 1,
+            asked: 0,
+            writes: 0,
+        };
+        run_if_halted(&mut dm);
+        assert_eq!(dm.writes, 0);
+    }
+
+    #[test]
+    fn only_the_ch32v00x_line_needs_it() {
+        for (byte, need) in [
+            (0x09, true),
+            (0x4e, true),
+            (0x01, false),
+            (0x06, false),
+            (0xc6, false),
+        ] {
+            assert_eq!(needs_resume_before_detach(byte), need, "0x{byte:02x}");
+        }
+    }
 }
 
 /// Resume `hart` (selected first).

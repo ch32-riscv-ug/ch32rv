@@ -415,6 +415,13 @@ impl OnTarget<'_, '_> {
         }
     }
 
+    /// The command ends with the hart halted on purpose (a WCH-Link session would resume it).
+    pub(crate) fn leave_halted(&mut self) {
+        if let OnTarget::Wch(s) = self {
+            s.leave_halted();
+        }
+    }
+
     /// Halt the hart (the probe's own halt on OEP).
     pub(crate) fn halt(&mut self) -> Result<(), ch32rv_dmi::DmiError> {
         match self {

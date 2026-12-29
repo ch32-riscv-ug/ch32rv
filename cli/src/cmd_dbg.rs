@@ -155,6 +155,7 @@ pub fn halt(cli: &Cli, reset: bool) -> ExitCode {
         return fail(cli, CMD, ErrorKind::Usage, m, None);
     }
     crate::cmd_target::on_target_halted(cli, CMD, true, |t, _family, _db| {
+        t.leave_halted();
         if reset {
             t.system_reset();
         }
@@ -218,6 +219,7 @@ pub fn step(cli: &Cli, n: Option<u32>) -> ExitCode {
         return fail(cli, CMD, ErrorKind::Usage, m, None);
     }
     crate::cmd_target::on_target_halted(cli, CMD, true, |t, _family, _db| {
+        t.leave_halted();
         if let Err(e) = t.halt() {
             return fail(
                 cli,
@@ -810,6 +812,10 @@ pub fn dmi(cli: &Cli, sub: &DmiCmd) -> ExitCode {
         return fail(cli, CMD, ErrorKind::Usage, m, None);
     }
     crate::cmd_target::on_target_halted(cli, CMD, false, |t, _family, _db| {
+        // What the user writes to the DM stands.
+        if matches!(sub, DmiCmd::Write { .. }) {
+            t.leave_halted();
+        }
         let mut d = t.dtm();
         let parse_addr = |a: &str| parse_u32(a).and_then(|v| u8::try_from(v).ok());
         match sub {

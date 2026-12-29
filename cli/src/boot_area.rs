@@ -309,7 +309,10 @@ fn write(
             t.system_reset();
             true
         }
-        ResetPolicy::Halt => false,
+        ResetPolicy::Halt => {
+            t.leave_halted();
+            false
+        }
         ResetPolicy::None => t.resume().is_ok(),
     };
     let bytes = image.total_len();

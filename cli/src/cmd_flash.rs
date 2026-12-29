@@ -1918,10 +1918,10 @@ fn finish_flash(
             }
         }
         ResetPolicy::Halt => {
-            let mut dm = session.dm();
-            let _ = dm.reset_halt();
+            session.leave_halted();
+            let _ = session.dm().reset_halt();
         }
-        ResetPolicy::None => {}
+        ResetPolicy::None => session.leave_halted(),
     }
 
     // --sdi: set the probe's SDI-print forwarding after the target is (re)started. A failure here
@@ -2199,6 +2199,9 @@ fn flash_via_loader(
         }
     };
     let secs = started.elapsed().as_secs_f64();
+    if args.reset != ResetPolicy::Run {
+        session.leave_halted();
+    }
     let reset = match args.reset {
         ResetPolicy::Run => {
             crate::cmd_target::clear_reset_flags(
@@ -2826,6 +2829,7 @@ pub fn reset(cli: &Cli, args: &crate::args::ResetArgs) -> ExitCode {
         let _ = session.link().attach_chip();
     } else if args.halt {
         // Reset and halt: soft reset, then halt immediately.
+        session.leave_halted();
         if let Err(e) = session.link().soft_reset() {
             return fail(
                 cli,
