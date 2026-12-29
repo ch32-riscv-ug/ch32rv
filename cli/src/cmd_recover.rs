@@ -230,14 +230,21 @@ fn try_attach(
 
 /// en: A CH32H417 starts from its BOOT area (the factory bootloader) at power-on, and goes on to
 /// the program from there; with that area erased it runs only after a reset through a probe. One of
-/// our CH32H417 was found so (what erased it is not known).
+/// our CH32H417 was found so (what erased it is not known). Not every one does: a CH32H417WEU6 (the
+/// WeAct Logic Analyzer V2's) starts from the user area at power-on, and FLASH_STATR.BOOT_AVA tells.
 /// ja: H417 は電源投入時に BOOT 領域から起動する。そこが空だと、probe からの reset の後にしか動かない。
+/// 直接 user 領域から起動する石もあり(WeAct LA V2 の WEU6)、BOOT_AVA で分かる。
 fn erased_boot_area<E>(
     db_family: &str,
-    read: impl FnOnce(u32) -> Result<Vec<u8>, E>,
+    mut read: impl FnMut(u32) -> Result<Vec<u8>, E>,
 ) -> Option<Warning> {
     const BOOT: u32 = 0x1FFF_0000;
+    const FLASH_STATR: u32 = 0x4002_200C;
+    const BOOT_AVA_HI: u8 = 1 << 4; // bit 12
     if db_family != "CH32H417" {
+        return None;
+    }
+    if read(FLASH_STATR).ok()?.get(1)? & BOOT_AVA_HI == 0 {
         return None;
     }
     let head = read(BOOT).ok()?;
@@ -674,12 +681,25 @@ mod tests {
 
     #[test]
     fn an_erased_h417_boot_area_is_told() {
-        let erased = || Ok::<_, ()>([0x39, 0xe3].repeat(8));
-        let w = erased_boot_area("CH32H417", |_| erased());
-        assert_eq!(w.map(|w| w.code).as_deref(), Some("boot-area-empty"));
-        assert!(erased_boot_area("CH32V307", |_| erased()).is_none());
-        let kept = vec![0x6f, 0x20, 0x80, 0x72, 0, 0, 0, 0];
-        assert!(erased_boot_area("CH32H417", |_| Ok::<_, ()>(kept)).is_none());
+        let told = |family: &str, statr: u32, head: &[u8]| {
+            erased_boot_area(family, |at| {
+                Ok::<_, ()>(match at {
+                    0x4002_200C => statr.to_le_bytes().to_vec(),
+                    _ => head.to_vec(),
+                })
+            })
+            .map(|w| w.code)
+        };
+        let erased = [0x39, 0xe3].repeat(8);
+        let kept = [0x6f, 0x20, 0x80, 0x72, 0, 0, 0, 0];
+        assert_eq!(
+            told("CH32H417", 0xb000, &erased).as_deref(),
+            Some("boot-area-empty")
+        );
+        assert_eq!(told("CH32V307", 0xb000, &erased), None);
+        assert_eq!(told("CH32H417", 0xb000, &kept), None);
+        // One that starts from the user area does not need it (a WeAct Logic Analyzer V2).
+        assert_eq!(told("CH32H417", 0x8000, &erased), None);
         assert!(erased_boot_area("CH32H417", |_| Err(())).is_none());
     }
 
