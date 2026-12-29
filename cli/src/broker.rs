@@ -748,12 +748,14 @@ fn connect_endpoint(spot: &Spot, v: &Value) -> Found {
     let (Some(addr), Some(pid)) = (rec_address(v), rec_pid(v)) else {
         return Found::Nothing;
     };
+    // en: One that was killed leaves its record. Its port is not tried: Windows takes about 2 s to
+    // say that nobody listens there, and a debug session began 5 s late (2026-12-29).
+    // ja: 強制終了したブローカーの記録。Windows では誰も居ない port への接続が約 2 秒待たせるので試さない。
+    if !rec_alive(v) {
+        return Found::Nothing;
+    }
     if let Some(who) = other_version(v) {
-        return if rec_alive(v) {
-            Found::Other(who)
-        } else {
-            Found::Nothing
-        };
+        return Found::Other(who);
     }
     let Ok(mut link) = ch32rv_oep::link::open_tcp(&addr) else {
         crate::cmd_arduino::mlog(format_args!("broker: {addr} refused"));
