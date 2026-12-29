@@ -142,6 +142,49 @@ fn two_clients_share_one_broker_and_it_ends_with_the_last() {
     }
 }
 
+/// A broker that was killed leaves its session on the probe. The next one ends it at once: the
+/// lease (10 s) is longer than GDB waits for a server.
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "the virtual probe's serial port is a pty (Unix only)"
+)]
+fn a_killed_brokers_session_is_not_waited_for() {
+    let Some((_fake, pty)) = fake_pty() else {
+        return;
+    };
+    let serve = || {
+        Kill(
+            uv::with_runtime(Command::new(env!("CARGO_BIN_EXE_ch32rv")))
+                .args(["broker", "serve", "--probe", pty.as_str()])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap(),
+        )
+    };
+    let up = |within: Duration| {
+        let start = Instant::now();
+        loop {
+            if let Some(ep) = endpoint(&pty) {
+                return ep;
+            }
+            assert!(start.elapsed() < within, "no broker after {within:?}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    // Enough requests that the next broker's first one looks older than the last.
+    let first = serve();
+    let mut a = client(&up(Duration::from_secs(10)));
+    let conn = attach(&mut a, WireKind::Rvswd, AttachOptions::default())
+        .unwrap()
+        .connection;
+    halted(&mut a, conn).unwrap();
+    drop(first); // killed: no end reaches the probe
+    let _second = serve();
+    up(Duration::from_secs(5));
+}
+
 #[test]
 #[cfg_attr(
     windows,

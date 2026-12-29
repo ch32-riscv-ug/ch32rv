@@ -678,6 +678,14 @@ impl<'a, T: DtmAccess> DebugModule<'a, T> {
                 break;
             }
         }
+        // en: An instruction that traps, with a vector that traps again, never ends the step (V307,
+        // V203: a blank or broken image), nor does one that sleeps. The hart is stopped where it
+        // is; an error here ended the whole gdb session.
+        // ja: trap 先でも trap する命令(空や壊れた image)や眠る命令では step が終わらない。居る所で
+        // 止める。ここでエラーにすると gdb の session ごと終わっていた。
+        if !halted {
+            halted = self.halt().is_ok();
+        }
         // Clear the step bit regardless, so a later resume runs normally.
         let _ = self.write_reg(RegName::Csr(DCSR), dcsr & !STEP_BIT);
         if halted {

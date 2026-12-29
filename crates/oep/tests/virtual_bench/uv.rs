@@ -148,6 +148,9 @@ pub fn with_runtime(mut c: Command) -> Command {
     // ch32rv uses `$XDG_RUNTIME_DIR/ch32rv`; the OEP brokers' directory is `%LOCALAPPDATA%\oep\brokers`
     // on Windows, so that is moved too (it was the user's own there, and tests left .lock files).
     c.env("XDG_RUNTIME_DIR", test_runtime_dir());
+    // macOS: `$TMPDIR/oep/brokers`.
+    #[cfg(target_os = "macos")]
+    c.env("TMPDIR", test_runtime_dir());
     #[cfg(windows)]
     c.env("LOCALAPPDATA", test_runtime_dir());
     c

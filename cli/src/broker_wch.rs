@@ -483,7 +483,7 @@ impl WchUpstream {
                 }
                 // A reset asked with the reclaim runs now, with the consoles open again, so the
                 // next tick polls them while the firmware starts.
-                if payload.first() == Some(&1) {
+                if let Some(&how @ (1 | 2)) = payload.first() {
                     if self.session.is_none() {
                         let mut warnings = Vec::new();
                         match Session::attach(
@@ -505,7 +505,9 @@ impl WchUpstream {
                     if crate::cmd_flash::soft_reset_and_run(s).is_err() {
                         return failed(vec![status::FAULT]);
                     }
-                    let running = s.dm().is_running().unwrap_or(false);
+                    // 2: and past the reset vector (`--confirm-run pc`).
+                    let running = s.dm().is_running().unwrap_or(false)
+                        && !(how == 2 && crate::cmd_flash::stays_at_reset_vector(s.link()));
                     return ok(vec![u8::from(running)]);
                 }
                 ok(Vec::new())

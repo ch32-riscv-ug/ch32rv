@@ -354,6 +354,15 @@ impl Link {
         self.corr = 0;
     }
 
+    /// en: Go on a third of the corr space ahead. For a host that takes back a session it no longer
+    /// knows the last corr of: a request counts as new only less than half the space past that one
+    /// (core §5.1), and one of three thirds always is.
+    /// ja: corr の空間の 3 分の 1 だけ先へ進める。最後の corr が分からない session を引き取る host 用
+    /// (最後の corr から空間の半分より手前だけが新しい要求。3 回のどれかは必ず入る)。
+    pub fn skip_corr_third(&mut self) {
+        self.corr = next_corr(self.corr.wrapping_add(0x5555));
+    }
+
     /// Take the pushes received so far.
     pub fn take_pushes(&mut self) -> Vec<Push> {
         self.pushes.drain(..).collect()
@@ -1028,7 +1037,10 @@ impl ByteStream for SerialStream {
 /// ja: probe の serial port を COBS の link として開く。115200、排他、DTR / RTS は立てる(classic
 /// ESP32 の bridge を再起動させない)。modem 線の無い port(pty)でも失敗にしない。
 pub fn open_serial(path: &str) -> Result<Link, LinkError> {
-    let mut port = serialport::new(path, 115_200)
+    // en: macOS refuses a speed on a pseudo terminal (the virtual bench's port); 0 sets none.
+    // ja: macOS は疑似端末(仮想ベンチの port)への速度の設定を断る。0 なら設定しない。
+    let pty = cfg!(target_os = "macos") && path.starts_with("/dev/ttys");
+    let mut port = serialport::new(path, if pty { 0 } else { 115_200 })
         .timeout(Duration::from_millis(20))
         .open()
         .map_err(|e| {

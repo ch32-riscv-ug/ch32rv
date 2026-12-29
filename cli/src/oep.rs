@@ -1971,7 +1971,19 @@ fn flash_attached(
             ResetMode::Run
         };
         match t.reset(mode) {
-            Ok(_) => {}
+            Ok(_) => {
+                if args.confirm_run == Some(ch32rv_contract::policy::ConfirmRunMode::Pc)
+                    && crate::cmd_flash::stays_at_reset_vector(&mut t)
+                {
+                    return fail(
+                        cli,
+                        CMD,
+                        ErrorKind::NotRunningAfterWrite,
+                        "programmed and verified, but the target does not get past its reset vector",
+                        None,
+                    );
+                }
+            }
             Err(e @ ch32rv_dmi::DmiError::NotReached(_)) => {
                 return fail(
                     cli,
@@ -3350,7 +3362,12 @@ pub(crate) fn reset(cli: &Cli, args: &crate::args::ResetArgs, a: &OepAddr) -> Ex
             crate::cmd_flash::clear_left_triggers(&mut x.t);
         }
         let (ok, pc) = match x.t.reset(mode) {
-            Ok(r) => (true, r.pc),
+            Ok(r) => (
+                mode != ResetMode::RunVerified
+                    || args.confirm_run != Some(ch32rv_contract::policy::ConfirmRunMode::Pc)
+                    || !crate::cmd_flash::stays_at_reset_vector(&mut x.t),
+                r.pc,
+            ),
             Err(ch32rv_dmi::DmiError::NotReached(_)) if mode == ResetMode::RunVerified => {
                 (false, 0)
             }

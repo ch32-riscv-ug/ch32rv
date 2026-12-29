@@ -233,6 +233,31 @@ fn saved_sid(key: &str) -> Option<u32> {
         .filter(|&s| s != 0)
 }
 
+/// en: Take back the session the previous broker left on the probe, and end it (everything it held
+/// is released). Its last corr is not known here, and an open that looks older than it is refused
+/// `result_lost`: until 2026-12-29 that was every one, and the old lease was waited out (10 s,
+/// longer than GDB waits for a server).
+/// ja: 前のブローカーが probe に残した session を引き取って終わらせる。最後の corr は分からず、それより
+/// 古く見える open は result_lost で断られる(以前は毎回そうなり、lease の 10 秒を待っていた。GDB が
+/// サーバーを待つ時間より長い)。
+fn end_previous(probe: &mut Probe, key: &str, owner: &str) {
+    let Some(old) = saved_sid(key) else {
+        return;
+    };
+    for _ in 0..3 {
+        match probe.open(old, LEASE_MS, false, Some(owner)) {
+            Ok(_) => {
+                let _ = probe.end();
+                broker_log(key, "ended the previous broker's session");
+                return;
+            }
+            // Another host's by now.
+            Err(ch32rv_oep::session::OepError::Locked { .. }) => return,
+            Err(_) => probe.link().skip_corr_third(),
+        }
+    }
+}
+
 /// en: Remove what brokers that no longer run left in ch32rv's runtime directory: a record of
 /// its own (`.broker.json`, or `.oep` of a ch32rv before host guide §7.2) whose broker does not
 /// hold its flock (it died), and, older than a day, a kept session id, a start-up status or an
@@ -1211,12 +1236,7 @@ fn serve_target(
             let owner = format!("ch32rv broker pid {}", std::process::id());
             // The previous broker's session, if the probe still keeps it: take it back and end it
             // (everything it held is released), then open as usual.
-            if let Some(old) = saved_sid(&key)
-                && probe.open(old, LEASE_MS, false, Some(&owner)).is_ok()
-            {
-                let _ = probe.end();
-                broker_log(&key, "ended the previous broker's session");
-            }
+            end_previous(&mut probe, &key, &owner);
             let sid = match crate::oep::open_with_lock_rule(&mut probe, serial, &owner, LEASE_MS) {
                 Ok(s) => s,
                 Err(e) => return report_lock(e),
@@ -1232,12 +1252,7 @@ fn serve_target(
             };
             crate::oep::apply_timeout(probe.link());
             let owner = format!("ch32rv broker pid {}", std::process::id());
-            if let Some(old) = saved_sid(&key)
-                && probe.open(old, LEASE_MS, false, Some(&owner)).is_ok()
-            {
-                let _ = probe.end();
-                broker_log(&key, "ended the previous broker's session");
-            }
+            end_previous(&mut probe, &key, &owner);
             let sid = match crate::oep::open_with_lock_rule(&mut probe, false, &owner, LEASE_MS) {
                 Ok(s) => s,
                 Err(e) => return report_lock(e),
@@ -2892,13 +2907,17 @@ impl Lend {
     /// en: Hand the Link back and have the broker reset the target right after it has reopened
     /// its consoles, so the monitor's polling is already running when the firmware starts (dmseq
     /// drops what a target writes while no host answers). Returns whether the target was seen
-    /// running.
+    /// running (with `look_at_pc`: and past its reset vector).
     /// ja: Link を返し、ブローカーに console を開き直した直後に target を reset させる(firmware が
     /// 起動する時点で monitor の poll が動いている。dmseq は host が答えない間の出力を捨てる)。
-    fn hand_back_with_reset(mut self) -> Option<bool> {
+    fn hand_back_with_reset(mut self, look_at_pc: bool) -> Option<bool> {
         let r = self
             .probe
-            .call(self.func, crate::broker_wch::OP_RECLAIM, vec![1])
+            .call(
+                self.func,
+                crate::broker_wch::OP_RECLAIM,
+                vec![if look_at_pc { 2 } else { 1 }],
+            )
             .ok()?;
         let running = ch32rv_oep::session::check(r)
             .ok()
@@ -2951,8 +2970,9 @@ pub(crate) fn lend_active() -> bool {
 
 /// Hand the borrowed Link back with a reset by the broker; `None` when none is borrowed or the
 /// broker did not answer.
-pub(crate) fn hand_back_with_reset() -> Option<bool> {
-    LENT.with(|c| c.borrow_mut().take())?.hand_back_with_reset()
+pub(crate) fn hand_back_with_reset(look_at_pc: bool) -> Option<bool> {
+    LENT.with(|c| c.borrow_mut().take())?
+        .hand_back_with_reset(look_at_pc)
 }
 
 #[cfg(test)]

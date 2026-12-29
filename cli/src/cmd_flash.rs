@@ -1903,7 +1903,7 @@ fn finish_flash(
     if reset == ResetPolicy::Run && crate::broker::lend_active() {
         let family = session.family();
         drop(session);
-        running = crate::broker::hand_back_with_reset();
+        running = crate::broker::hand_back_with_reset(confirm == Some(ConfirmRunMode::Pc));
         if confirm.is_some() && running != Some(true) {
             return finish_lent(
                 cli, cmd, &family, part, programmer, total, erase, skipped, verified, running,
@@ -2384,6 +2384,33 @@ fn confirm_run(session: &mut Session, mode: ConfirmRunMode) -> bool {
             false
         }
     }
+}
+
+/// en: Whether a hart that runs never gets past the reset vector: its first instruction traps, over
+/// and over (a blank or broken image). For the ways that only see the running bit (an OEP probe's
+/// reset, the broker's). A hart that cannot be halted now counts as gone from there: a sketch may
+/// have taken the debug pins.
+/// ja: 走っているが、リセットの番地から進まないか(最初の命令で trap を繰り返す)。running bit しか
+/// 見ない経路(OEP の probe とブローカーの reset)で使う。止められないものは進んだとみなす
+/// (スケッチが debug の端子を使うことがある)。
+pub(crate) fn stays_at_reset_vector<T: ch32rv_dmi::DtmAccess>(dtm: &mut T) -> bool {
+    let mut dm = ch32rv_dmi::DebugModule::new(dtm);
+    for look in 0..4 {
+        if look > 0 {
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        let halted = dm.halt().is_ok();
+        let pc = if halted {
+            dm.read_reg(ch32rv_dmi::RegName::Pc).ok()
+        } else {
+            None
+        };
+        let _ = dm.resume();
+        if !pc.is_some_and(at_reset_vector) {
+            return false;
+        }
+    }
+    true
 }
 
 /// The first instruction of the code flash, by either of its addresses.
