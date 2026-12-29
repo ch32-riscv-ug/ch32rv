@@ -24,7 +24,6 @@ import tomllib
 
 HERE = pathlib.Path(__file__).resolve().parent
 IMAGE = HERE / "bench.bin"
-PATTERN = HERE.parent / "fixtures" / "pattern-4k.bin"
 A0 = 0x12345678
 WINDOWS = os.name == "nt"
 ADDRESS = re.compile(r"(wchlink://[0-9A-Fa-f]{12}|oep://[0-9a-f]{12,16}(/[A-Za-z0-9_-]+)?)")
@@ -82,6 +81,15 @@ class Board:
         self.name, self.address = conf["name"], conf["address"]
         self.out = out / self.name
         self.out.mkdir(parents=True)
+        # en: Two 4 KiB images that differ in every byte after the program. Both start with it: a
+        # CH32H417 whose first instruction traps resets for ever and needs an unbrick.
+        # ja: 中身の違う 4 KiB の image 2 つ。どちらも先頭は走るプログラム(H417 は起動できない image で
+        # reset を繰り返し、unbrick が要る)。
+        self.up, self.down = self.out / "up.bin", self.out / "down.bin"
+        program = IMAGE.read_bytes()
+        rest = bytes(i & 0xFF for i in range(len(program), 4096))
+        self.up.write_bytes(program + rest)
+        self.down.write_bytes(program + bytes(x ^ 0xFF for x in rest))
         self.family = ""
         self.log = None
         self.case = ""
@@ -188,20 +196,20 @@ def kill(pid, *more):
 # --- the cases, in the order they run ---------------------------------------------------------
 
 def flash(b):
-    """Two images written, compared by an own read, and written again with nothing to do."""
-    b.cli("flash", str(PATTERN))
-    back = b.out / "readback.bin"
-    b.cli("read", "--range", f"0x08000000+{PATTERN.stat().st_size}", "-o", str(back))
-    need(back.read_bytes() == PATTERN.read_bytes(), "the bytes read back are not the image")
-    b.cli("verify", str(PATTERN))
-    b.cli("flash", str(IMAGE), "--confirm-run", "pc")
-    b.cli("verify", str(PATTERN), code=30)
+    """Two images, each written over the other and compared by an own read."""
+    for image, other in ((b.up, b.down), (b.down, b.up)):
+        b.cli("flash", str(image), "--confirm-run", "pc")
+        back = b.out / "readback.bin"
+        b.cli("read", "--range", "0x08000000+4096", "-o", str(back))
+        need(back.read_bytes() == image.read_bytes(), "the bytes read back are not the image")
+        b.cli("verify", str(image))
+        b.cli("verify", str(other), code=30)
     b.must_run()
 
 
 def flash_again(b):
     """Writes in a row (a CH549 Link once failed every second one)."""
-    for image in (PATTERN, IMAGE, PATTERN, IMAGE):
+    for image in (b.up, b.down, b.up, b.down):
         b.cli("flash", str(image))
     b.must_run()
 

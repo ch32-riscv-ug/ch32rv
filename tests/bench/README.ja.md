@@ -39,7 +39,7 @@ core1_elf = "/path/to/v5f-sketch.elf"      # CH32H417 だけ。core 1 で loop()
 | ケース | 確かめること |
 |---|---|
 | `discovery` | `arduino discovery` を繰り返しても落ちず、一覧の板が毎回全部出る |
-| `flash` | 書いた image を別に読み戻して一致。違う image の `verify` は exit 30。書いた後に走る |
+| `flash` | 中身の違う 2 つの image を順に書き、別に読み戻して一致。違う image の `verify` は exit 30。書いた後に走る |
 | `flash-again` | 続けて 4 回書ける |
 | `reset` | `reset --confirm-run` の後に走っている |
 | `not-running` | 最初の命令で落ち続けるプログラムを「走っていない」と判定する(exit 50)。直前の GDB のブローカーが残っていても同じ。そこで stepi しても GDB の session が切れない |
@@ -53,6 +53,8 @@ core1_elf = "/path/to/v5f-sketch.elf"      # CH32H417 だけ。core 1 で loop()
 | `boot-area` | CH32H417 の BOOT 領域に同じ中身を渡すと何も書かず、違う中身は断る(exit 24) |
 
 失敗したケースの後は、試験用のプログラムを書き直してから次へ進む(表の `recover-…`)。
+
+書く image は、`not-running` のものを除き、どれも先頭に走るプログラムがある。CH32H417 は最初の命令で落ちる image を書くと reset を繰り返し、次の書き込みを断る(exit 21)。戻すには `ch32rv recover --method unbrick`。そのため H417 では `not-running` を `skip` に入れる。
 
 ## 結果
 
