@@ -154,6 +154,10 @@ pub struct DebugModule<'a, T: DtmAccess> {
     /// en: Unlock the BOOT area too (FLASH_BOOT_MODEKEYR) on every FLASH-controller unlock, so
     /// the page erase / program reach it. ja: FLASH の鍵を外すたびに BOOT 領域の鍵も外す。
     boot_area: bool,
+    /// See [`Self::keep_trap_regs`].
+    keep_trap: bool,
+    /// An abstract command since [`Self::keeping_scratch`] began ended in an exception (cmderr 3).
+    raised: bool,
 }
 
 impl<'a, T: DtmAccess> DebugModule<'a, T> {
@@ -164,7 +168,21 @@ impl<'a, T: DtmAccess> DebugModule<'a, T> {
             parked: Vec::new(),
             home: 0,
             boot_area: false,
+            keep_trap: false,
+            raised: false,
         }
+    }
+
+    /// en: For memory at an address nobody has tried yet, of a program that is to run on: a0, mcause
+    /// and mtval are read before each [`Self::read_mem`] / [`Self::write_mem`] and put back if the
+    /// access raised an exception. The chip writes them then (a0 = 0, the cause, the address),
+    /// though the hart stays in debug mode; mepc, mstatus and the other registers stay ([core],
+    /// raw DMI on a CH32H417; CH32V407 and X315 alike, 2026-12-29).
+    /// ja: まだ確かめていない番地の読み書き用。program buffer の中で例外が起きると、石が a0・mcause・
+    /// mtval を書き換えるので、先に控えて、例外のときに戻す(H417・V407・X315)。
+    pub fn keep_trap_regs(mut self) -> Self {
+        self.keep_trap = true;
+        self
     }
 
     /// en: Make the FLASH-controller operations reach the BOOT area (system memory): every unlock
@@ -481,6 +499,7 @@ impl<'a, T: DtmAccess> DebugModule<'a, T> {
         let cs = cs.ok_or(DmiError::Timeout)?;
         let cmderr = (cs & ABSTRACTCS_CMDERR_MASK) >> ABSTRACTCS_CMDERR_SHIFT;
         if cmderr != 0 {
+            self.raised |= cmderr == 3;
             self.clear_cmderr()?;
             return Err(DmiError::OperationFailed(format!(
                 "{} (cmderr {cmderr})",
@@ -984,9 +1003,24 @@ impl<'a, T: DtmAccess> DebugModule<'a, T> {
     /// or not. For whatever the halted program is to run on from. ja: `f`(1 語ずつのアクセスや FLASH
     /// controller の操作。program の x5〜x7 を使って壊す)の後で、成否によらず 3 つを戻す。
     pub fn keeping_scratch<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> Result<R, DmiError> {
+        const TRAP_REGS: [RegName; 3] =
+            [RegName::Gpr(10), RegName::Csr(0x342), RegName::Csr(0x343)];
         let saved = self.save_scratch()?;
+        let trap = if self.keep_trap {
+            TRAP_REGS.map(|r| self.read_reg(r).ok())
+        } else {
+            [None; 3]
+        };
+        self.raised = false;
         let r = f(self);
         self.restore_scratch(saved)?;
+        if self.raised {
+            for (reg, v) in TRAP_REGS.into_iter().zip(trap) {
+                if let Some(v) = v {
+                    self.write_reg(reg, v)?;
+                }
+            }
+        }
         Ok(r)
     }
 

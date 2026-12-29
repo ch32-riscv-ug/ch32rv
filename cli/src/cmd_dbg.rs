@@ -425,6 +425,15 @@ fn read_chunks(
     // and timeout; each chunk falls back to word-by-word DMI reads if the probe rejects it.
     // ja: WCH-Link の高速バルク read を chunk 単位で行い(全 flash backup 等の大読みが probe の
     // 1 転送上限・timeout を超えないように)、chunk ごとに弾かれたら DMI word 読みへ fallback。
+    // A range with a hole in it costs a running program its a0 on some parts (not on a replay: the
+    // recordings are older than this). ja: 無い番地を読むと a0 が壊れる石がある。
+    fn guarded<T: DtmAccess>(dm: ch32rv_dmi::DebugModule<'_, T>) -> ch32rv_dmi::DebugModule<'_, T> {
+        if ch32rv_usb::replay::active() {
+            dm
+        } else {
+            dm.keep_trap_regs()
+        }
+    }
     const READ_CHUNK: u32 = 32 * 1024;
     let mut data = Vec::with_capacity(len as usize);
     let mut off = 0u32;
@@ -444,14 +453,12 @@ fn read_chunks(
                 .read_mem(start + off, want)
                 .map_err(|e| e.to_string())
                 .or_else(|_| {
-                    session
-                        .dm()
+                    guarded(session.dm())
                         .read_mem(start + off, want)
                         .map_err(|e| e.to_string())
                 })
         } else {
-            session
-                .dm()
+            guarded(session.dm())
                 .read_mem(start + off, want)
                 .map_err(|e| e.to_string())
         };

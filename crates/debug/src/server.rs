@@ -107,6 +107,8 @@ pub struct Ch32Target<T: DtmAccess> {
     hw_trigger_count: u32,
     /// Hardware breakpoints an earlier debugger had left, taken out at the attach.
     left_triggers: u32,
+    /// The 1 KiB blocks GDB has read: see [`Self::read_asked`].
+    readable: std::collections::BTreeSet<u32>,
     /// Number of integer GPRs the core exposes: 16 on RV32E (misa.E, e.g. CH32V003), else 32.
     /// Reading a non-existent GPR via an abstract command raises cmderr, so we must not touch
     /// x16..x31 on an RV32E hart.
@@ -178,6 +180,7 @@ impl<T: DtmAccess> Ch32Target<T> {
             hw_breakpoints: Vec::new(),
             hw_trigger_count: 0,
             left_triggers: 0,
+            readable: Default::default(),
             gpr_count: 32,
             flash_page_size: flash.map(|(p, _)| p),
             flash_prog_mode: flash.map(|(_, m)| m).unwrap_or(FlashProgMode::PgStart),
@@ -285,6 +288,20 @@ impl<T: DtmAccess> Ch32Target<T> {
 
     fn dm(&mut self) -> DebugModule<'_, T> {
         DebugModule::new(&mut self.dtm)
+    }
+
+    /// en: Memory GDB asked for. An address that does not exist raises an exception, which costs
+    /// the program its a0 on some parts ([`DebugModule::keep_trap_regs`]: three more registers to
+    /// read each time), so that is done until the 1 KiB block has been read once.
+    /// ja: GDB が求めた memory。例外は program の a0 を壊すので控えてから読む。1 度読めた 1 KiB は省く。
+    fn read_asked(&mut self, addr: u32, len: u32) -> Result<Vec<u8>, DmiError> {
+        let blocks = (addr >> 10)..=(addr.saturating_add(len.max(1) - 1) >> 10);
+        if blocks.clone().all(|b| self.readable.contains(&b)) {
+            return self.dm().read_mem(addr, len);
+        }
+        let r = self.dm().keep_trap_regs().read_mem(addr, len)?;
+        self.readable.extend(blocks);
+        Ok(r)
     }
 
     /// True if the core is halted right now.
@@ -864,8 +881,7 @@ impl<T: DtmAccess> SingleThreadBase for Ch32Target<T> {
     fn read_addrs(&mut self, start: u32, data: &mut [u8]) -> TargetResult<usize, Self> {
         self.hold().map_err(TargetError::Fatal)?;
         let bytes = self
-            .dm()
-            .read_mem(start, data.len() as u32)
+            .read_asked(start, data.len() as u32)
             .map_err(memory_error)?;
         let n = bytes.len().min(data.len());
         data[..n].copy_from_slice(&bytes[..n]);
@@ -874,7 +890,10 @@ impl<T: DtmAccess> SingleThreadBase for Ch32Target<T> {
 
     fn write_addrs(&mut self, start: u32, data: &[u8]) -> TargetResult<(), Self> {
         self.hold().map_err(TargetError::Fatal)?;
-        self.dm().write_mem(start, data).map_err(memory_error)?;
+        self.dm()
+            .keep_trap_regs()
+            .write_mem(start, data)
+            .map_err(memory_error)?;
         Ok(())
     }
 
@@ -999,7 +1018,7 @@ impl<T: DtmAccess> SwBreakpoint for Ch32Target<T> {
         };
         // Try a RAM memory-patch first. Scope the DM borrow so we can touch other fields after.
         let (stuck, original) = {
-            let mut dm = self.dm();
+            let mut dm = self.dm().keep_trap_regs();
             let original = dm.read_mem(addr, len as u32).map_err(memory_error)?;
             dm.write_mem(addr, patch).map_err(memory_error)?;
             // The patch lands only in writable memory; a flash `sw` silently no-ops.
@@ -1067,6 +1086,8 @@ mod tests {
         tselect: u32,
         tdata: [[u32; 2]; 4],
         dpc: u32,
+        /// a0, mcause, mtval: what an exception in the program buffer overwrites.
+        trap: [u32; 3],
     }
 
     impl Core {
@@ -1077,6 +1098,9 @@ mod tests {
                 0x7a1 => Some(&mut self.tdata[slot][0]),
                 0x7a2 => Some(&mut self.tdata[slot][1]),
                 0x7b1 => Some(&mut self.dpc),
+                0x100a => Some(&mut self.trap[0]),
+                0x342 => Some(&mut self.trap[1]),
+                0x343 => Some(&mut self.trap[2]),
                 _ => None,
             }
         }
@@ -1105,7 +1129,10 @@ mod tests {
                     self.cmderr = 4;
                     self.refused += 1;
                 }
-                0x17 if self.no_memory && value & (1 << 18) != 0 => self.cmderr = 3,
+                0x17 if self.no_memory && value & (1 << 18) != 0 => {
+                    self.cmderr = 3;
+                    self.trap = [0, 5, 0x2000_0000];
+                }
                 0x17 => {
                     let (n, write, v) = (value & 0xffff, value & (1 << 16) != 0, self.data[0]);
                     let got = match self.csr(n) {
@@ -1131,6 +1158,25 @@ mod tests {
         fn dmi_nop(&mut self) -> Result<(), DmiError> {
             Ok(())
         }
+    }
+
+    /// A watched address that does not exist: the program keeps the registers the exception took.
+    #[test]
+    fn a_read_that_raises_an_exception_costs_the_program_nothing() {
+        let mut core = Core {
+            no_memory: true,
+            trap: [0x1234, 11, 0x5678],
+            ..Default::default()
+        };
+        let mut t = Ch32Target::new(&mut core, None).unwrap();
+        assert!(t.read_addrs(0x2000_0000, &mut [0; 4]).is_err());
+        assert_eq!(t.dtm.trap, [0x1234, 11, 0x5678]);
+        assert!(t.write_addrs(0x2000_0000, &[1; 4]).is_err());
+        assert_eq!(t.dtm.trap, [0x1234, 11, 0x5678]);
+        assert!(t.readable.is_empty());
+        t.dtm.no_memory = false;
+        assert!(t.read_addrs(0x2000_03fe, &mut [0; 4]).is_ok());
+        assert_eq!(t.readable.len(), 2);
     }
 
     /// A server that ended with its GDB (both killed) cleared nothing: the next one does, and keeps

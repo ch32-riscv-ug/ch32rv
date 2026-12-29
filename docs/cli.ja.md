@@ -625,6 +625,7 @@ ch32rv -s <dir> -f <file>... -c "gdb_port pipe|<N>" ...      (OpenOCD の引数�
 - **GDB が居なくなったら終わる**(exit 0): `detach` / `kill` のほか、接続を閉じただけ(`disconnect`、GDB が落ちた)でも同じ。プログラムの実行中でもすぐ気づく。残った breakpoint(hardware trigger、RAM、flash)をすべて外し、止まっていれば走らせてから抜ける。サーバーごと落とされたとき(Windows では gdb が終わると pipe の子も落ちる)は外せず、hardware trigger は system reset でも flash の書き込みでも消えない。そこで次の `flash`・`reset`(走らせるとき)・gdb の接続が、debug mode に入る trigger を消し、`note: took out …` と伝える(CH32V305 で、番地 0 の trigger がリセットのたびに最初の命令で止めた。2026-12-29)。
 - `--reset-halt`: GDB がつながったら target を reset し、リセットベクタで止めてから相手をする(probe-rs の `gdb --reset-halt` と同じ意味)。riscv-dm の reset(halt)。
 - `--no-flash`: `load`(vFlash)を断る(GDB はエラーを出す)。
+- **無い番地の読み書き**: program buffer の中で例外が起きると(cmderr 3)、H417・V407・X315 は a0・mcause・mtval を書き換える。GDB が求めた番地は、この 3 つを控えてから読み書きし、例外のときに戻す。1 度読めた 1 KiB の block は控えを省く(毎回だと遅い)。書き込みは毎回控える。
 - **`load`**: GDB に memory map(code flash を 0x0000_0000 の別名と 0x0800_0000 に。大きさは DB の型番、消去単位は loader の page。ほかは RAM)を渡し、vFlash で受ける。書き込みは `flash` と同じ RAM loader(reset-halt してから書き、照合する)。書き込みの後、core の設定(ebreak、trigger)を入れ直す。
 - **`monitor` コマンド**(GDB の front end が OpenOCD に送るもの): `reset halt` / `reset init`(reset してリセットベクタで止める)、`reset` / `reset run`、`halt`、`resume`、`gdb_sync`(次の `stepi` を、step せずに止まったことにする。OpenOCD と同じ)、`shutdown`(`shutdown command invoked` と答えた後にサーバーを終える。OpenOCD と同じ。WSL から起動した Windows の ch32rv のように、IDE がプロセスを止められない場合に IDE が送る。target はそのまま)。ほかは一覧を返す。
 - memory map があると GDB は flash の番地に自分で HW breakpoint(Z1)を使うので、trigger の無い core(や slot の尽きた core)は Z1 を flash SW breakpoint(下)で張る。

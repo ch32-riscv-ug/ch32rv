@@ -14,6 +14,9 @@
 - (EN) Fix: a hardware breakpoint left on the chip by a debugger that was killed (an IDE or a gdb that ended without detaching) stopped the program after every reset and every upload, until the power was cut. `flash` and `reset`, over a WCH-Link or an OEP probe, and a new gdb session take such breakpoints out and say so.
 - (JA) 修正: 途中で落ちたデバッガ(切断せずに終わった IDE や gdb)が石に残した hardware breakpoint で、reset や書き込みのたびにプログラムが止まり、電源を切るまで直らなかった。`flash` と `reset`(WCH-Link と OEP の probe)、新しい gdb の接続が、残った breakpoint を消し、そのことを表示する。
 
+- (EN) Fix: in gdb, looking at an address that does not exist (one bad entry in the IDE's watch list is enough) set the program's a0 to 0 on a CH32H417, V407 and X315, and it crashed when it ran on. The registers such an access overwrites (a0, mcause, mtval) are put back.
+- (JA) 修正: gdb で存在しない番地を見ると(IDE のウォッチに無効な番地が 1 つあるだけで)、CH32H417・V407・X315 でプログラムの a0 が 0 になり、再開した後に落ちた。その読み書きで壊れるレジスタ(a0・mcause・mtval)を元に戻す。
+
 - (EN) Fix: `--confirm-run` through a WCH-Link told a program that never leaves the reset vector (its first instruction traps, over and over) to be running; it is not running now (exit 50). `reset --confirm-run` told a CH32H417 V5F build, which runs from ITCM, not to be running.
 - (JA) 修正: WCH-Link での `--confirm-run` が、リセットの番地から進まないプログラム(最初の命令で trap を繰り返す)を「動いている」と判定していた。動いていないと判定する(exit 50)。ITCM で動く CH32H417 の V5F 向けのスケッチを、`reset --confirm-run` が「動いていない」と判定していたのも直した。
 
