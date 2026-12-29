@@ -152,7 +152,7 @@ DB から引くもの: `flash_geometry.csv` は page / fast erase / fast program
 | 項目 | 方針 |
 |---|---|
 | license | **MIT**(単一)。依存 crate の inventory は cargo-deny で管理 |
-| binary | release workflow(`.github/workflows/release.yml`。cargo-dist は使わない)で Win x64、Linux x64/arm64、macOS x64/arm64。各 archive に checksum(`.sha256`)を付ける。手順は [release-plan.ja.md](release-plan.ja.md) |
+| binary | release workflow(`.github/workflows/release.yml`。cargo-dist は使わない)で Win x64、Linux x64/arm64、macOS arm64。各 archive に checksum(`.sha256`)を付ける。手順は [release-plan.ja.md](release-plan.ja.md) |
 | USB 権限 | Linux は udev rule(`cli/60-ch32rv.rules`)を release の archive に同梱し、`doctor --emit-udev` でも同じものを出す。Windows は WinUSB でも WCH 純正ドライバでも開ける([windows-wch-driver.ja.md](windows-wch-driver.ja.md))。開けない driver が付いた WCH-Link は `arduino discovery` が理由付きで出す |
 | Arduino | Board Manager package。ch32rv は自前の release を持つので、ArduinoCore-CH32RV の ADR-0011 の `mirror-` 枠で追従できる(ADR-0014 の `build-` 枠は要らない) |
 | vendor blob | 同梱しない(LinkE firmware は user-supplied) |

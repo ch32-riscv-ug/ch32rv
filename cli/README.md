@@ -6,8 +6,8 @@ monitors, probe management, a built-in device database, and the Arduino IDE inte
 
 > Compatibility is not promised at any version: a release may change the CLI or its `--json` output
 > (a breaking change of the JSON raises its `contract` version). Pin the version you depend on. Verified end-to-end on the bench with CH32V003, V006,
-> V103, V203, V205, V307, X035, X315, L103 and H417. Linux x86_64 and Windows x86_64 are verified;
-> macOS and the arm targets are experimental.
+> V103, V203, V205, V307, X035, X315, L103 and H417. Linux x86_64, Windows x86_64 and macOS
+> (Apple Silicon) are verified; the Linux and Windows arm targets are experimental.
 
 ## Install
 

@@ -67,7 +67,7 @@ Rust/crates.io は、あなたの他プロジェクトの分類にこう対応�
 - main が **branch protection** だと Actions からの bump commit push がブロックされうる。bot に例外を許すか、専用リリースブランチ運用にする。
 - **cargo-dist は使わない**(タグ起点で UI-bump フローに噛み合わないため手書きにした)。
 - **`prepare` の Verify が `cargo deny check` で落ちたら yank を疑う**: 依存 crate が crates.io で yank されると `error[yanked]: detected yanked crate (try cargo update -p <crate>)` で止まる。直前までローカルで通っていても CI は最新 index を見るので起こる。対処は提案どおり `cargo update -p <crate>`(patch 版へ)→ ゲート再実行 → lock を commit → workflow 再起動。CI 側は `Commit, tag, push` に達していないので remote に半端な状態は残らない。
-- **注意**: 開発機は Linux(WSL2)+ usbipd 越しの Windows ネイティブ。**Linux x64 = verified**。**Windows x64 = verified**(WCH 純正ドライバ経路 `ch32rv-usb-wch-win` で全5 probe の flash 往復まで実機確認。Zadig 不要)。**macOS = experimental**(USB ISP の BOOT とアプリ経由、HID bootloader の書き込みは実機で通った。DFU と WCH-Link は未確認)。**arm = experimental**(未実機)。Release ノートにこの verified 状況を明記する。
+- **注意**: 開発機は Linux(WSL2)+ usbipd 越しの Windows ネイティブ。**Linux x64 = verified**。**Windows x64 = verified**(WCH 純正ドライバ経路 `ch32rv-usb-wch-win` で全5 probe の flash 往復まで実機確認。Zadig 不要)。**macOS(Apple Silicon)= verified**(2026-12-30: WCH-Link(CH549)・WCH-LinkE・OEP の probe で書き込み・モニター・gdb。USB ISP と HID bootloader の書き込みも実機で通った。DFU とネットワーク OTA は未確認)。**Linux と Windows の arm = experimental**(未実機)。Release ノートにこの verified 状況を明記する。
 
 ### 2.1 crates.io への公開が途中で止まったとき
 
@@ -108,7 +108,7 @@ binary と GitHub Release は揃っても、crates.io への公開が途中で�
 
 決めること:
 
-- [ ] 1.0.0 を出す前に一緒に凍結するもの: device-data の名前(chip / family / variant)、ArduinoCore-CH32RV が渡す flag とアドレス(`ch32rv-bootloader://WAIT_FOR_BOOT`、`ch32rv-app://`、`--unprotect` など)、OEP host の版。どれかが動くなら ch32rv の 1.0 を待つ。
+- [x] (2026-12-30: [core] は変えたいものは無い、[oep] は台帳に変更は無くホストの側の変更の予定も無い、device-data は c3ed950 に合わせた) 1.0.0 を出す前に一緒に凍結するもの: device-data の名前(chip / family / variant)、ArduinoCore-CH32RV が渡す flag とアドレス(`ch32rv-bootloader://WAIT_FOR_BOOT`、`ch32rv-app://`、`--unprotect` など)、OEP host の版。どれかが動くなら ch32rv の 1.0 を待つ。
   - ArduinoCore-CH32RV の側(2026-12-29、[core] の返事): 変えたいものは無い。コアと試験が使っているものは次のとおりで、ch32rv の側で変えるときは先に知らせ、platform.txt と同時に直す。
     - subcommand と flag: `flash`(`--format elf --chip --reset run --confirm-run --non-interactive --progress none --verbose --erase chip --unprotect --probe`、試験で `--before halt`)、`isp flash`(`--entry auto --device`)、`boot dfu` / `boot hid` / `boot iap flash`(`--device`、dfu は `--format elf --chip` も)、`ota flash`(`--format elf --chip --password= --device`)、`arduino discovery`、`arduino monitor --protocol`、OpenOCD の引数での GDB サーバー(`--file ch32rv:chip=` / `ch32rv:probe=`)。試験で `write word:… --at`、`reset`、`ota list`、環境変数 `CH32RV_OTA_PASSWORD`。
     - アドレス: `oep://`、`wchlink://`、`ch32rv-bootloader://WAIT_FOR_BOOT`、`ch32rv-app://`、`ch32rv-isp://`、`ch32rv-hid://`、`ch32rv-iap://`、`ch32rv-ota://`。
@@ -126,7 +126,7 @@ OEP v1 に合わせること(oep-spec はタグを付けず commit で指し、�
 未確認のまま 1.0.0 を出してよいもの(2026-12-22、ユーザーの判断):
 
 - アプリ経由の `isp` で、5 秒待っても bootloader が来ずアプリが同じ位置に残っているときの頼み直し(0.37.0)。
-- macOS の DFU と WCH-Link、arm の実機(README に experimental と書く)。
+- macOS の DFU(README に未検証と書く)、arm の実機(README に experimental と書く)。macOS の WCH-Link は 2026-12-30 に実機で通った。
 
 済:
 

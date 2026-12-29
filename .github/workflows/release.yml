@@ -138,7 +138,7 @@ jobs:
           text = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8")
           m = re.search(rf"^## {re.escape(version)}\b[^\n]*\n(?P<body>.*?)(?=^## |\Z)", text, re.S | re.M)
           notes = m.group("body").strip() if m else ""
-          body = "Verified on Linux x86_64 and Windows x86_64; macOS and arm binaries are experimental."
+          body = "Verified on Linux x86_64, Windows x86_64 and macOS (Apple Silicon); the Linux and Windows arm binaries are experimental."
           body += f"\n\n## Changelog\n\n{notes}" if notes else "\n\nSee CHANGELOG.md."
           pathlib.Path(out).write_text(body + "\n", encoding="utf-8")
           PY

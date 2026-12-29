@@ -20,9 +20,11 @@ management, a built-in device database, and the Arduino IDE integration protocol
 > **Verified scope.** Exercised end-to-end on the bench with CH32V003, V006, V103, V203, V205,
 > V307, X035, X315, L103 and H417. A family without WCH's flash loader stub is programmed with
 > ch32rv's own RAM loader (the same loader writes through OEP probes).
-> Prebuilt binaries are provided for Linux / macOS / Windows; **Linux x86_64 and Windows
-> x86_64 are verified**, macOS and the arm targets are **experimental** (on macOS, writing through
-> the USB ISP and HID bootloaders has been run; the rest has not been validated on real hardware). On Windows it works with WCH's stock driver as installed by WCH-LinkUtility — **no Zadig
+> Prebuilt binaries are provided for Linux / macOS / Windows; **Linux x86_64, Windows
+> x86_64 and macOS (Apple Silicon) are verified** (on macOS: flashing, monitor and gdb through a
+> WCH-Link, a WCH-LinkE and an OEP probe, and writing through the USB ISP and HID bootloaders; DFU
+> and network OTA have not been run there). The Linux and Windows arm targets are **experimental**
+> (not validated on real hardware). On Windows it works with WCH's stock driver as installed by WCH-LinkUtility — **no Zadig
 > / WinUSB swap needed** (see [Windows](#windows-usb-driver)).
 
 ## Install
