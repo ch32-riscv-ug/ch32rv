@@ -665,7 +665,36 @@ impl WchLink {
     /// en: GetProbeInfo (`0x81 0x0d 0x01 0x01`): firmware version and hardware variant.
     /// Status: verified against live Link(CH549) + LinkE on 2026-09-01.
     /// ja: GetProbeInfo。firmware 版と型番。2026-09-01 に実機 Link + LinkE で検証済み。
+    ///
+    /// en: The first command of every connection. A host killed in the middle of a command leaves
+    /// its reply in the probe, and the next host then reads that, or its own reply cut to the
+    /// other's length (`82 0d 04 02`, `ff`; CH549 Links, 1 in 40 kills). What is left is read
+    /// away and the question asked again.
+    /// ja: 接続ごとの最初のコマンド。途中で強制終了されたホストの返事が probe に残っていると、次の
+    /// ホストはそれか、その長さに切れた自分の返事を読む(CH549 の Link で、40 回に 1 回)。残りを
+    /// 読み捨てて聞き直す。
     pub fn probe_info(&mut self) -> Result<ProbeInfo, WchLinkError> {
+        let mut answer = self.probe_info_once();
+        for _ in 0..3 {
+            if !matches!(answer, Err(WchLinkError::UnexpectedResponse(_))) {
+                break;
+            }
+            let mut left = [0u8; 64];
+            for _ in 0..8 {
+                if self
+                    .iface
+                    .read(&mut left, Duration::from_millis(20))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            answer = self.probe_info_once();
+        }
+        answer
+    }
+
+    fn probe_info_once(&mut self) -> Result<ProbeInfo, WchLinkError> {
         let payload = self.command(&Request::probe_info())?;
         if payload.len() < 3 {
             return Err(WchLinkError::UnexpectedResponse(payload));

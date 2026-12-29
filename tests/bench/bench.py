@@ -287,6 +287,26 @@ def gdb_late(b):
     need(values(text, "a0")[0] == A0, "wrong a0")
 
 
+def gdb_busy(b):
+    """A second gdb on a board that is being debugged shows why it is refused."""
+    first = subprocess.Popen(b.gdb_argv(["shell " + ("ping -n 30 127.0.0.1" if WINDOWS else "sleep 30")]),
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             start_new_session=not WINDOWS)
+    try:
+        # Another command is refused only once the first session holds the board.
+        end = time.monotonic() + 15
+        while b.run([b.tool, "target", "info", "--probe", b.address, "--non-interactive"])[0] != 13:
+            need(time.monotonic() < end and first.poll() is None, "the first gdb never held the board")
+            time.sleep(0.2)
+        _, text, _, _ = b.run(b.gdb_argv([]))
+        need("device-busy" in text and "is debugging" in text, f"gdb did not show the reason: {text.strip()[-300:]}")
+    finally:
+        kill(first.pid)
+        first.wait()
+    b.cli("reset", "--confirm-run")
+    b.must_run()
+
+
 def killed_debugger(b):
     """gdb, its server and the broker end at once with a breakpoint set: reset, flash and the
     next session each make the program run again. On a part without hardware triggers the
@@ -383,7 +403,7 @@ def boot_area(b):
 
 
 CASES = {f.__name__.replace("_", "-"): f for f in (
-    flash, flash_again, reset, not_running, gdb, gdb_load, bad_address, gdb_late,
+    flash, flash_again, reset, not_running, gdb, gdb_load, bad_address, gdb_late, gdb_busy,
     killed_debugger, killed_broker, core1, boot_area)}
 
 

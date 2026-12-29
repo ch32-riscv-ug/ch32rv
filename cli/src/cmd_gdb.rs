@@ -29,6 +29,18 @@ use crate::cmd_probe::{fail, fail_with_candidates, mode_str, select_entry};
 use crate::oep::OepAddr;
 
 pub fn gdb(cli: &Cli, args: &GdbArgs) -> ExitCode {
+    let code = attach_and_serve(cli, args);
+    // en: GDB speaks first, and what it said is unread when the session could not start. Left so,
+    // the end of this process is a connection reset to GDB, which then shows that alone and not
+    // the reason on stderr. ja: 始められなかったとき、GDB の最初の言葉を読まずに終わると、GDB には
+    // 接続のリセットに見え、stderr の理由を表示しない。
+    if args.pipe && code != ExitCode::SUCCESS {
+        opening(&mut GdbConn::pipe());
+    }
+    code
+}
+
+fn attach_and_serve(cli: &Cli, args: &GdbArgs) -> ExitCode {
     // en: Always a broker's client - an OEP probe's, or the WCH-Link's (started when none runs) -
     // so that a monitor on the same probe (the IDE keeps one open while debugging) and the
     // session share it.
