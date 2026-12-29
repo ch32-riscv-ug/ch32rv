@@ -622,7 +622,7 @@ ch32rv -s <dir> -f <file>... -c "gdb_port pipe|<N>" ...      (OpenOCD の引数�
 - **gdb が走っている間、同じ probe にほかのコマンドは attach できない**(`flash`、`target info`、2 つ目の `gdb` など。exit 13 で gdb の pid を名指してすぐ断る)。ブローカーは 1 本の接続を全 client に貸すので、別のコマンドの halt / resume / 書き込みが session の Debug Module の手順の間に入ると壊れた(1 回目の `arduino-cli debug` の server が残ったまま 2 回目を始め、flash breakpoint の page 書き込みの途中で cmderr 4。2026-11-30)。monitor の console は attach しないので流れ続ける。ほかのコマンドも走る間は同じ hold を持つので、gdb はそれを `--lock-timeout` まで待つ。
 - `--probe` が無ければ、つながっている debug probe(RISC-V モードの WCH-Link と USB の OEP の probe を合わせて)が 1 台ならそれを使う。2 台以上なら候補を出して exit 14。
 - `--pipe`: TCP でなく stdin/stdout で GDB と話す(`target extended-remote | ch32rv gdb --pipe`)。ログは stderr。GDB が終わって stdin が閉じたら抜ける。
-- **GDB が居なくなったら終わる**(exit 0): `detach` / `kill` のほか、接続を閉じただけ(`disconnect`、GDB が落ちた)でも同じ。プログラムの実行中でもすぐ気づく。残った breakpoint(hardware trigger、RAM、flash)をすべて外し、止まっていれば走らせてから抜ける。
+- **GDB が居なくなったら終わる**(exit 0): `detach` / `kill` のほか、接続を閉じただけ(`disconnect`、GDB が落ちた)でも同じ。プログラムの実行中でもすぐ気づく。残った breakpoint(hardware trigger、RAM、flash)をすべて外し、止まっていれば走らせてから抜ける。サーバーごと落とされたとき(Windows では gdb が終わると pipe の子も落ちる)は外せず、hardware trigger は system reset でも flash の書き込みでも消えない。そこで次の `flash`・`reset`(走らせるとき)・gdb の接続が、debug mode に入る trigger を消し、`note: took out …` と伝える(CH32V305 で、番地 0 の trigger がリセットのたびに最初の命令で止めた。2026-12-29)。
 - `--reset-halt`: GDB がつながったら target を reset し、リセットベクタで止めてから相手をする(probe-rs の `gdb --reset-halt` と同じ意味)。riscv-dm の reset(halt)。
 - `--no-flash`: `load`(vFlash)を断る(GDB はエラーを出す)。
 - **`load`**: GDB に memory map(code flash を 0x0000_0000 の別名と 0x0800_0000 に。大きさは DB の型番、消去単位は loader の page。ほかは RAM)を渡し、vFlash で受ける。書き込みは `flash` と同じ RAM loader(reset-halt してから書き、照合する)。書き込みの後、core の設定(ebreak、trigger)を入れ直す。

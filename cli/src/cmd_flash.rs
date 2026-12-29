@@ -2306,20 +2306,46 @@ pub(crate) fn soft_reset_and_run(session: &mut Session) -> Result<(), String> {
 /// soft reset leaves the H417's core 0 halted).
 /// ja: raw link 版(SDI 転送と直接の gdb は Session を持たない)。reset → 確認 → 止まっていれば resume。
 pub(crate) fn soft_reset_and_run_link(link: &mut ch32rv_wchlink::WchLink) -> Result<(), String> {
+    // en: Breakpoints a killed debugger left outlast the reset, so out with them first (not on a
+    // replay: the recordings are older than this).
+    // ja: 落ちたデバッガの breakpoint は reset の後も残るので、先に消す(再生ではしない)。
+    let looked = clear_left_triggers(link);
     link.soft_reset()
         .map_err(|e| format!("could not reset the target: {e}"))?;
     // Give the hart a moment to come out of reset before judging its state.
     std::thread::sleep(Duration::from_millis(20));
-    let mut dm = ch32rv_dmi::DebugModule::new(link);
-    dm.ack_have_reset()
-        .map_err(|e| format!("the target did not acknowledge its reset: {e}"))?;
-    match dm.is_running() {
-        Ok(true) => Ok(()),
-        // Halted on reset (or the DM could not tell): a resume request is what releases it.
-        Ok(false) | Err(_) => dm
-            .resume()
-            .map_err(|e| format!("could not start the program after the reset: {e}")),
+    let running = {
+        let mut dm = ch32rv_dmi::DebugModule::new(link);
+        dm.ack_have_reset()
+            .map_err(|e| format!("the target did not acknowledge its reset: {e}"))?;
+        dm.is_running()
+    };
+    if matches!(running, Ok(true)) {
+        return Ok(());
     }
+    // One that ran before the reset could not be looked at then.
+    if !looked {
+        clear_left_triggers(link);
+    }
+    // Halted on reset (or the DM could not tell): a resume request is what releases it.
+    ch32rv_dmi::DebugModule::new(link)
+        .resume()
+        .map_err(|e| format!("could not start the program after the reset: {e}"))
+}
+
+/// en: Take out the hardware breakpoints a debugger left, if the hart is halted (its CSRs answer
+/// only then), and say so. False when it was not looked at.
+/// ja: hart が止まっていれば、残った hardware breakpoint を消して伝える。見ていなければ false。
+pub(crate) fn clear_left_triggers<T: ch32rv_dmi::DtmAccess>(dtm: &mut T) -> bool {
+    if ch32rv_usb::replay::active() {
+        return true;
+    }
+    let mut dm = ch32rv_dmi::DebugModule::new(dtm);
+    if !matches!(dm.is_halted(), Ok(true)) {
+        return false;
+    }
+    crate::cmd_gdb::told_left_triggers(dm.clear_left_triggers());
+    true
 }
 
 /// en: confirm-run: sample whether the target is actually executing. `status` checks the
@@ -2366,14 +2392,16 @@ fn at_reset_vector(pc: u32) -> bool {
 }
 
 /// en: Whether `pc` lies where a flashed image runs: code flash, through its low alias or the
-/// 0x0800_0000 window (`flash` bytes of it); on a CH32H417 also RAM_CODE (0x2010_0000, where
+/// 0x0800_0000 window (`flash` bytes of it); on a CH32H417 also ITCM (0x200A_0000, a V5F build)
+/// and RAM_CODE (0x2010_0000, where
 /// the boot copies the code and it runs - ch32rv's loader at 0x2012_0000 is not that). SRAM
 /// elsewhere means the program never left a reset stub or loader.
 /// ja: pc がイメージの走る場所か。code flash(別名と 0x0800_0000)、H417 は RAM_CODE も。
 fn pc_runs_the_image(p: u32, flash: u32, h417: bool) -> bool {
     p < flash
         || (0x0800_0000..0x0800_0000u32.saturating_add(flash)).contains(&p)
-        || (h417 && (0x2010_0000..0x2012_0000).contains(&p))
+        || (h417
+            && ((0x2010_0000..0x2012_0000).contains(&p) || (0x200A_0000..0x200C_0000).contains(&p)))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4060,6 +4088,8 @@ mod tests {
         assert!(runs(0x0803_0000, 288 * 1024, false));
         // A CH32H417 runs its code from RAM_CODE; elsewhere in SRAM is a stub or the loader.
         assert!(runs(0x2010_03b0, 960 * 1024, true));
+        assert!(runs(0x200a_1840, 960 * 1024, true));
+        assert!(!runs(0x200c_0000, 960 * 1024, true));
         assert!(!runs(0x2012_0004, 960 * 1024, true));
         assert!(!runs(0x2010_03b0, 64 * 1024, false));
     }

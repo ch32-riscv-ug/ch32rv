@@ -171,6 +171,15 @@ pub(crate) fn listen(cli: &Cli, args: &GdbArgs) -> Result<Peer, ExitCode> {
     Ok(Peer::Tcp(stream))
 }
 
+/// Say that hardware breakpoints an earlier debugger had left were taken out.
+pub(crate) fn told_left_triggers(n: u32) {
+    if n > 0 {
+        eprintln!(
+            "note: took out {n} hardware breakpoint(s) an earlier debugger had left (they outlast a reset and stop the program)"
+        );
+    }
+}
+
 /// en: Serve one GDB session on `stream` until the client leaves, then take out every breakpoint
 /// it left (a GDB that was killed removes none). The caller detaches.
 /// ja: `stream` で GDB の session を 1 つ、client が抜けるまで。最後に、残った breakpoint を
@@ -182,6 +191,7 @@ pub(crate) fn run_session<T: ch32rv_dmi::DtmAccess>(
 ) -> ExitCode {
     const CMD: &str = "gdb";
     let hw = target.hw_trigger_count();
+    told_left_triggers(target.left_triggers());
     let flash_bp = target.flash_breakpoints_supported();
     eprintln!(
         "gdb: attached, {hw} hardware breakpoint slot(s){}",

@@ -1963,6 +1963,7 @@ fn flash_attached(
     }
     if args.reset == ch32rv_contract::policy::ResetPolicy::Run {
         crate::cmd_target::clear_reset_flags(&mut t, &family);
+        crate::cmd_flash::clear_left_triggers(&mut t);
         // `--confirm-run` asks the probe to check that the hart runs (exit 50 when it does not).
         let mode = if args.confirm_run.is_some() {
             ResetMode::RunVerified
@@ -3344,6 +3345,10 @@ pub(crate) fn reset(cli: &Cli, args: &crate::args::ResetArgs, a: &OepAddr) -> Ex
         } else {
             ResetMode::Run
         };
+        // Breakpoints a killed debugger left outlast the reset; only a halted hart shows them.
+        if ch32rv_dmi::DebugModule::new(&mut x.t).halt().is_ok() {
+            crate::cmd_flash::clear_left_triggers(&mut x.t);
+        }
         let (ok, pc) = match x.t.reset(mode) {
             Ok(r) => (true, r.pc),
             Err(ch32rv_dmi::DmiError::NotReached(_)) if mode == ResetMode::RunVerified => {

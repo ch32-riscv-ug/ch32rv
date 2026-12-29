@@ -556,6 +556,33 @@ impl<'a, T: DtmAccess> DebugModule<'a, T> {
         count
     }
 
+    /// en: Take out the hardware breakpoints a debugger left: every trigger set to enter debug mode.
+    /// They outlast a system reset and a flash write, and only a power cycle clears them; one at
+    /// the reset vector held a CH32V305 at address 0 until then (a GDB that ended without detaching,
+    /// its server with it; Windows bench, 2026-12-29). A program's own triggers (action 0, an
+    /// exception) are left. Returns how many. The hart must be halted; 0 with no trigger module.
+    /// ja: デバッガが残した hardware breakpoint(debug mode に入る trigger)を消す。system reset でも
+    /// flash の書き込みでも消えず、リセットの番地のものは電源を切るまで起動を止めた。プログラム自身の
+    /// trigger(例外)は残す。hart は halt 済みで。
+    pub fn clear_left_triggers(&mut self) -> u32 {
+        const TDATA1: u16 = 0x7a1;
+        let mut cleared = 0;
+        for slot in 0..self.hw_trigger_count() {
+            let Ok((t1, _)) = self.read_trigger(slot) else {
+                break;
+            };
+            // mcontrol, action 1 (debug mode), and any of execute / store / load.
+            let set = t1 >> 28 == 2 && (t1 >> 12) & 0xf == 1 && t1 & 0b111 != 0;
+            if set && self.write_reg(RegName::Csr(TDATA1), 0).is_ok() {
+                cleared += 1;
+            }
+        }
+        if cleared > 0 {
+            let _ = self.write_reg(RegName::Csr(0x7a0), 0);
+        }
+        cleared
+    }
+
     /// en: Program hardware trigger `slot` as an execute breakpoint at `addr` (mcontrol type 2:
     /// action=enter-debug, match=exact, execute, m/s/u). The hart must be halted.
     /// ja: HW trigger `slot` を `addr` の実行 breakpoint に設定(mcontrol type2)。halt 済みで。

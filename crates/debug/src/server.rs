@@ -105,6 +105,8 @@ pub struct Ch32Target<T: DtmAccess> {
     breakpoints: Vec<SwBp>,
     hw_breakpoints: Vec<HwBp>,
     hw_trigger_count: u32,
+    /// Hardware breakpoints an earlier debugger had left, taken out at the attach.
+    left_triggers: u32,
     /// Number of integer GPRs the core exposes: 16 on RV32E (misa.E, e.g. CH32V003), else 32.
     /// Reading a non-existent GPR via an abstract command raises cmderr, so we must not touch
     /// x16..x31 on an RV32E hart.
@@ -175,6 +177,7 @@ impl<T: DtmAccess> Ch32Target<T> {
             breakpoints: Vec::new(),
             hw_breakpoints: Vec::new(),
             hw_trigger_count: 0,
+            left_triggers: 0,
             gpr_count: 32,
             flash_page_size: flash.map(|(p, _)| p),
             flash_prog_mode: flash.map(|(_, m)| m).unwrap_or(FlashProgMode::PgStart),
@@ -195,6 +198,13 @@ impl<T: DtmAccess> Ch32Target<T> {
         let _ = t.dm().enable_ebreak_debug();
         let triggers = t.dm().hw_trigger_count();
         t.hw_trigger_count = triggers;
+        // What a debugger before this one left (killed without a detach): it would stop the program
+        // at an address this GDB knows nothing of.
+        t.left_triggers = if triggers > 0 {
+            t.dm().clear_left_triggers()
+        } else {
+            0
+        };
         // misa.E (bit 4) marks RV32E: only x0..x15 exist. Reading x16.. would raise cmderr.
         const MISA: u16 = 0x301;
         const MISA_E: u32 = 1 << 4;
@@ -266,6 +276,11 @@ impl<T: DtmAccess> Ch32Target<T> {
     /// Number of hardware trigger slots the core exposes (0 on V003/V2A).
     pub fn hw_trigger_count(&self) -> u32 {
         self.hw_trigger_count
+    }
+
+    /// Hardware breakpoints an earlier debugger had left, taken out at the attach.
+    pub fn left_triggers(&self) -> u32 {
+        self.left_triggers
     }
 
     fn dm(&mut self) -> DebugModule<'_, T> {
@@ -1116,6 +1131,27 @@ mod tests {
         fn dmi_nop(&mut self) -> Result<(), DmiError> {
             Ok(())
         }
+    }
+
+    /// A server that ended with its GDB (both killed) cleared nothing: the next one does, and keeps
+    /// what the program set for itself.
+    #[test]
+    fn breakpoints_left_by_a_killed_server_go_at_the_next_attach() {
+        let mut core = Core {
+            tdata: [
+                [0x2010_104c, 0],
+                [0x2000_004c, 0x300],
+                [0, 0],
+                [0x2800_105a, 0x400],
+            ],
+            ..Default::default()
+        };
+        let t = Ch32Target::new(&mut core, None).unwrap();
+        assert_eq!(t.left_triggers(), 2);
+        assert_eq!(t.dtm.tdata[0][0], 0);
+        assert_eq!(t.dtm.tdata[1][0], 0x2000_004c);
+        assert_eq!(t.dtm.tdata[3][0], 0);
+        assert_eq!(t.dtm.tselect, 0);
     }
 
     /// GDB gone without removing its breakpoints (killed), with the program
