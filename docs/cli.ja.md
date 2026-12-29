@@ -203,7 +203,7 @@ chip = "CH32V203C8T6"
 
 - どの経路でも、開いたら confirm と fn 0 の describe の unit_id が `<probe>` と同じか(大小は区別しない)を確かめ、違えば使わない(書込みなどの前に止まる)。
 - 住所は `?` から後を先に外してから、場所を `/` で割る(`tty:` の値は `/` を含む)。`via` の値の `?`、`#`、`&`、`%`、空白は `%XX` で書く。query は `via` の 1 つだけで、知らない名前の query を持つ住所は exit 2 で断る。
-- ブローカーの key(この PC での probe の持ち主)は unit_id で決まり、`via` によらない(docs/oep-host.ja.md §7.2)。すでに動いているブローカーが別の経路で probe を持っているとき、`via` を付けた住所はその経路を守れないので exit 13 で断る(`via` 無しならそのブローカーを使う)。
+- ブローカーの key(この PC での probe の持ち主)は unit_id で決まり、`via` によらない(docs/oep-host.ja.md §7.2)。すでに動いているブローカーが別の経路で probe を持っているとき、`via` を付けた住所はその経路を守れないので、`--lock-timeout` までブローカーが終わるのを待ち(最後のコマンドの少し後に終わる)、終わらなければ exit 13 で断る(`via` 無しならそのブローカーを使う)。
 - `probe list` / `target list` / discovery は、`via` の無い形を 1 つの場所につき 1 行出す。
 - unit_id を知らないときは、serial port の path をそのまま `--probe` に渡してよい(道具の便利機能)。WCH-Link のものでない serial port は OEP の probe として開く(unit_id は確かめない)。
 - 環境変数 `CH32RV_OEP_TRANSPORT` は無い(`via=bulk|hid|cdc` で選ぶ)。

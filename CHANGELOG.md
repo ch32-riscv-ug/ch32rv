@@ -26,6 +26,15 @@
 - (EN) Fix: `target info` over a WCH-LinkE could leave a CH32V00x stopped until its reset, and a sketch with a software USB dropped off the PC (every time on a CH32V006). The probe asks the core to run only once when it lets it go, and this chip does not always take the first request; the core is now running before the probe lets it go. The commands that stop it on purpose (`dbg halt`, `dbg step`, `dbg dmi write`, `reset --halt`, `flash --reset halt` / `none`) are as before.
 - (JA) 修正: WCH-LinkE での `target info` の後、CH32V00x が reset するまで止まったままになることがあった。ソフトウェア USB のスケッチは PC から外れた(CH32V006 では毎回)。probe は切り離すときに再開を 1 回しか頼まず、このチップは最初の 1 回を受け取らないことがあるため。走らせてから切り離すようにした。止めるためのコマンド(`dbg halt`・`dbg step`・`dbg dmi write`・`reset --halt`・`flash --reset halt` / `none`)の動きは今までと同じ。
 
+- (EN) Fix: on Windows, an OEP probe on USB whose serial number has lower-case letters (an ESP32's) had no serial port in ch32rv, though Windows showed one: `probe list` left it empty, `oep://<probe>?via=cdc` ended with `has no serial port`, and `arduino discovery` did not list the probe, so the IDE did not either. Windows keeps the serial number in upper case; it is now compared without regard to case.
+- (JA) 修正: Windows で、シリアル番号に英小文字のある USB の OEP の probe(ESP32 など)は、Windows に COM ポートがあっても、ch32rv では無いことになっていた。`probe list` の欄は空、`oep://<probe>?via=cdc` は `has no serial port` で終わり、`arduino discovery` にも出ないので IDE の一覧にも出なかった。Windows はシリアル番号を大文字で持つため。大文字と小文字を区別せずに比べるようにした。
+
+- (EN) `arduino discovery` also lists an OEP probe on USB that has no serial port at all (vendor bulk or HID only, as a CH32's OEP firmware may be).
+- (JA) `arduino discovery` が、serial port をまったく持たない USB の OEP の probe(vendor bulk か HID だけ。CH32 の OEP の firmware など)も出すようにした。
+
+- (EN) A command that names another route to an OEP probe (`?via=hid` right after one with `?via=bulk`) waits for the first one's broker to end, up to `--lock-timeout`, instead of failing at once with `device-busy`; and the hint for a busy probe no longer says that another host has it when it is a command on this PC.
+- (JA) OEP の probe への別の経路を名指したコマンド(`?via=bulk` の直後の `?via=hid` など)が、すぐに `device-busy` で失敗せず、前のコマンドのブローカーが終わるのを `--lock-timeout` まで待つようにした。使用中のときのヒントも、この PC のコマンドが使っているのに「別の host」と言わないようにした。
+
 ## 0.70.0 - 2026-12-26
 
 - (EN) Fix: `arduino monitor` ended when it opened while another tool was using the same OEP probe (`stopped: the probe holds its lock for another session`, after `--lock-timeout`, 10 s), for example another chip being written through it. It now says once who has the probe (`waiting: another session holds the probe (...)`), waits for as long as it takes, and starts when the probe is free; the same with a WCH-Link another ch32rv is using. With the source `auto`, the default, it was worse: the monitor stayed open and silent for good. `auto` now also says why when the probe cannot be reached at all, instead of opening. Reported by [core].

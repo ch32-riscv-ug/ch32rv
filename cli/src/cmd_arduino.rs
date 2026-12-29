@@ -226,11 +226,10 @@ fn with_this_enumeration<T: Send + 'static>(
 /// One USB OEP probe's ports (its labels read), or the unit when this user may not open it.
 fn oep_device_ports(dev: ch32rv_usb::UsbDeviceInfo) -> Vec<Value> {
     let mut out = Vec::new();
-    let Some(path) = crate::oep::oep_port(&dev) else {
-        return out;
-    };
+    // A probe without a CDC (vendor bulk / HID only) is listed too, without a serial port.
+    let path = crate::oep::oep_port(&dev);
     let id = crate::oep::probe_id(&dev);
-    let denied = no_access(&path);
+    let denied = path.as_deref().is_some_and(no_access);
     let read = if denied {
         None
     } else {
@@ -549,13 +548,13 @@ const OEP_LISTING_WITHIN: std::time::Duration = std::time::Duration::from_secs(3
 /// 一覧で代える)、その thread は待たずに放っておく。
 fn read_oep_listing_within(
     dev: ch32rv_usb::UsbDeviceInfo,
-    path: String,
+    path: Option<String>,
     within: std::time::Duration,
 ) -> Option<Vec<Value>> {
     let snapshot = ch32rv_usb::current_enumeration();
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let read = || read_oep_listing(&dev, &path);
+        let read = || read_oep_listing(&dev, path.as_deref());
         let _ = tx.send(match snapshot {
             Some(devs) => ch32rv_usb::with_enumeration(devs, read),
             None => read(),
@@ -612,15 +611,17 @@ fn port_name_ok(name: &str) -> bool {
     ch32rv_oep::config::port_line(&format!("{name}.x")).is_some()
 }
 
-fn read_oep_listing(dev: &ch32rv_usb::UsbDeviceInfo, path: &str) -> Option<Vec<Value>> {
+fn read_oep_listing(dev: &ch32rv_usb::UsbDeviceInfo, path: Option<&str>) -> Option<Vec<Value>> {
     // A LIST must stay quick: a probe that does not answer (older firmware, another framing) costs
     // two short waits, not the usual reply timeout twice.
     let mut p = crate::oep::probe_for_listing(dev)?;
-    let props = json!({
+    let mut props = json!({
         "vid": format!("0x{:04x}", dev.vid()),
         "pid": format!("0x{:04x}", dev.pid()),
-        "port": path,
     });
+    if let Some(path) = path {
+        props["port"] = path.into();
+    }
     port_entries(&mut p, &crate::oep::probe_id(dev), &props)
 }
 

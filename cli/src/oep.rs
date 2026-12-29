@@ -288,16 +288,22 @@ pub(crate) fn probe_for_listing(dev: &ch32rv_usb::UsbDeviceInfo) -> Option<Probe
     // read on those, found by the device itself.
     // ja: CDC の無い probe(CH32 の OEP の firmware の既定は vendor bulk と HID だけ)は、device
     // そのものからそれらで読む。
-    let Some(path) = oep_port(dev) else {
-        return connect_device(dev, true, true, true, Some(quick)).map(|(p, _)| p);
+    let port = oep_port(dev);
+    let broker = match &port {
+        Some(path) => crate::broker::existing_link(path),
+        None => crate::broker::existing_link_for(&crate::broker::BrokerTarget::Oep {
+            unit: probe_id(dev),
+            path: usb_place(dev),
+            via: None,
+        }),
     };
-    match crate::broker::existing_link(&path) {
+    match broker {
         Some(mut l) => {
             l.set_timeout(quick);
             Probe::connect(l).ok()
         }
         None => connect_device(dev, true, true, true, Some(quick))
-            .or_else(|| connect_serial(&path, Some(quick)).ok())
+            .or_else(|| connect_serial(&port?, Some(quick)).ok())
             .map(|(p, _)| p),
     }
 }
@@ -562,6 +568,11 @@ fn connect_serial(path: &str, timeout: Option<Duration>) -> Result<(Probe, &'sta
 /// the USB position it is found by. ja: serial port の無い probe の route の `path`(USB の位置)。
 const TOPOLOGY: &str = "topology:";
 
+/// The route `path` of a probe without a serial port ([`TOPOLOGY`]).
+fn usb_place(dev: &ch32rv_usb::UsbDeviceInfo) -> String {
+    format!("{TOPOLOGY}{}", dev.topology())
+}
+
 /// en: Connect to an OEP device on its vendor HID and / or vendor bulk interface (HID first when
 /// `hid_first`), without its serial port. HID first is for discovery's lock-free
 /// reads (oep-workflow §3.3): no other tool holds it, it does not contend with a monitor for the
@@ -638,7 +649,7 @@ pub(crate) fn resolve_oep(a: &Address) -> Result<OepAddr, String> {
         Some(path) => Ok(Route::Usb { path, via }),
         None if matches!(via, Some(Via::Cdc)) => Err(format!("OEP probe {id} has no serial port")),
         None => Ok(Route::Usb {
-            path: format!("{TOPOLOGY}{}", dev.topology()),
+            path: usb_place(&dev),
             via,
         }),
     };
@@ -816,7 +827,7 @@ fn oep_fail(cli: &Cli, cmd: &str, e: OepError) -> ExitCode {
         OepError::Locked { .. } => (
             ErrorKind::DeviceBusy,
             Some(
-                "another host holds the probe; wait for it to finish, or give a longer --lock-timeout",
+                "another program or command is using the probe; wait for it to finish, or give a longer --lock-timeout",
             ),
         ),
         OepError::Link(ch32rv_oep::link::LinkError::NotOep(_)) => (
@@ -942,7 +953,8 @@ pub(crate) fn broker_fail(cli: &Cli, cmd: &str, e: crate::broker::ClientLinkErro
 }
 
 /// The hint for a probe another host holds.
-const HELD_HINT: &str = "another host holds the probe; wait for it, or raise --lock-timeout";
+const HELD_HINT: &str =
+    "another program or command is using the probe; end it or wait for it, or raise --lock-timeout";
 
 /// en: The hint for a broker of another ch32rv. ja: 別の版の ch32rv のブローカーのときの案内。
 const OTHER_VERSION_HINT: &str = "another ch32rv (an IDE's bundled one, or one on PATH) uses the probe through its broker; close what it runs (monitor, gdb), or use that ch32rv";

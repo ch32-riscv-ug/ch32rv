@@ -135,6 +135,31 @@ enum Inner {
     Replay(crate::replay::ReplayDevice),
 }
 
+/// en: Whether a serial port's USB serial is the device's. Case aside: on Windows the port's comes
+/// from the device instance ID, which Windows keeps in upper case, and the device's from its
+/// descriptor. An OEP probe's lower-case serial never matched there, so the probe had no serial
+/// port and `arduino discovery` left it out (2026-12-29).
+/// ja: serial port の USB の serial が device のものか。大小は区別しない。Windows の port の側は
+/// instance ID(大文字にそろえて保たれる)から、device の側は descriptor から来る。小文字の serial の
+/// OEP の probe は一致せず、serial port が無いことになり、`arduino discovery` にも出なかった。
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+fn same_serial(port: Option<&str>, device: Option<&str>) -> bool {
+    match (port, device) {
+        (Some(p), Some(d)) => p.eq_ignore_ascii_case(d),
+        (p, d) => p == d,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_ports_serial_is_compared_case_aside() {
+    assert!(same_serial(Some("E4B063B49F2C"), Some("e4b063b49f2c")));
+    assert!(same_serial(Some("434A124C5596"), Some("434A124C5596")));
+    assert!(same_serial(None, None));
+    assert!(!same_serial(Some("E4B063B49F2C"), Some("e4b063b49f2d")));
+    assert!(!same_serial(Some("6"), None));
+}
+
 impl UsbDeviceInfo {
     /// en: The driver the OS bound to the whole device, when it is one ch32rv cannot open the
     /// device through, read without opening it. Windows only: a composite probe that ch32rv can
@@ -290,7 +315,9 @@ impl UsbDeviceInfo {
                 .into_iter()
                 .filter_map(|p| match p.port_type {
                     serialport::SerialPortType::UsbPort(u)
-                        if u.vid == vid && u.pid == pid && u.serial_number.as_deref() == serial =>
+                        if u.vid == vid
+                            && u.pid == pid
+                            && same_serial(u.serial_number.as_deref(), serial) =>
                     {
                         Some(p.port_name)
                     }

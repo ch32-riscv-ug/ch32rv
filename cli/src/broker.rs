@@ -798,21 +798,33 @@ fn connect_endpoint(spot: &Spot, v: &Value) -> Found {
 pub(crate) fn client_link_for(target: &BrokerTarget) -> Result<Link, ClientLinkError> {
     let spot = target.spot();
     let lock_wait = crate::oep::lock_wait();
-    if let Some(v) = read_endpoint(&spot)
-        && let Some(t) = v.get("via").and_then(Value::as_str)
-        && !target.accepts(t)
-        && other_version(&v).is_none()
-        && broker_runs(target)
-    {
-        return Err(ClientLinkError {
-            msg: format!(
-                "the probe's broker runs over {t}, not the route {} names; it ends when the last \
-                 command using the probe (monitor, gdb) ends",
-                target.selector()
-            ),
-            busy: true,
-            other_version: false,
-        });
+    // en: A broker of ours over another route than the address names: it ends a moment after its
+    // last client, so it is waited for as any other holder is. Its record is watched, not its
+    // port: a connection would keep it.
+    // ja: アドレスの選んだのと違う経路の、この版のブローカー。最後の client のあと少しで終わるので、
+    // ほかの持ち主と同じように待つ。つなぐと終わらないので、記録だけを見る。
+    let over_another_route = || {
+        read_endpoint(&spot)
+            .filter(|v| rec_alive(v) && other_version(v).is_none())
+            .and_then(|v| Some(v.get("via")?.as_str()?.to_owned()))
+            .filter(|t| !target.accepts(t))
+    };
+    if over_another_route().is_some() && broker_runs(target) {
+        let since = Instant::now();
+        while let Some(t) = over_another_route() {
+            if since.elapsed() >= lock_wait {
+                return Err(ClientLinkError {
+                    msg: format!(
+                        "the probe's broker runs over {t}, not the route {} names; it ends when \
+                         the last command using the probe (monitor, gdb) ends",
+                        target.selector()
+                    ),
+                    busy: true,
+                    other_version: false,
+                });
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
     // The other broker in the way, and since when.
     let mut other: Option<(String, Instant)> = None;
