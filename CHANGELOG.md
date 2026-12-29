@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- (EN) GDB's `watch`, `rwatch` and `awatch` (stop when a variable is written / read) work on a CH32V407 and a CH32H417 (both cores), over a WCH-Link or an OEP probe. They share the four hardware triggers with breakpoints. The other parts' triggers do not stop at data accesses - those of a CH32V205 and X315 take the setting and never stop - so GDB says there `Could not insert hardware watchpoint`, as before. Asked for by [core].
+- (JA) GDB の `watch`・`rwatch`・`awatch`(変数が書かれた・読まれたら止まる)が、CH32V407 と CH32H417(両方の core)で使えるようになった。WCH-Link でも OEP の probe でも使える。4 つの hardware trigger をブレークポイントと分け合う。ほかのチップの trigger はデータの読み書きでは止まらないので(V205 と X315 は設定を受け付けるのに止まらない)、これまでどおり GDB が `Could not insert hardware watchpoint` と断る。[core] の要望。
+
 ## 1.0.0 - 2026-12-29
 
 - (EN) Fix: `erase --all`, `flash --erase chip` and `recover --method unbrick` on a CH32H417 through a WCH-Link no longer use the Link's own chip erase; ch32rv erases the code flash itself, block by block (960 KiB in about 1.5 s). One of our CH32H417 was found with its factory bootloader erased, and such a chip no longer starts at power-on, only after a reset through a probe. `flash` can write it back now (below). What erased it is not known; this is a precaution, as the Link's erase was among what that chip had been through, and block erases have been checked to leave the bootloader alone. `erase --all` and `recover --method unbrick` on a CH32V00x, V205, X315, V407 and M030 through a WCH-Link likewise erase the code flash over the Debug Module now, as `flash --erase chip` did. Erases through an OEP probe never used the Link's. `ch32rv recover` warns of such a chip (`boot-area-empty`).

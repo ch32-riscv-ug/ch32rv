@@ -88,6 +88,8 @@ pub fn is_sdi_frame(word: u32) -> bool {
 pub(crate) const DMDATA0: u8 = 0x04;
 pub(crate) const DMDATA1: u8 = 0x05;
 const DMCONTROL: u8 = 0x10;
+/// mcontrol `match` = 1: a naturally aligned power-of-two range.
+const MATCH_NAPOT: u32 = 1 << 7;
 const DMSTATUS: u8 = 0x11;
 const DMABSTRACTCS: u8 = 0x16;
 const DMCOMMAND: u8 = 0x17;
@@ -642,6 +644,44 @@ impl<'a, T: DtmAccess> DebugModule<'a, T> {
         self.write_reg(RegName::Csr(TDATA1), MCONTROL)?;
         let kept = self.read_reg(RegName::Csr(TDATA1))?;
         Ok(kept & 0b10 != 0)
+    }
+
+    /// en: Whether trigger `slot` keeps the store and load bits, and watches a whole range (NAPOT)
+    /// or one address. None: execute only (V4C, V4F). Bits that are kept do not mean that it stops
+    /// there (CH32V205, X315: never). The slot is left off. The hart must be halted.
+    /// ja: trigger に store / load の bit が残るか、範囲(NAPOT)で見られるか。None は実行だけ。残っても
+    /// 止まるとは限らない(V205・X315 は止まらない)。
+    pub fn data_triggers(&mut self, slot: u32) -> Result<Option<bool>, DmiError> {
+        let sticks = self.set_data_trigger(slot, 0, 4, true, true)?;
+        let ranges = self.read_trigger(slot)?.0 & MATCH_NAPOT != 0;
+        self.clear_hw_breakpoint(slot)?;
+        Ok(sticks.then_some(ranges))
+    }
+
+    /// en: Trigger `slot` stops the hart right before a store to / a load from `size` bytes at
+    /// `addr` (a power of two, aligned; 1 = accesses that start at `addr`). False when the part
+    /// does not keep the bits. The hart must be halted.
+    /// ja: `addr` から `size` バイト(2 の冪、整列。1 はその番地から始まるアクセス)の store / load の
+    /// 直前で止める。bit が残らなければ false。
+    pub fn set_data_trigger(
+        &mut self,
+        slot: u32,
+        addr: u32,
+        size: u32,
+        store: bool,
+        load: bool,
+    ) -> Result<bool, DmiError> {
+        const TSELECT: u16 = 0x7a0;
+        const TDATA1: u16 = 0x7a1;
+        const TDATA2: u16 = 0x7a2;
+        let kinds = u32::from(store) << 1 | u32::from(load);
+        // As an execute breakpoint's (type 2, dmode, action 1, m / s / u).
+        let ranged = if size > 1 { MATCH_NAPOT } else { 0 };
+        self.write_reg(RegName::Csr(TSELECT), slot)?;
+        self.write_reg(RegName::Csr(TDATA1), 0)?;
+        self.write_reg(RegName::Csr(TDATA2), addr | (size / 2).saturating_sub(1))?;
+        self.write_reg(RegName::Csr(TDATA1), 0x2800_1058 | ranged | kinds)?;
+        Ok(self.read_reg(RegName::Csr(TDATA1))? & 0b11 == kinds)
     }
 
     /// Read back a trigger slot's tdata1/tdata2 (for diagnostics). The hart must be halted.

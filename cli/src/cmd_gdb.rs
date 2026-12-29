@@ -207,8 +207,12 @@ pub(crate) fn run_session<T: ch32rv_dmi::DtmAccess>(
     let flash_bp = target.flash_breakpoints_supported();
     eprintln!(
         "gdb: attached, {hw} hardware breakpoint slot(s){}",
-        if hw > 0 {
-            " (plain `break` on flash auto-uses a hardware trigger)".to_owned()
+        if target.watchpoints_supported() {
+            " (plain `break` on flash auto-uses a hardware trigger; `watch` takes them too)"
+                .to_owned()
+        } else if hw > 0 {
+            " (plain `break` on flash auto-uses a hardware trigger; they cannot `watch` data)"
+                .to_owned()
         } else if flash_bp {
             " (no trigger module; a `break` on flash is written into the flash page when the \
              program runs on, which wears the flash)"
@@ -530,6 +534,16 @@ impl<T: ch32rv_dmi::DtmAccess> BlockingEventLoop for Ch32EventLoop<T> {
             // Poll the core.
             match target.is_halted() {
                 Ok(true) => {
+                    if let Some((kind, addr)) = target
+                        .at_watchpoint()
+                        .map_err(WaitForStopReasonError::Target)?
+                    {
+                        return Ok(Event::TargetStopped(SingleThreadStopReason::Watch {
+                            tid: (),
+                            kind,
+                            addr,
+                        }));
+                    }
                     let other = target
                         .at_other_address_breakpoint()
                         .map_err(WaitForStopReasonError::Target)?;

@@ -29,9 +29,11 @@ WINDOWS = os.name == "nt"
 # A gdb command that keeps the session open until it is killed.
 HOLD = "shell " + ("ping -n 60 127.0.0.1" if WINDOWS else "sleep 60")
 ADDRESS = re.compile(r"(wchlink://[0-9A-Fa-f]{12}|oep://[0-9a-f]{12,16}(/[A-Za-z0-9_-]+)?)")
-BOARD_KEYS = {"name", "address", "expect", "skip", "core1_elf", "core1_break"}
+BOARD_KEYS = {"name", "address", "expect", "skip", "core1_elf", "core1_break", "core1_watch"}
 # en: The parts with 16 registers (rv32e). ja: レジスタが 16 本の石(rv32e)。
 RV32E = ("CH32V00",)
+# en: The parts whose triggers can watch data. ja: 変数の読み書きで止められる石。
+WATCHES = ("CH32V407", "CH32H417")
 
 
 class Failed(Exception):
@@ -275,6 +277,52 @@ def gdb_other_address(b):
     b.must_run()
 
 
+def gdb_watch(b):
+    """watch / rwatch / awatch on a loop in RAM: each write to the variable stops, by whichever
+    store; a part whose triggers cannot watch data refuses, and the session goes on."""
+    # A CH32H417 has no RAM at 0x20000000.
+    ram = 0x20120400 if b.family.startswith("CH32H417") else 0x20000400
+    var = ram + 0x40
+    # addi a3,a3,1; sw a3,0(a2); sb a3,5(a2); lw a4,8(a2); j .-16
+    code = (0x00168693, 0x00D62023, 0x00D602A3, 0x00862703, 0xFF1FF06F)
+    setup = ["break *tick", "continue", "delete"]
+    setup += [f"set *(unsigned*){ram + 4 * i:#x} = {w:#x}" for i, w in enumerate(code)]
+    setup += [f"set *(unsigned*){var + 4 * i:#x} = 0" for i in range(4)]
+    setup += [f"set $a2 = {var:#x}", "set $a3 = 0x100", f"set $pc = {ram:#x}"]
+    where = 'printf "at=%u\\n", $pc'
+    count = 'printf "a3=%u\\n", $a3'
+    able = b.family.startswith(WATCHES)
+    if not able:
+        text, _ = b.gdb_do(*setup, f"watch *(int*){var:#x}", "continue", "delete", count, "detach")
+        need("Could not insert hardware watchpoint" in text, f"watch was not refused: {text[-300:]}")
+        need(values(text, "a3")[0] == 0x100, "the program ran on after the refusal")
+        b.cli("reset", "--confirm-run")
+        b.must_run()
+        return
+    text, took = b.gdb_do(
+        *setup,
+        f"watch *(int*){var:#x}", "continue", count, "continue", count, "delete",
+        # One byte in the middle of a word, with a second watchpoint set.
+        f"watch *(unsigned char*){var + 5:#x}", f"rwatch *(int*){var + 8:#x}",
+        "continue", where, "continue", where, "continue", where, "delete",
+        f"awatch *(int*){var + 8:#x}", "continue", where, "delete",
+        "stepi", count, "detach", timeout=90)
+    need("Could not insert" not in text, f"watch was refused: {text[-300:]}")
+    rounds = values(text, "a3")
+    need(rounds[:2] == [0x101, 0x102], f"two writes, but the loop's counter was {rounds[:2]}")
+    news = [int(v) for v in re.findall(r"New value = (\d+)", text)]
+    need(news[:2] == [0x101, 0x102], f"the new values were {news}")
+    places = [v - ram for v in values(text, "at")]
+    # Right after the store (GDB steps over it); a load is told before or after it.
+    need(places[0] == 12 and places[1] in (12, 16) and places[2] == 12 and places[3] in (12, 16),
+         f"stopped at {places}")
+    need(text.count("Hardware read watchpoint") >= 2 and "Hardware access (read/write) watchpoint" in text,
+         "the kinds of the stops are not told")
+    need(took < 20, f"the session took {took:.1f} s (limit 20 s)")
+    b.cli("reset", "--confirm-run")
+    b.must_run()
+
+
 def gdb_load(b):
     text, _ = b.gdb_do("monitor reset halt", "load", "monitor reset halt", "break *tick", "continue",
                        'printf "one=%u\\n", $s0', "delete", "detach")
@@ -402,6 +450,10 @@ def core1(b):
                            'printf "stopped=%u\\n", $pc', "continue", "delete", "detach", elf=elf,
                            extra=("--core", "1"))
         need(len(re.findall(r"Breakpoint 1, ", text)) == 2, f"not two stops: {text[-300:]}")
+        if "core1_watch" in b.conf:
+            text, _ = b.gdb_do("monitor reset halt", f"watch {b.conf['core1_watch']}", "continue", "continue",
+                               "delete", "detach", elf=elf, extra=("--core", "1"))
+            need(text.count("New value = ") == 2, f"not two writes seen: {text[-300:]}")
         b.cli("reset", "--confirm-run")
     finally:
         b.cli("flash", str(IMAGE), "--confirm-run")
@@ -426,7 +478,7 @@ def boot_area(b):
 
 
 CASES = {f.__name__.replace("_", "-"): f for f in (
-    flash, flash_again, reset, not_running, gdb, gdb_other_address, gdb_load, bad_address, gdb_late, gdb_busy,
+    flash, flash_again, reset, not_running, gdb, gdb_other_address, gdb_watch, gdb_load, bad_address, gdb_late, gdb_busy,
     killed_debugger, killed_broker, core1, boot_area)}
 
 

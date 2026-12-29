@@ -3161,7 +3161,7 @@ pub(crate) fn gdb(cli: &Cli, args: &crate::args::GdbArgs, a: &OepAddr) -> ExitCo
                 .map_or(GDB_UNKNOWN_FLASH, |(f, _)| f),
             block: host.plan.map_or(256, |p| p.page),
         };
-        let in_ram = x.family.as_deref() == Some("CH32H417");
+        let family = x.family.clone();
         let record = ch32rv_usb::runtime_dir().join(format!("{}.flashbp", hold_key(a)));
         if x.core == 0 {
             return serve_gdb(
@@ -3170,7 +3170,7 @@ pub(crate) fn gdb(cli: &Cli, args: &crate::args::GdbArgs, a: &OepAddr) -> ExitCo
                 flash,
                 Box::new(host),
                 map,
-                in_ram,
+                family.as_deref(),
                 record,
                 stream,
             );
@@ -3210,7 +3210,7 @@ pub(crate) fn gdb(cli: &Cli, args: &crate::args::GdbArgs, a: &OepAddr) -> ExitCo
             flash,
             Box::new(GdbHost1 { host, start: None }),
             map,
-            in_ram,
+            family.as_deref(),
             record,
             stream,
         )
@@ -3225,7 +3225,7 @@ fn serve_gdb<T: ch32rv_dmi::DtmAccess>(
     flash: Option<(u32, ch32rv_dmi::FlashProgMode)>,
     host: Box<dyn ch32rv_debug::Host<T>>,
     map: ch32rv_debug::FlashMap,
-    code_in_ram: bool,
+    family: Option<&str>,
     record: std::path::PathBuf,
     stream: crate::cmd_gdb::Peer,
 ) -> ExitCode {
@@ -3237,7 +3237,9 @@ fn serve_gdb<T: ch32rv_dmi::DtmAccess>(
                     "note: took breakpoints out of {back} flash page(s) that a killed debugger had left (they outlast a reset and stop the program)"
                 );
             }
-            t.with_host(host, map).code_in_ram(code_in_ram)
+            t.with_host(host, map)
+                .code_in_ram(family == Some("CH32H417"))
+                .watchpoints(family.is_some_and(ch32rv_debug::data_triggers_fire))
         }
         Err(e) => {
             return fail(

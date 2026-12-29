@@ -45,13 +45,14 @@ core1_elf = "/path/to/v5f-sketch.elf"      # CH32H417 だけ。core 1 で loop()
 | `not-running` | 最初の命令で落ち続けるプログラムを「走っていない」と判定する(exit 50)。直前の GDB のブローカーが残っていても同じ。そこで stepi しても GDB の session が切れない |
 | `gdb` | ブレークポイントで 2 周続けて止まり、1 命令進み、切り離した後も走る |
 | `gdb-other-address` | flash の同じ page に、2 通りの番地(0x18 と 0x08000018)でブレークポイントを置いても、continue が毎回戻り、外した後の flash が元どおり |
+| `gdb-watch` | RAM の変数を `watch` / `rwatch` / `awatch` で見張り、書き込みのたびに止まる(1 バイトだけの書き込み、2 つ同時も)。止まれない石(V407・H417 以外)では GDB が断り、session は続く |
 | `gdb-load` | `load` と `monitor reset halt` の後、最初の 1 周目で止まる |
 | `bad-address` | 無い番地を見たり書いたりしても a0・mcause・mtval が変わらない。CH32V103 は、どの番地を読んでも例外にならないので流さない |
 | `gdb-late` | サーバーの返事が 6 秒遅れても GDB がつながる |
 | `gdb-busy` | ほかの GDB が使用中の板に GDB をつなぐと、断る理由が GDB の画面に出る |
 | `killed-debugger` | ブレークポイントを置いたまま GDB・サーバー・ブローカーを強制終了した後、reset / flash / 次の GDB のどれでも元どおり走り、待たされない。ハードウェアトリガの無い石では flash と次の GDB(ブレークポイントが flash に書かれていて、reset では消えない) |
 | `killed-broker` | ブローカーだけを強制終了した後、次の GDB が 3 秒以内に始まる |
-| `core1` | CH32H417 の core 1 で、スケッチのブレークポイントに 2 回止まる |
+| `core1` | CH32H417 の core 1 で、スケッチのブレークポイントに 2 回止まる。`core1_watch` に変数の名前があれば、その変数への書き込みでも 2 回止まる |
 | `boot-area` | CH32H417 の BOOT 領域に同じ中身を渡すと何も書かず、違う中身は断る(exit 24) |
 
 失敗したケースの後は、試験用のプログラムを書き直してから次へ進む(表の `recover-…`)。

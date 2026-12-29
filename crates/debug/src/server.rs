@@ -26,7 +26,8 @@ use gdbstub::target::ext::base::singlethread::{
     SingleThreadSingleStepOps,
 };
 use gdbstub::target::ext::breakpoints::{
-    Breakpoints, BreakpointsOps, HwBreakpoint, HwBreakpointOps, SwBreakpoint, SwBreakpointOps,
+    Breakpoints, BreakpointsOps, HwBreakpoint, HwBreakpointOps, HwWatchpoint, HwWatchpointOps,
+    SwBreakpoint, SwBreakpointOps, WatchKind,
 };
 use gdbstub::target::ext::flash::{Flash, FlashOps};
 use gdbstub::target::ext::memory_map::{MemoryMap, MemoryMapOps};
@@ -48,6 +49,58 @@ struct SwBp {
 struct HwBp {
     slot: u32,
     addr: u32,
+}
+
+/// A watchpoint as GDB asked for it, and the trigger slots it takes with the range of each
+/// (address, size).
+struct Watch {
+    addr: u32,
+    len: u32,
+    kind: WatchKind,
+    slots: Vec<(u32, u32, u32)>,
+}
+
+/// en: Whether the triggers of `family` stop at loads and stores. The registers do not tell: a
+/// CH32V205 (V3B) and a CH32X315 (V3F) keep the load and store bits and never stop, wherever the
+/// access goes, while a CH32H417's V3F with the X315's very marchid does. V307, X035 and L103 keep
+/// execute alone. So: the parts seen to stop (bench, 2026-12-30).
+/// ja: `family` の trigger が読み書きで止まるか。register からは分からない: V205(V3B)と X315(V3F)は
+/// load / store の bit が残るのに、どの番地でも止まらない。X315 と同じ marchid の H417 の V3F は止まる。
+/// V307・X035・L103 は実行だけ。なので、実機で止まった chip だけ(2026-12-30)。
+pub fn data_triggers_fire(family: &str) -> bool {
+    matches!(family, "CH32V407" | "CH32H417")
+}
+
+/// en: The naturally aligned ranges a watchpoint is made of. With `ranges` a store is watched by
+/// whole words: one that begins before the variable or covers a part of it counts too, and GDB goes
+/// on by itself when the value is the same. Without, one address per word: accesses that begin there.
+/// ja: watchpoint を作る範囲。範囲で見られる chip では、store は語の単位で見る(変数の手前から始まる
+/// 書き込みや一部だけの書き込みも拾う。値が同じなら GDB が自分で続ける)。見られなければ語ごとに番地 1 つ。
+fn watch_ranges(addr: u32, len: u32, kind: WatchKind, ranges: bool) -> Vec<(u32, u32)> {
+    let (mut at, mut end) = (addr, addr.saturating_add(len.max(1)));
+    if ranges && kind == WatchKind::Write {
+        (at, end) = (at & !3, end.saturating_add(3) & !3);
+    }
+    let mut out = Vec::new();
+    while at < end {
+        let mut size = if ranges {
+            1 << at.trailing_zeros().min(12)
+        } else {
+            4
+        };
+        if ranges {
+            while size > end - at {
+                size /= 2;
+            }
+            out.push((at, size));
+            at += size;
+        } else {
+            size -= at & 3;
+            out.push((at, 1));
+            at += size;
+        }
+    }
+    out
 }
 
 /// A flash software breakpoint: an `ebreak` patched into flash-resident code by rewriting its
@@ -107,6 +160,9 @@ pub struct Ch32Target<T: DtmAccess> {
     dtm: T,
     breakpoints: Vec<SwBp>,
     hw_breakpoints: Vec<HwBp>,
+    watches: Vec<Watch>,
+    /// The triggers can watch data: over a range (true) or at one address (false).
+    data_triggers: Option<bool>,
     hw_trigger_count: u32,
     /// Hardware breakpoints an earlier debugger had left, taken out at the attach.
     left_triggers: u32,
@@ -176,7 +232,13 @@ impl<T: DtmAccess> Ch32Target<T> {
     /// no trigger module or all slots are taken.
     /// ja: 空いている HW trigger slot を探す。trigger 無し/全 slot 使用中なら None。
     fn alloc_hw_slot(&self) -> Option<u32> {
-        (0..self.hw_trigger_count).find(|s| !self.hw_breakpoints.iter().any(|b| b.slot == *s))
+        (0..self.hw_trigger_count).find(|s| {
+            !self.hw_breakpoints.iter().any(|b| b.slot == *s)
+                && !self
+                    .watches
+                    .iter()
+                    .any(|w| w.slots.iter().any(|(slot, ..)| slot == s))
+        })
     }
 
     /// en: Wrap a transport and halt the core so GDB attaches to a stopped target. `flash` is the
@@ -189,6 +251,8 @@ impl<T: DtmAccess> Ch32Target<T> {
             dtm,
             breakpoints: Vec::new(),
             hw_breakpoints: Vec::new(),
+            watches: Vec::new(),
+            data_triggers: None,
             hw_trigger_count: 0,
             left_triggers: 0,
             readable: Default::default(),
@@ -300,6 +364,16 @@ impl<T: DtmAccess> Ch32Target<T> {
         };
     }
 
+    /// en: Offer GDB's `watch`, over the hardware triggers; `on` when the part's stop at data
+    /// accesses ([`data_triggers_fire`]). ja: `watch` を受ける。データの読み書きで止まる chip だけ。
+    pub fn watchpoints(mut self, on: bool) -> Self {
+        self.data_triggers = match self.alloc_hw_slot() {
+            Some(slot) if on => self.dm().data_triggers(slot).unwrap_or(None),
+            _ => None,
+        };
+        self
+    }
+
     /// en: The part copies its code to RAM as it starts: plain breakpoints use the hardware
     /// triggers while one is free. ja: 起動時にコードを RAM へ写す chip。trigger を先に使う。
     pub fn code_in_ram(mut self, on: bool) -> Self {
@@ -320,6 +394,11 @@ impl<T: DtmAccess> Ch32Target<T> {
         for (slot, addr) in hw {
             let _ = self.dm().set_hw_breakpoint(slot, addr);
         }
+        let watches = std::mem::take(&mut self.watches);
+        for w in &watches {
+            let _ = self.set_watch(w);
+        }
+        self.watches = watches;
         self.mailbox = Some((0, 0));
     }
 
@@ -347,6 +426,70 @@ impl<T: DtmAccess> Ch32Target<T> {
             self.resume_hart().map_err(|e| e.to_string())?;
         }
         Ok(())
+    }
+
+    /// True if this core's triggers can watch data (GDB's `watch`).
+    pub fn watchpoints_supported(&self) -> bool {
+        self.data_triggers.is_some()
+    }
+
+    /// Program the triggers of `w`; false when one did not take.
+    fn set_watch(&mut self, w: &Watch) -> Result<bool, DmiError> {
+        let (store, load) = (w.kind != WatchKind::Read, w.kind != WatchKind::Write);
+        for &(slot, addr, size) in &w.slots {
+            if !self.dm().set_data_trigger(slot, addr, size, store, load)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// en: The hart just stopped: at a watchpoint? The kind and the address GDB set it with. The
+    /// hart stands right before the access (GDB steps over it by itself, then compares). A trigger
+    /// does not say that it was the one (no `hit` bit), so the instruction at pc is asked.
+    /// ja: 止まった所は watchpoint か。GDB が置いたときの種類と番地を返す。hart はアクセスの直前に居る
+    /// (GDB が自分で 1 命令進めて値を比べる)。どの trigger かは印が無いので、pc の命令から決める。
+    pub fn at_watchpoint(&mut self) -> Result<Option<(WatchKind, u32)>, DmiError> {
+        const CAUSE_TRIGGER: u32 = 2;
+        if self.watches.is_empty()
+            || (self.dm().read_reg(RegName::Csr(0x7b0))? >> 6) & 7 != CAUSE_TRIGGER
+        {
+            return Ok(None);
+        }
+        let pc = self.dm().read_reg(RegName::Pc)?;
+        if self.hw_breakpoints.iter().any(|b| b.addr == pc) {
+            return Ok(None);
+        }
+        let mut hit = 0;
+        if self.watches.len() > 1 {
+            let mut code = [0; 4];
+            let n = self.read_addrs(pc, &mut code).unwrap_or(0);
+            if let Some(a) = crate::access::access(&code[..n]) {
+                let base = self.dm().read_reg(RegName::Gpr(a.base))?;
+                let from = u64::from(base.wrapping_add_signed(a.offset));
+                let to = from + u64::from(a.size);
+                let meets = |w: &Watch, (at, len): (u32, u32)| {
+                    let kind = match w.kind {
+                        WatchKind::Write => a.store,
+                        WatchKind::Read => a.load,
+                        WatchKind::ReadWrite => true,
+                    };
+                    kind && from < u64::from(at) + u64::from(len) && u64::from(at) < to
+                };
+                // What GDB watches first; a neighbour in the same word only when nothing else.
+                hit = self
+                    .watches
+                    .iter()
+                    .position(|w| meets(w, (w.addr, w.len)))
+                    .or_else(|| {
+                        self.watches
+                            .iter()
+                            .position(|w| w.slots.iter().any(|&(_, at, len)| meets(w, (at, len))))
+                    })
+                    .unwrap_or(0);
+            }
+        }
+        Ok(Some((self.watches[hit].kind, self.watches[hit].addr)))
     }
 
     /// Number of hardware trigger slots the core exposes (0 on V003/V2A).
@@ -480,7 +623,8 @@ impl<T: DtmAccess> Ch32Target<T> {
         self.flash_bps.clear();
         let hw = std::mem::take(&mut self.hw_breakpoints);
         let ram = std::mem::take(&mut self.breakpoints);
-        if hw.is_empty() && ram.is_empty() && self.flash_pages.is_empty() {
+        let watches = std::mem::take(&mut self.watches);
+        if hw.is_empty() && watches.is_empty() && ram.is_empty() && self.flash_pages.is_empty() {
             return Vec::new();
         }
         let running = !self.is_halted().unwrap_or(true);
@@ -489,8 +633,10 @@ impl<T: DtmAccess> Ch32Target<T> {
             self.flash_pages.clear();
             return left;
         }
-        for bp in hw {
-            let _ = self.dm().clear_hw_breakpoint(bp.slot);
+        let slots = hw.iter().map(|b| b.slot);
+        let slots = slots.chain(watches.iter().flat_map(|w| w.slots.iter().map(|s| s.0)));
+        for slot in slots.collect::<Vec<_>>() {
+            let _ = self.dm().clear_hw_breakpoint(slot);
         }
         for bp in ram {
             let _ = self.dm().write_mem(bp.addr, &bp.original);
@@ -1211,6 +1357,77 @@ impl<T: DtmAccess> Breakpoints for Ch32Target<T> {
             None
         }
     }
+
+    #[inline(always)]
+    fn support_hw_watchpoint(&mut self) -> Option<HwWatchpointOps<'_, Self>> {
+        if self.data_triggers.is_some() {
+            Some(self)
+        } else {
+            None
+        }
+    }
+}
+
+impl<T: DtmAccess> HwWatchpoint for Ch32Target<T> {
+    fn add_hw_watchpoint(
+        &mut self,
+        addr: u32,
+        len: u32,
+        kind: WatchKind,
+    ) -> TargetResult<bool, Self> {
+        self.hold().map_err(TargetError::Fatal)?;
+        let ranges = self.data_triggers.unwrap_or(false);
+        let mut w = Watch {
+            addr,
+            len,
+            kind,
+            slots: Vec::new(),
+        };
+        let used = self.hw_breakpoints.iter().map(|b| b.slot);
+        let used: Vec<u32> = used
+            .chain(
+                self.watches
+                    .iter()
+                    .flat_map(|w| w.slots.iter().map(|s| s.0)),
+            )
+            .collect();
+        let mut free = (0..self.hw_trigger_count).filter(|s| !used.contains(s));
+        // More bytes than the free triggers cover: GDB tells the user.
+        for (at, size) in watch_ranges(addr, len.min(1 << 14), kind, ranges) {
+            let Some(slot) = free.next() else {
+                return Ok(false);
+            };
+            w.slots.push((slot, at, size));
+        }
+        let set = len <= 1 << 14 && self.set_watch(&w).map_err(TargetError::Fatal)?;
+        if set {
+            self.watches.push(w);
+        } else {
+            for (slot, ..) in w.slots {
+                let _ = self.dm().clear_hw_breakpoint(slot);
+            }
+        }
+        Ok(set)
+    }
+
+    fn remove_hw_watchpoint(
+        &mut self,
+        addr: u32,
+        len: u32,
+        kind: WatchKind,
+    ) -> TargetResult<bool, Self> {
+        self.hold().map_err(TargetError::Fatal)?;
+        let at = |w: &Watch| w.addr == addr && w.len == len && w.kind == kind;
+        let Some(pos) = self.watches.iter().position(at) else {
+            return Ok(false);
+        };
+        for (slot, ..) in self.watches.remove(pos).slots {
+            self.dm()
+                .clear_hw_breakpoint(slot)
+                .map_err(TargetError::Fatal)?;
+        }
+        Ok(true)
+    }
 }
 
 impl<T: DtmAccess> HwBreakpoint for Ch32Target<T> {
@@ -1349,6 +1566,9 @@ mod tests {
         tselect: u32,
         tdata: [[u32; 2]; 4],
         dpc: u32,
+        dcsr: u32,
+        /// The triggers keep execute alone (a CH32X035's).
+        execute_only: bool,
         /// a0, mcause, mtval: what an exception in the program buffer overwrites.
         trap: [u32; 3],
     }
@@ -1360,6 +1580,7 @@ mod tests {
                 0x7a0 => Some(&mut self.tselect),
                 0x7a1 => Some(&mut self.tdata[slot][0]),
                 0x7a2 => Some(&mut self.tdata[slot][1]),
+                0x7b0 => Some(&mut self.dcsr),
                 0x7b1 => Some(&mut self.dpc),
                 0x100a => Some(&mut self.trap[0]),
                 0x342 => Some(&mut self.trap[1]),
@@ -1398,6 +1619,10 @@ mod tests {
                 }
                 0x17 => {
                     let (n, write, v) = (value & 0xffff, value & (1 << 16) != 0, self.data[0]);
+                    let v = match n {
+                        0x7a1 if self.execute_only => v & !0b1000_0011,
+                        _ => v,
+                    };
                     let got = match self.csr(n) {
                         // tselect takes only a slot that exists.
                         Some(_) if write && n == 0x7a0 && v > 3 => return Ok(()),
@@ -1486,6 +1711,75 @@ mod tests {
             }
             assert_eq!(t.dtm.running, running);
         }
+    }
+
+    /// `watch` on a variable, and a stop there; what a GDB that went away leaves set is cleared.
+    #[test]
+    fn a_watchpoint_takes_a_data_trigger_and_tells_its_stop() {
+        let mut core = Core::default();
+        let t = Ch32Target::new(&mut core, None).unwrap();
+        // A part not known to stop at data accesses is not asked: its registers would say yes.
+        assert!(!t.watchpoints_supported());
+        let mut t = t.watchpoints(true);
+        assert!(t.watchpoints_supported());
+        assert_eq!(t.dtm.tdata[0][0], 0);
+        // Four bytes stored to; one byte of a word stored to (the whole word is watched).
+        let watch = |t: &mut Ch32Target<&mut Core>, at, len, kind| {
+            t.add_hw_watchpoint(at, len, kind).unwrap_or(false)
+        };
+        assert!(watch(&mut t, 0x2000_0010, 4, WatchKind::Write));
+        assert!(watch(&mut t, 0x2000_0021, 1, WatchKind::Write));
+        assert!(watch(&mut t, 0x2000_0033, 1, WatchKind::Read));
+        assert_eq!(t.dtm.tdata[0], [0x2800_10da, 0x2000_0011]);
+        assert_eq!(t.dtm.tdata[1], [0x2800_10da, 0x2000_0021]);
+        assert_eq!(t.dtm.tdata[2], [0x2800_1059, 0x2000_0033]);
+        // Two words not in one aligned range need two triggers: one is free.
+        assert!(!watch(&mut t, 0x2000_0044, 8, WatchKind::ReadWrite));
+        assert_eq!(t.dtm.tdata[3][0], 0);
+        t.dtm.dcsr = 2 << 6;
+        assert_eq!(
+            t.at_watchpoint().unwrap(),
+            Some((WatchKind::Write, 0x2000_0010))
+        );
+        // Stopped by something else.
+        t.dtm.dcsr = 1 << 6;
+        assert_eq!(t.at_watchpoint().unwrap(), None);
+        assert!(
+            t.remove_hw_watchpoint(0x2000_0010, 4, WatchKind::Write)
+                .unwrap_or(false)
+        );
+        assert!(watch(&mut t, 0x2000_0044, 8, WatchKind::ReadWrite));
+        assert_eq!(t.dtm.tdata[0], [0x2800_10db, 0x2000_0045]);
+        t.resume(None).unwrap();
+        assert!(t.take_out_breakpoints().is_empty());
+        assert!(t.dtm.running && t.dtm.tdata.iter().all(|s| s[0] == 0));
+    }
+
+    #[test]
+    fn a_core_whose_triggers_only_execute_refuses_watchpoints() {
+        let mut core = Core {
+            execute_only: true,
+            ..Default::default()
+        };
+        let mut t = Ch32Target::new(&mut core, None).unwrap().watchpoints(true);
+        assert_eq!(t.hw_trigger_count(), 4);
+        assert!(!t.watchpoints_supported() && t.support_hw_watchpoint().is_none());
+    }
+
+    #[test]
+    fn a_watchpoint_is_made_of_aligned_ranges() {
+        let store = WatchKind::Write;
+        assert_eq!(watch_ranges(0x102, 2, store, true), [(0x100, 4)]);
+        assert_eq!(
+            watch_ranges(0x104, 12, store, true),
+            [(0x104, 4), (0x108, 8)]
+        );
+        assert_eq!(watch_ranges(0x102, 2, WatchKind::Read, true), [(0x102, 2)]);
+        assert_eq!(watch_ranges(0x102, 2, store, false), [(0x102, 1)]);
+        assert_eq!(
+            watch_ranges(0x100, 8, store, false),
+            [(0x100, 1), (0x104, 1)]
+        );
     }
 
     /// An address with no memory behind it is an error for GDB; the session goes on.
