@@ -184,6 +184,7 @@ impl UsbDeviceInfo {
     }
 
     /// A hub (device class 9), which no HID interface or serial port of ours belongs to.
+    #[cfg(any(target_os = "linux", windows))]
     fn is_hub(&self) -> bool {
         matches!(&self.inner, Inner::Nusb(d) if d.class() == 9)
     }
