@@ -130,7 +130,7 @@ pub fn open(dev: &UsbDeviceInfo) -> Result<Box<dyn Link>, IapError> {
 }
 
 fn open_hid(dev: &UsbDeviceInfo) -> Result<HidLink, IapError> {
-    let api = hidapi::HidApi::new().map_err(|e| IapError::Hid(e.to_string()))?;
+    let api = crate::hid_api().map_err(IapError::Hid)?;
     let devs = ch32rv_usb::enumerate().unwrap_or_default();
     let ours: Vec<&hidapi::DeviceInfo> = api
         .device_list()

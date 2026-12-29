@@ -512,6 +512,41 @@ pub(crate) fn loader_chip_erase<T: ch32rv_dmi::DtmAccess>(
     })
 }
 
+/// en: A whole-chip erase through a WCH-Link: the Link's own (`Program 0x01`) for the families WCH
+/// has a write stub for, else ch32rv's own over the Debug Module ([`loader_chip_erase`]), which
+/// keeps to the code flash. A bench CH32H417QEU6 was found with its BOOT area (the factory
+/// bootloader, which a power-on starts from) erased: it no longer started at power-on. That area
+/// had still worked after everything on record but two of the Link's chip erases (WCH-LinkE 2.22) -
+/// not reproduced, as nothing here writes the area back. A CH32V307 and a CH32V103 that had the
+/// Link's erase many times still have theirs.
+/// ja: WCH-Link での全消去。WCH の書き込み stub がある family は Link 自身の消去(`Program 0x01`)、
+/// ほかは DM 越しに code flash だけを消す。ベンチの H417 の 1 台で BOOT 領域(電源投入時にここから
+/// 起動する)が消え、電源だけでは起動しなくなった。記録上、残る候補は Link の全消去 2 回だけ
+/// (戻す手段が無いので再現はしていない)。Link の全消去を何度も受けた V307 と V103 の BOOT 領域は残っている。
+fn link_chip_erase(session: &mut Session) -> Result<(), (ErrorKind, String, Option<&'static str>)> {
+    let family = session.family();
+    if params_for_family(session.attach.family_byte).is_none()
+        && ch32rv_flash::flash_controller_profile_for(&family).is_some()
+    {
+        session.dm().halt().map_err(|e| {
+            (
+                ErrorKind::AttachFailed,
+                format!("could not halt the target: {e}"),
+                Some(HALT_HINT),
+            )
+        })?;
+        let size = session.flash_capacity().0;
+        return loader_chip_erase(session.link(), &family, size);
+    }
+    session.link().erase_flash().map_err(|e| {
+        (
+            ErrorKind::TransferFailed,
+            format!("erasing the chip failed: {e}"),
+            e.link_hint(),
+        )
+    })
+}
+
 /// en: The checks of [`loader_chip_erase`] before anything is erased: the code flash size its
 /// erases cover (0 with MER, which needs none), or exit 24 for a family with no FLASH controller
 /// profile or, without MER, no known size. ja: 消す前の検査。消す大きさ(MER なら 0)か exit 24。
@@ -2155,26 +2190,13 @@ fn flash_via_loader(
     crate::cmd_target::stop_dma(&mut ch32rv_dmi::DmTarget::new(session.link()), &family);
     let started = std::time::Instant::now();
     if args.erase == EraseMode::Chip {
-        // en: A family with no MER (CH32H417): the Link's own chip erase does it whole (0.3 s on
-        // the H417 against 5.9 s for the page loop, measured 2026-11-11).
-        // ja: MER の無い family(H417)は Link の全消去を使う(page を回すより速い)。
-        let erased = if ch32rv_flash::erase_plan::mass_erase_mode(&family).is_none()
-            && ch32rv_flash::flash_controller_profile_for(&family).is_some()
-        {
-            session.link().erase_flash().map_err(|e| {
-                (
-                    ErrorKind::TransferFailed,
-                    format!("erasing the chip failed: {e}"),
-                    e.link_hint(),
-                )
-            })
-        } else {
-            loader_chip_erase(
-                session.link(),
-                &family,
-                (flash_size > 0).then_some(flash_size),
-            )
-        };
+        // en: On a CH32H417 too, never the Link's own chip erase (see [`link_chip_erase`]).
+        // ja: H417 でも Link の全消去は使わない([`link_chip_erase`])。
+        let erased = loader_chip_erase(
+            session.link(),
+            &family,
+            (flash_size > 0).then_some(flash_size),
+        );
         if let Err((kind, msg, hint)) = erased {
             return fail(cli, CMD, kind, msg, hint);
         }
@@ -2438,14 +2460,8 @@ pub fn erase(cli: &Cli, args: &crate::args::EraseArgs) -> ExitCode {
     }
     let mut warnings = Vec::new();
     clear_stale_flash_mode(&mut session, false, &mut warnings);
-    if let Err(e) = session.link().erase_flash() {
-        return fail(
-            cli,
-            CMD,
-            ErrorKind::TransferFailed,
-            format!("erasing the chip failed: {e}"),
-            e.link_hint(),
-        );
+    if let Err((kind, msg, hint)) = link_chip_erase(&mut session) {
+        return fail(cli, CMD, kind, msg, hint);
     }
     if cli.json {
         let mut env = ResultEnvelope::success(CMD);
@@ -3735,8 +3751,7 @@ fn recover_unbrick(cli: &Cli) -> ExitCode {
         // 後だと、WCH-Link(CH549)fw 2.12 + V103 で chip erase が返らなかった。
         let link = session.link();
         let _ = link.detach_chip();
-        let erased = link.attach_chip().and_then(|_| link.erase_flash());
-        if let Err(e) = erased {
+        if let Err(e) = link.attach_chip() {
             return fail(
                 cli,
                 CMD,
@@ -3744,6 +3759,9 @@ fn recover_unbrick(cli: &Cli) -> ExitCode {
                 format!("erasing the chip failed: {e}"),
                 None,
             );
+        }
+        if let Err((kind, msg, _)) = link_chip_erase(&mut session) {
+            return fail(cli, CMD, kind, msg, None);
         }
         "whole-chip erase"
     };

@@ -109,6 +109,58 @@ pub fn open_hid_at(
     (look().as_ref() == Some(&node)).then_some((node, opened))
 }
 
+/// en: A hidapi context with the HID interfaces as they are now; every listing in this tool goes
+/// through here. On macOS hidapi's one device manager belongs to the run loop of the thread that
+/// first used it: once that thread had ended, the next listing touched a freed run loop and the
+/// process died (SIGTRAP in `CFRunLoopAddSource`, 5 of 23 `arduino discovery` runs, macOS 26.6).
+/// So one thread that never ends makes every listing there, one at a time.
+/// ja: 今の HID の口の一覧を持つ hidapi。macOS の hidapi は、最初に使ったスレッドの run loop に結び付く
+/// ので、そのスレッドが終わった後の列挙で落ちた。macOS では終わらない 1 本のスレッドが順に列挙する。
+#[allow(clippy::disallowed_methods)]
+pub fn hid_api() -> Result<HidApi, String> {
+    #[cfg(target_os = "macos")]
+    {
+        listed_on_one_thread()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        HidApi::new().map_err(|e| e.to_string())
+    }
+}
+
+/// See [`hid_api`]. Built for the tests everywhere, used on macOS.
+#[cfg(any(target_os = "macos", test))]
+#[allow(clippy::disallowed_methods)]
+fn listed_on_one_thread() -> Result<HidApi, String> {
+    use std::sync::{Mutex, mpsc};
+    type Answer = mpsc::Sender<Result<HidApi, String>>;
+    static ASK: Mutex<Option<mpsc::Sender<Answer>>> = Mutex::new(None);
+    let (say, hear) = mpsc::channel();
+    {
+        let mut ask = ASK.lock().unwrap_or_else(|e| e.into_inner());
+        let to = match &*ask {
+            Some(to) => to,
+            None => {
+                let (to, asked) = mpsc::channel::<Answer>();
+                thread::Builder::new()
+                    .name("hidapi".to_owned())
+                    .spawn(move || {
+                        // The sender is a static: this loop never ends.
+                        for say in asked {
+                            let _ = say.send(HidApi::new().map_err(|e| e.to_string()));
+                        }
+                    })
+                    .map_err(|e| format!("no thread for the HID listing: {e}"))?;
+                ask.insert(to)
+            }
+        };
+        to.send(say)
+            .map_err(|_| "the HID listing's thread ended".to_owned())?;
+    }
+    hear.recv()
+        .map_err(|_| "the HID listing's thread ended".to_owned())?
+}
+
 /// The process's one hidapi API: one thread makes it, and the others wait for it.
 #[cfg(target_os = "linux")]
 fn kept_hid_api() -> Result<&'static HidApi, String> {
@@ -121,7 +173,7 @@ fn kept_hid_api() -> Result<&'static HidApi, String> {
     if let Some(api) = API.get() {
         return Ok(api);
     }
-    let new = HidApi::new().map_err(|e| e.to_string())?;
+    let new = hid_api()?;
     Ok(API.get_or_init(|| new))
 }
 
@@ -431,7 +483,7 @@ impl HidBoot {
         if let Some(t) = topology {
             return Self::open_linux_at(usb_id, t);
         }
-        let api = HidApi::new().map_err(|e| HidBootError::Init(e.to_string()))?;
+        let api = hid_api().map_err(HidBootError::Init)?;
         // en: The interfaces at `topology`: the OS's own link from a HID interface to its USB
         // device (Linux sysfs, Windows devnode parents; `ch32rv_usb::device_of_hid`), any VID:PID,
         // as a bootloader known by its report descriptor may carry a development one. Where the
@@ -980,6 +1032,19 @@ mod tests {
     #![allow(clippy::expect_used)]
 
     use super::*;
+
+    #[test]
+    fn a_hid_listing_outlives_the_thread_that_asked_first() {
+        // macOS: the first listing on a thread that ends, then more from others (SIGTRAP before).
+        // A machine without a HID device answers an empty list; an error is an answer too.
+        for _ in 0..3 {
+            thread::spawn(|| listed_on_one_thread().map(|_| ()))
+                .join()
+                .expect("the asking thread")
+                .ok();
+            let _ = listed_on_one_thread();
+        }
+    }
 
     #[test]
     fn chunk_mask_breaks_up_the_one_runs() {

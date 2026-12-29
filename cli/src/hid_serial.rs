@@ -306,7 +306,7 @@ fn listed() -> Vec<Found> {
 
 #[cfg(not(target_os = "linux"))]
 fn listed() -> Vec<Found> {
-    let Ok(api) = hidapi::HidApi::new() else {
+    let Ok(api) = ch32rv_boot::hid_api() else {
         return Vec::new();
     };
     let mut found: Vec<Found> = api
@@ -369,7 +369,7 @@ fn open(which: &Which) -> Result<Option<Port>, String> {
     if let Which::At(t) = which {
         return open_linux_at(t);
     }
-    let api = hidapi::HidApi::new().map_err(|e| e.to_string())?;
+    let api = ch32rv_boot::hid_api()?;
     let at_path = match which {
         Which::At(t) => match list()
             .into_iter()

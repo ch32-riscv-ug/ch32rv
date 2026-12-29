@@ -439,7 +439,7 @@ impl OepHid {
     /// The vendor HID interface of the OEP device `dev`, if it has one that opens.
     #[cfg(not(target_os = "linux"))]
     fn open(dev: &ch32rv_usb::UsbDeviceInfo) -> Option<OepHid> {
-        let api = hidapi::HidApi::new().ok()?;
+        let api = ch32rv_boot::hid_api().ok()?;
         for info in api.device_list() {
             if info.vendor_id() != dev.vid()
                 || info.product_id() != dev.pid()

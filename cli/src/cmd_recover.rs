@@ -228,6 +228,29 @@ fn try_attach(
     )
 }
 
+/// en: A CH32H417 starts from its BOOT area (the factory bootloader) at power-on, and goes on to
+/// the program from there; with that area erased it runs only after a reset through a probe. A
+/// WCH-Link's own chip erase probably does that (`link_chip_erase`), so tell it here.
+/// ja: H417 は電源投入時に BOOT 領域から起動する。そこが空だと、probe からの reset の後にしか動かない。
+fn erased_boot_area<E>(
+    db_family: &str,
+    read: impl FnOnce(u32) -> Result<Vec<u8>, E>,
+) -> Option<Warning> {
+    const BOOT: u32 = 0x1FFF_0000;
+    if db_family != "CH32H417" {
+        return None;
+    }
+    let head = read(BOOT).ok()?;
+    (!head.is_empty() && ch32rv_flash::erase_plan::all_erased(&head, Some(0xe339_e339))).then(|| {
+        Warning {
+            code: "boot-area-empty".to_owned(),
+            msg: format!(
+                "the factory bootloader at 0x{BOOT:08x} is erased: this chip starts there at power-on, so its program runs only after a reset through a probe (`ch32rv reset`); ch32rv cannot write that area back"
+            ),
+        }
+    })
+}
+
 /// en: The diagnosis through an OEP probe: attach (halted), read the option bytes twice through
 /// the Debug Module, classify them, and leave the hart running. The probe has no power switch, so
 /// an unreachable target is the attach's own error (it names what did not answer).
@@ -245,6 +268,7 @@ fn diagnose_oep(cli: &Cli) -> Result<Diagnosis, ExitCode> {
             Ok(()) => read_twice(|| t.read_mem(base, 16)),
             Err(e) => Err(format!("the target did not halt: {e}")),
         };
+        let boot = erased_boot_area(db_family, |at| t.read_mem(at, 16));
         // Leave the target running as it was found: the diagnosis only looks.
         let _ = t.resume();
         let (state, action, notes) = judge(db_family, &reads, false);
@@ -258,7 +282,7 @@ fn diagnose_oep(cli: &Cli) -> Result<Diagnosis, ExitCode> {
             chip_id: t.chip_id(),
             option_bytes: reads.ok().map(|r| r[0]),
             notes,
-            warnings: Vec::new(),
+            warnings: boot.into_iter().collect(),
         });
         ExitCode::SUCCESS
     });
@@ -431,6 +455,7 @@ fn diagnose(cli: &Cli) -> Result<Diagnosis, ExitCode> {
         )
     })?;
     let reads = read_twice(|| dm.read_mem(base, 16));
+    warnings.extend(erased_boot_area(&db_family, |at| dm.read_mem(at, 16)));
     // Leave the target running as it was found: the diagnosis only looks.
     let _ = dm.resume();
     let (state, action, found) = judge(&db_family, &reads, true);
@@ -646,6 +671,17 @@ mod tests {
         0xA5, 0x5A, 0xFF, 0x00, 0xFF, 0x00, 0xFF, 0x00, 0xFF, 0x00, 0xFF, 0x00, 0xFF, 0x00, 0xFF,
         0x00,
     ];
+
+    #[test]
+    fn an_erased_h417_boot_area_is_told() {
+        let erased = || Ok::<_, ()>([0x39, 0xe3].repeat(8));
+        let w = erased_boot_area("CH32H417", |_| erased());
+        assert_eq!(w.map(|w| w.code).as_deref(), Some("boot-area-empty"));
+        assert!(erased_boot_area("CH32V307", |_| erased()).is_none());
+        let kept = vec![0x6f, 0x20, 0x80, 0x72, 0, 0, 0, 0];
+        assert!(erased_boot_area("CH32H417", |_| Ok::<_, ()>(kept)).is_none());
+        assert!(erased_boot_area("CH32H417", |_| Err(())).is_none());
+    }
 
     #[test]
     fn classify_table() {

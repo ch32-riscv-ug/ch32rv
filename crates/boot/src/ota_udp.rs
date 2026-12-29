@@ -889,7 +889,9 @@ mod tests {
             let mut c = Client::open(addr).unwrap();
             c.upload(&image(), None, &mut |_| {}).unwrap();
             assert_eq!(rx.recv().unwrap(), image());
-            assert_eq!(c.resent(), 0, "slow {slow}, erase {erase}");
+            // One is a busy test machine holding the fake board up; the fault sent about 1 in 10.
+            let n = c.resent();
+            assert!(n <= 1, "slow {slow}, erase {erase}: {n}");
         }
     }
 

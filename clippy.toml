@@ -1,0 +1,3 @@
+disallowed-methods = [
+    { path = "hidapi::HidApi::new", reason = "use ch32rv_boot::hid_api: on macOS every listing must run on one thread that never ends" },
+]
