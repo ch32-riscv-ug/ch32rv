@@ -247,11 +247,15 @@ fn ask(cli: &Cli, cmd: &str, dev: &UsbDeviceInfo, port: Option<&str>) -> Result<
 }
 
 /// en: Wait for the bootloader: at `near` first; any one bootloader after a second (it comes up
-/// on another bus than a USBSS application). ja: IAP を待つ。まず同じ位置、1 秒後からは唯一の 1 台。
+/// on another bus than a USBSS application), but none of `before`, the positions of the
+/// bootloaders that were there before ours was asked for.
+/// ja: IAP を待つ。まず同じ位置、1 秒後からは唯一の 1 台(USBSS のアプリとは別の bus に出るため)。
+/// `before`(頼む前から居た IAP の位置)は選ばない。
 fn wait_iap(
     cli: &Cli,
     cmd: &str,
     near: Option<&str>,
+    before: &[String],
     wait: Duration,
     hint: bool,
 ) -> Result<UsbDeviceInfo, ExitCode> {
@@ -266,7 +270,10 @@ fn wait_iap(
     let mut countdown = crate::cmd_isp::Countdown::new(deadline);
     loop {
         let devs = ch32rv_usb::enumerate().unwrap_or_default();
-        let iaps: Vec<&UsbDeviceInfo> = devs.iter().filter(|d| is_iap(d)).collect();
+        let iaps: Vec<&UsbDeviceInfo> = devs
+            .iter()
+            .filter(|d| is_iap(d) && !before.contains(&d.topology()))
+            .collect();
         if let Some(d) = near.and_then(|t| iaps.iter().find(|d| d.topology() == t)) {
             return Ok((*d).clone());
         }
@@ -307,16 +314,23 @@ fn reach(
     let dev = match resolve(cli, cmd, device)? {
         Found::Iap(d) => d,
         Found::App(d, port) => {
+            let before: Vec<String> = ch32rv_usb::enumerate()
+                .unwrap_or_default()
+                .iter()
+                .filter(|d| is_iap(d))
+                .map(UsbDeviceInfo::topology)
+                .collect();
             ask(cli, cmd, &d, port.as_deref())?;
             wait_iap(
                 cli,
                 cmd,
                 Some(&d.topology()),
+                &before,
                 wait.max(Duration::from_secs(15)),
                 false,
             )?
         }
-        Found::Wait(near) => wait_iap(cli, cmd, near.as_deref(), wait, true)?,
+        Found::Wait(near) => wait_iap(cli, cmd, near.as_deref(), &[], wait, true)?,
     };
     if !cli.json {
         eprintln!("IAP bootloader at topology:{}", dev.topology());

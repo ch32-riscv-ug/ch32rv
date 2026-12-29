@@ -1022,7 +1022,7 @@ pub fn firmware_exit_iap(cli: &Cli) -> ExitCode {
             None,
         );
     }
-    let topology = entry.dev.topology();
+    let ours = Comeback::of(&entry.dev);
     let mut dev = match IapDevice::open(&entry.dev) {
         Ok(d) => d,
         Err(e) => return fail(cli, CMD, ErrorKind::DeviceOpenFailed, e.to_string(), None),
@@ -1032,7 +1032,7 @@ pub fn firmware_exit_iap(cli: &Cli) -> ExitCode {
     }
     let mut after = None;
     for _ in 0..5 {
-        let Some(e) = wait_for_mode(&topology, ProbeMode::Riscv, REENUMERATE_TIMEOUT) else {
+        let Some(e) = wait_for_mode(&ours, ProbeMode::Riscv, REENUMERATE_TIMEOUT) else {
             break;
         };
         if let Ok(mut link) = WchLink::open(&e.dev)
@@ -1057,12 +1057,66 @@ pub fn firmware_exit_iap(cli: &Cli) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// en: Wait until a probe on `topology` shows up in `want` mode, or the deadline passes.
-/// Re-enumeration keeps the physical port, so topology is the identity that survives a PID
-/// change; a lone match is accepted when the port chain is unknown.
-/// ja: `topology` の probe が `want` mode で現れるのを待つ。再列挙で PID は変わるが物理位置は
-/// 変わらないので topology を同一性の鍵に使う。
-fn wait_for_mode(topology: &str, want: ProbeMode, timeout: Duration) -> Option<Entry> {
+/// en: What tells the probe we made re-enumerate from the others. Its USB id changes and its IAP
+/// mode has no serial, so the port it is in is the identity; the serial does as well once it is a
+/// normal probe again. Taken before the probe is told to leave.
+/// ja: 再列挙させた probe を、ほかの probe と見分けるもの。PID は変わり、IAP mode は serial を
+/// 持たないので、つながっている口で見分ける。普通の probe に戻れば serial でもよい。
+/// probe に指示を出す前に作る。
+struct Comeback {
+    /// The position, only when the OS gives the port chain.
+    port: Option<String>,
+    serial: Option<String>,
+    /// en: The positions of the other devices present then. ja: そのとき居た、ほかの device の位置。
+    others: Vec<String>,
+}
+
+impl Comeback {
+    fn of(dev: &UsbDeviceInfo) -> Self {
+        let own = dev.topology();
+        Self {
+            port: dev.stable_topology(),
+            serial: dev.serial().filter(|s| !s.is_empty()).map(str::to_owned),
+            others: wch_devices()
+                .unwrap_or_default()
+                .iter()
+                .map(|e| e.dev.topology())
+                .filter(|t| *t != own)
+                .collect(),
+        }
+    }
+
+    /// en: Which of `found` (position, serial) is ours. Without a port chain, a lone device that
+    /// was not there before; with one, never a device in another port, even when it is the only
+    /// one: `4348:55e0` is also a chip's factory ISP, and the caller may be about to write.
+    /// ja: `found`(位置、serial)のどれが目当てか。口が分からないときだけ、前に居なかった唯一の
+    /// 1 台を採る。口が分かるなら、別の口のものは 1 台きりでも採らない(`4348:55e0` は石の工場
+    /// ISP でもあり、呼び出し側はこれから書くかもしれない)。
+    fn pick(&self, found: &[(String, Option<String>)]) -> Option<usize> {
+        if let Some(port) = &self.port
+            && let Some(i) = found.iter().position(|(t, _)| t == port)
+        {
+            return Some(i);
+        }
+        if let Some(serial) = &self.serial
+            && let Some(i) = found.iter().position(|(_, s)| s.as_ref() == Some(serial))
+        {
+            return Some(i);
+        }
+        if self.port.is_some() {
+            return None;
+        }
+        let mut new = (0..found.len()).filter(|&i| !self.others.contains(&found[i].0));
+        match (new.next(), new.next()) {
+            (Some(i), None) => Some(i),
+            _ => None,
+        }
+    }
+}
+
+/// en: Wait until the probe `ours` shows up in `want` mode, or the deadline passes.
+/// ja: `ours` の probe が `want` mode で現れるのを待つ。
+fn wait_for_mode(ours: &Comeback, want: ProbeMode, timeout: Duration) -> Option<Entry> {
     let deadline = std::time::Instant::now() + timeout;
     loop {
         if let Ok(devs) = wch_devices() {
@@ -1070,11 +1124,12 @@ fn wait_for_mode(topology: &str, want: ProbeMode, timeout: Duration) -> Option<E
                 .into_iter()
                 .filter(|e| e.mode == want)
                 .collect::<Vec<_>>();
-            if let Some(i) = same_mode.iter().position(|e| e.dev.topology() == topology) {
+            let found = same_mode
+                .iter()
+                .map(|e| (e.dev.topology(), e.dev.serial().map(str::to_owned)))
+                .collect::<Vec<_>>();
+            if let Some(i) = ours.pick(&found) {
                 return Some(same_mode.swap_remove(i));
-            }
-            if same_mode.len() == 1 {
-                return same_mode.pop();
             }
         }
         if std::time::Instant::now() >= deadline {
@@ -1321,7 +1376,7 @@ pub fn firmware_update(cli: &Cli, image_path: &std::path::Path) -> ExitCode {
         Ok(e) => e,
         Err(c) => return c,
     };
-    let topology = entry.dev.topology();
+    let ours = Comeback::of(&entry.dev);
     let _lock = match lock_probe(cli, CMD, &entry) {
         Ok(l) => l,
         Err(c) => return c,
@@ -1450,7 +1505,7 @@ pub fn firmware_update(cli: &Cli, image_path: &std::path::Path) -> ExitCode {
         },
         total: None,
     });
-    let iap_entry = match wait_for_mode(&topology, ProbeMode::Iap, REENUMERATE_TIMEOUT) {
+    let iap_entry = match wait_for_mode(&ours, ProbeMode::Iap, REENUMERATE_TIMEOUT) {
         Some(e) => e,
         None => {
             return fail(
@@ -1515,7 +1570,7 @@ pub fn firmware_update(cli: &Cli, image_path: &std::path::Path) -> ExitCode {
     // (wch-protocols protocols/pc-to-link.ja.md#quirks, the same race `report_with_retry` handles).
     let mut after = None;
     for attempt in 0..5 {
-        let Some(e) = wait_for_mode(&topology, ProbeMode::Riscv, REENUMERATE_TIMEOUT) else {
+        let Some(e) = wait_for_mode(&ours, ProbeMode::Riscv, REENUMERATE_TIMEOUT) else {
             break;
         };
         if let Ok(mut link) = WchLink::open(&e.dev)
@@ -1855,6 +1910,41 @@ mod tests {
     const LINKE_IAP_NO_VERSION: &str =
         "79ceda291bf4d43981e320298ee2bff65e0923700950036af4f326e912363ba9";
     const LINKW_APP: &str = "5c59f42e7d14b4681de89e35860a36915a89a099fdafedba236c622d84152bc8";
+
+    #[test]
+    fn a_probe_is_known_again_by_its_port_or_serial() {
+        let ours = |port: Option<&str>, serial: Option<&str>| Comeback {
+            port: port.map(str::to_owned),
+            serial: serial.map(str::to_owned),
+            others: vec!["1-2".into(), "1-addr7".into()],
+        };
+        let dev = |t: &str, s: Option<&str>| (t.to_owned(), s.map(str::to_owned));
+        let known = ours(Some("1-1"), Some("A"));
+        assert_eq!(
+            known.pick(&[dev("1-2", Some("B")), dev("1-1", None)]),
+            Some(1)
+        );
+        // Another probe that is the only one in that mode is not ours, new or not.
+        assert_eq!(known.pick(&[dev("1-2", Some("B"))]), None);
+        assert_eq!(known.pick(&[dev("1-3", None)]), None);
+        // Back in another port (usbipd): by its serial.
+        assert_eq!(
+            known.pick(&[dev("1-2", Some("B")), dev("1-4", Some("A"))]),
+            Some(1)
+        );
+        // No port chain: the one that was not there before, if there is only one.
+        let unknown = ours(None, None);
+        assert_eq!(
+            unknown.pick(&[dev("1-addr7", None), dev("1-addr9", None)]),
+            Some(1)
+        );
+        assert_eq!(unknown.pick(&[dev("1-addr7", None)]), None);
+        assert_eq!(
+            unknown.pick(&[dev("1-addr8", None), dev("1-addr9", None)]),
+            None
+        );
+        assert_eq!(unknown.pick(&[]), None);
+    }
 
     #[test]
     fn image_check_cases() {
