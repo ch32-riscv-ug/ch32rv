@@ -2106,10 +2106,6 @@ fn flash_via_loader(
     stop: crate::usb_host::Stop,
 ) -> ExitCode {
     const CMD: &str = "flash";
-    // en: `--confirm-run` is not refused although nothing checks it here: the Arduino recipes
-    // always pass it, and a check that halts would fail a CH32H417 whose sketch takes the debug
-    // pins (PB8 / PB9) for USB. ja: `--confirm-run` は断らない(Arduino の recipe が常に渡す。止めて
-    // 確かめると、debug の pin を USB に取る H417 の sketch で失敗する)。
     let mut refused = loader_refusals(args);
     if args.preverify {
         refused.push("--preverify".to_owned());
@@ -2253,12 +2249,21 @@ fn flash_via_loader(
             Some(WRITTEN_RESET_HINT),
         );
     }
-    // The Link's soft reset gives no word on whether the program runs.
-    let running: Option<bool> = None;
+    let running = match args.confirm_run {
+        Some(mode) if args.reset == ResetPolicy::Run => {
+            std::thread::sleep(Duration::from_millis(200));
+            runs_or_unknown(session.link(), mode)
+        }
+        _ => None,
+    };
     let total = image.total_len();
     let (scope, store) = loader_erase_report(args.erase, bytes);
     if cli.json {
-        let mut env = ResultEnvelope::success(CMD);
+        let mut env = if running == Some(false) {
+            ResultEnvelope::failure(CMD, ErrorKind::NotRunningAfterWrite, NOT_RUNNING.to_owned())
+        } else {
+            ResultEnvelope::success(CMD)
+        };
         env.result = Some(serde_json::json!({
             "flash": {
                 "bytes": total,
@@ -2292,8 +2297,40 @@ fn flash_via_loader(
             report.rewritten,
             report.restarted_runs
         );
+        match running {
+            Some(false) => {
+                eprintln!(
+                    "ch32rv: error[{}]: {NOT_RUNNING}",
+                    ErrorKind::NotRunningAfterWrite.as_str()
+                );
+                return ErrorKind::NotRunningAfterWrite.exit_code().into();
+            }
+            Some(true) => println!("running: yes"),
+            None => {}
+        }
         ExitCode::SUCCESS
     }
+}
+
+const NOT_RUNNING: &str = "programmed and verified, but the target is not running after reset";
+
+/// en: `--confirm-run` after the loader path's reset. `None` when the debug module does not answer
+/// any more: a sketch may have taken the debug pins (a CH32H417's PB8 / PB9 are its USB 3 pins),
+/// and that is no failure.
+/// ja: loader の経路の reset の後の `--confirm-run`。DM が答えなければ `None`(スケッチが debug の
+/// 端子を取ることがあり、H417 の PB8 / PB9 は USB 3 の端子。失敗とはしない)。
+fn runs_or_unknown<T: ch32rv_dmi::DtmAccess>(dtm: &mut T, mode: ConfirmRunMode) -> Option<bool> {
+    let mut dm = ch32rv_dmi::DebugModule::new(dtm);
+    let status = dm.dmstatus().ok()?;
+    // The version field of a debug module that answers is neither 0 nor all ones.
+    if matches!(status & 0xf, 0 | 0xf) {
+        return None;
+    }
+    if !dm.is_running().ok()? {
+        return Some(false);
+    }
+    drop(dm);
+    Some(mode == ConfirmRunMode::Status || !stays_at_reset_vector(dtm))
 }
 
 pub(crate) fn soft_reset_and_run(session: &mut Session) -> Result<(), String> {

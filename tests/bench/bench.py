@@ -26,6 +26,8 @@ HERE = pathlib.Path(__file__).resolve().parent
 IMAGE = HERE / "bench.bin"
 A0 = 0x12345678
 WINDOWS = os.name == "nt"
+# A gdb command that keeps the session open until it is killed.
+HOLD = "shell " + ("ping -n 60 127.0.0.1" if WINDOWS else "sleep 60")
 ADDRESS = re.compile(r"(wchlink://[0-9A-Fa-f]{12}|oep://[0-9a-f]{12,16}(/[A-Za-z0-9_-]+)?)")
 BOARD_KEYS = {"name", "address", "expect", "skip", "core1_elf", "core1_break"}
 # en: The parts with 16 registers (rv32e). ja: レジスタが 16 本の石(rv32e)。
@@ -125,7 +127,8 @@ class Board:
         argv = [self.tool, "gdb", "--pipe", "--probe", self.address, *extra]
         if late:
             argv = [sys.executable, str(HERE / "delay.py"), str(late), *argv]
-        return subprocess.list2cmdline(argv) if WINDOWS else shlex.join(argv)
+        # gdb takes a backslash for an escape; Windows takes either slash.
+        return subprocess.list2cmdline(argv).replace("\\", "/") if WINDOWS else shlex.join(argv)
 
     def elf(self):
         return HERE / ("bench-rv32e.elf" if self.family.startswith(RV32E) else "bench-rv32i.elf")
@@ -289,7 +292,7 @@ def gdb_late(b):
 
 def gdb_busy(b):
     """A second gdb on a board that is being debugged shows why it is refused."""
-    first = subprocess.Popen(b.gdb_argv(["shell " + ("ping -n 30 127.0.0.1" if WINDOWS else "sleep 30")]),
+    first = subprocess.Popen(b.gdb_argv([HOLD]),
                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                              start_new_session=not WINDOWS)
     try:
@@ -323,8 +326,7 @@ def killed_debugger(b):
     if " 0 hardware breakpoint slot" in text:
         heal = {"flash": heal["flash"]}
     for name, do in heal.items():
-        argv = b.gdb_argv(["set breakpoint always-inserted on", "hbreak *tick", "continue", "echo armed\\n", "shell "
-                           + (f'"{sys.executable}" -c "import time; time.sleep(60)"' if WINDOWS else "sleep 60")])
+        argv = b.gdb_argv(["set breakpoint always-inserted on", "hbreak *tick", "continue", "echo armed\\n", HOLD])
         out = b.out / f"killed-{name}.txt"
         with open(out, "wb") as f:
             p = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=f, stderr=f, start_new_session=not WINDOWS)
@@ -346,7 +348,7 @@ def killed_debugger(b):
 
 def killed_broker(b):
     """Only the broker is killed: the next session starts without a long wait."""
-    p = subprocess.Popen(b.gdb_argv(["shell " + ("ping -n 30 127.0.0.1" if WINDOWS else "sleep 30")]),
+    p = subprocess.Popen(b.gdb_argv([HOLD]),
                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                          start_new_session=not WINDOWS)
     pid, end = None, time.monotonic() + 15
