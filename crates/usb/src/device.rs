@@ -183,6 +183,11 @@ impl UsbDeviceInfo {
         None
     }
 
+    /// A hub (device class 9), which no HID interface or serial port of ours belongs to.
+    fn is_hub(&self) -> bool {
+        matches!(&self.inner, Inner::Nusb(d) if d.class() == 9)
+    }
+
     /// The nusb device behind this one (`None` under `--replay`).
     pub(crate) fn nusb_info(&self) -> Option<&nusb::DeviceInfo> {
         match &self.inner {
@@ -639,7 +644,9 @@ impl UsbDeviceInfo {
 /// en: The USB device a HID interface (its hidapi path) belongs to, and how it was told: on Linux
 /// the device whose sysfs holds that hidraw node (the deepest, as the hubs above list it too); on
 /// Windows the device whose instance ID is one of the HID collection's ancestors (the USB device,
-/// or above a composite device's `MI_xx` function). `Err` says why none was found (for a
+/// or above a composite device's `MI_xx` function). Never a hub: a device that left between the two
+/// listings is not in `devs`, and the next one up is the hub it was on, whose position a port was
+/// once given (Windows, 2026-12-29). `Err` says why none was found (for a
 /// diagnosis); other OSes have no way here and say so.
 /// ja: HID の口(hidapi の path)が属する USB device。Linux は hidraw を持つ device(いちばん深い
 /// もの)、Windows は HID の collection の祖先の instance ID と一致する device。無ければ理由を返す。
@@ -661,6 +668,7 @@ pub fn device_of_hid<'a>(
                     Inner::Replay(_) => false,
                 })
             })
+            .filter(|d| !d.is_hub())
             .ok_or_else(|| format!("no USB device lists {hid_path} in sysfs"))
     }
     #[cfg(windows)]
@@ -675,6 +683,7 @@ pub fn device_of_hid<'a>(
                         .is_some_and(|own| own.eq_ignore_ascii_case(id))
                 })
             })
+            .filter(|d| !d.is_hub())
             .ok_or_else(|| format!("no USB device is one of its parents ({})", up.join(" < ")))
     }
     #[cfg(not(any(target_os = "linux", windows)))]

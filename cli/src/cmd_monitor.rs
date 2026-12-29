@@ -367,6 +367,11 @@ fn stream_port(
 /// `uart`: the physical UART bridge - just open the probe's CDC port, no attach needed.
 fn run_uart(cli: &Cli, args: &MonitorArgs) -> ExitCode {
     const CMD: &str = "monitor";
+    // en: A port named alone is all it takes: any serial port, with no probe or several.
+    // ja: --port だけなら、それを開くだけでよい(probe が無くても、複数あっても)。
+    if let (Some(port), None) = (&args.port, &cli.probe) {
+        return stream_port(cli, CMD, port, args.baud, "uart", Vec::new());
+    }
     let entry = match select_entry(cli, CMD) {
         Ok(e) => e,
         Err(c) => return c,

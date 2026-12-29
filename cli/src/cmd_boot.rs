@@ -483,11 +483,19 @@ fn open_waiting(
             }
             if Instant::now() < deadline {
                 eprintln!(
-                    "the application did not bring up its bootloader; waiting up to {} s more",
+                    "the HID bootloader did not appear on USB; waiting up to {} s more",
                     deadline.saturating_duration_since(Instant::now()).as_secs()
                 );
                 eprintln!("  {}", hid_entry(topology.is_some()));
                 eprintln!("  (a board with no HID bootloader is written over a debug probe)");
+                // en: Seen now and then on Windows with a software-USB board (2 of 75, 1 of 16):
+                // the bootloader is up, but Windows did not start it. A reset brings it back.
+                // ja: Windows でソフト USB の板にまれに起きる。bootloader は出ているが開始に失敗。
+                if cfg!(windows) {
+                    eprintln!(
+                        "  (Windows sometimes fails to start it, \"Code 10\" in Device Manager: reset the board or plug it in again, then upload again)"
+                    );
+                }
             }
         }
         let over = Instant::now() >= deadline;

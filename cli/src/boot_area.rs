@@ -307,6 +307,28 @@ fn fill_erased(
     const PAGE: u32 = 256;
     const ERASED: Option<u32> = Some(0xe339_e339);
     let family = to.family;
+    // en: What a read gives from a chip that has no bootloader, or is read-protected: writing it
+    // would do nothing and look like a repair ([core]).
+    // ja: bootloader の無い石や読み出し保護の石から読んだ像。何も書かずに成功と見えてしまう。
+    if image.segments.iter().all(|s| {
+        s.data.iter().all(|b| *b == 0xff)
+            || s.data
+                .iter()
+                .enumerate()
+                .all(|(i, b)| *b == [0x39, 0xe3][(s.addr as usize + i) % 2])
+    }) {
+        return fail(
+            cli,
+            CMD,
+            ErrorKind::Usage,
+            format!(
+                "this image is erased flash only, so there is nothing to write to the BOOT area of {family}"
+            ),
+            Some(
+                "it was read from a chip that has no bootloader or is read-protected: read it from another one (its first bytes are not 39 e3 39 e3)",
+            ),
+        );
+    }
     let mut todo: Vec<(u32, [u8; PAGE as usize])> = Vec::new();
     for pg in covered_pages(
         image.segments.iter().map(|s| (s.addr, s.data.len() as u32)),
