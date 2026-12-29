@@ -48,7 +48,7 @@ core1_elf = "/path/to/v5f-sketch.elf"      # CH32H417 だけ。core 1 で loop()
 | `bad-address` | 無い番地を見たり書いたりしても a0・mcause・mtval が変わらない。CH32V103 は、どの番地を読んでも例外にならないので流さない |
 | `gdb-late` | サーバーの返事が 6 秒遅れても GDB がつながる |
 | `gdb-busy` | ほかの GDB が使用中の板に GDB をつなぐと、断る理由が GDB の画面に出る |
-| `killed-debugger` | ブレークポイントを置いたまま GDB・サーバー・ブローカーを強制終了した後、reset / flash / 次の GDB のどれでも元どおり走り、待たされない。ハードウェアトリガの無い石では flash だけ(ブレークポイントが flash に書かれているため) |
+| `killed-debugger` | ブレークポイントを置いたまま GDB・サーバー・ブローカーを強制終了した後、reset / flash / 次の GDB のどれでも元どおり走り、待たされない。ハードウェアトリガの無い石では flash と次の GDB(ブレークポイントが flash に書かれていて、reset では消えない) |
 | `killed-broker` | ブローカーだけを強制終了した後、次の GDB が 3 秒以内に始まる |
 | `core1` | CH32H417 の core 1 で、スケッチのブレークポイントに 2 回止まる |
 | `boot-area` | CH32H417 の BOOT 領域に同じ中身を渡すと何も書かず、違う中身は断る(exit 24) |

@@ -6,16 +6,18 @@
 //! triggerless cores, at the cost of flash wear). Hardware breakpoints use the RISC-V trigger
 //! module (measured: 4 slots on QingKe V4F/CH32V307 and V4C/CH32X035, live-fire confirmed; 0 on
 //! V4B/CH32V203, V2A/CH32V003, V3/CH32V103 - detected dynamically). Flash software breakpoints
-//! need a verified FLASH-controller page profile; a family without one refuses them. Attach does not modify flash; flash breakpoints are removed and pages restored on
-//! detach (docs/cli.ja.md §4.6).
+//! need a verified FLASH-controller page profile; a family without one refuses them. A page is
+//! rewritten only when the hart is about to run and its breakpoints changed, and is restored on
+//! detach (docs/cli.ja.md §4.6). Attach modifies flash only to take out breakpoints a killed server
+//! left.
 //! ja: [`DtmAccess`] 上の CH32 RISC-V core 用 gdbstub Target。register・memory R/W・
 //! halt/continue/step・breakpoint。GDB が software(Z0)で要求した `break` は、動く中で最も安い
 //! 手段の順(RAM `ebreak` patch → 空き HW trigger〔摩耗なし〕→ flash page 書き換えの flash SW
 //! breakpoint〔trigger 無し core でも効くが flash 摩耗あり〕)で張る。hardware breakpoint は
 //! RISC-V trigger module(実測: V4F/V307・V4C/X035 は 4 slot 実発火、V4B/V203・V2A/V003・V3/V103 は
 //! 0。動的検出)。flash SW breakpoint は検証済み FLASH-controller profile が必要(無い family では
-//! 断る)。attach で flash を書き換えず、flash breakpoint は detach 時に外して
-//! page を復元する。
+//! 断る)。page を書き換えるのは、走らせる直前に、breakpoint が変わっていたときだけ。detach 時に
+//! 復元する。attach で flash に書くのは、強制終了されたサーバーの残した breakpoint を外すときだけ。
 
 use ch32rv_dmi::{DebugModule, DmiError, DtmAccess, FlashProgMode, RegName};
 use gdbstub::common::Signal;
@@ -120,6 +122,10 @@ pub struct Ch32Target<T: DtmAccess> {
     flash_prog_mode: FlashProgMode,
     flash_bps: Vec<FlashBp>,
     flash_pages: Vec<FlashPage>,
+    /// Flash pages (physical) a breakpoint was seen to land in: they take a write.
+    flash_takes: std::collections::BTreeSet<u32>,
+    /// See [`Self::with_flash_record`].
+    flash_record: Option<std::path::PathBuf>,
     /// en: DATA0 / DATA1 as the hart left them when it stopped. Register and memory access go
     /// through DATA0, which is also a DM console's mailbox (dmdata / dmseq): a value left there
     /// with bit 7 set reads to a dmseq target as its own frame still posted and to the host as an
@@ -186,6 +192,8 @@ impl<T: DtmAccess> Ch32Target<T> {
             flash_prog_mode: flash.map(|(_, m)| m).unwrap_or(FlashProgMode::PgStart),
             flash_bps: Vec::new(),
             flash_pages: Vec::new(),
+            flash_takes: Default::default(),
+            flash_record: None,
             mailbox: None,
             host: None,
             pending_flash: Vec::new(),
@@ -225,6 +233,66 @@ impl<T: DtmAccess> Ch32Target<T> {
     pub fn with_host(mut self, host: Box<dyn Host<T>>, map: FlashMap) -> Self {
         self.host = Some((host, map));
         self
+    }
+
+    /// en: Keep in the file `at` which flash pages hold breakpoints and what they held before, and
+    /// first put back what a server that was killed left there: such a breakpoint stops the program
+    /// for good, after a reset too. A page is put back only while it is byte for byte what that
+    /// server had written. Returns how many were.
+    /// ja: breakpoint の入っている flash の page と元の中身を `at` に控え、その前に、強制終了された
+    /// サーバーが残したものを元に戻す(残った breakpoint は reset の後もプログラムを止める)。戻すのは、
+    /// 中身がそのサーバーの書いたとおりの page だけ。戻した数を返す。
+    pub fn with_flash_record(mut self, at: std::path::PathBuf) -> (Self, usize) {
+        let mut back = 0;
+        if let (Some(size), Ok(text)) = (self.flash_page_size, std::fs::read_to_string(&at)) {
+            for (phys, own, left) in text.lines().filter_map(record_line) {
+                let whole = own.len() == size as usize && left.len() == own.len();
+                if whole
+                    && Self::in_code_flash(phys)
+                    && phys.is_multiple_of(size)
+                    && self.dm().read_mem(phys, size).is_ok_and(|now| now == left)
+                {
+                    self.flash_pages.push(FlashPage {
+                        page_addr: phys,
+                        pristine: own,
+                        current: left,
+                    });
+                    back += usize::from(self.reprogram_flash_page(size, phys).is_ok());
+                }
+            }
+            self.flash_pages.clear();
+        }
+        let _ = std::fs::remove_file(&at);
+        self.flash_record = Some(at);
+        (self, back)
+    }
+
+    /// Bring the record up to date; `next`: the page about to be written and with what.
+    fn record_flash(&self, next: Option<(usize, &Vec<u8>)>) {
+        let Some(at) = &self.flash_record else {
+            return;
+        };
+        let hex = |b: &[u8]| b.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        let text: String = self
+            .flash_pages
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| {
+                let holds = match next {
+                    Some((n, desired)) if n == i && *desired != p.pristine => desired,
+                    _ => &p.current,
+                };
+                (*holds != p.pristine).then(|| {
+                    let phys = Self::flash_phys(p.page_addr);
+                    format!("{phys:08x} {} {}\n", hex(&p.pristine), hex(holds))
+                })
+            })
+            .collect();
+        let _ = if text.is_empty() {
+            std::fs::remove_file(at)
+        } else {
+            std::fs::write(at, text)
+        };
     }
 
     /// en: The part copies its code to RAM as it starts: plain breakpoints use the hardware
@@ -364,9 +432,11 @@ impl<T: DtmAccess> Ch32Target<T> {
         Ok(())
     }
 
-    /// Right before the hart runs again: rewritten flash is fetched anew where that needs help, and
-    /// DATA0 / DATA1 are put back as the hart left them.
+    /// Right before the hart runs again: the flash gets the breakpoints that are set, rewritten
+    /// flash is fetched anew where that needs help, and DATA0 / DATA1 are put back as the hart left
+    /// them.
     fn restore_mailbox(&mut self) {
+        let _ = self.write_flash_breakpoints();
         let _ = self.refetch_flash();
         if let Some((d0, d1)) = self.mailbox.take() {
             let _ = self.dtm.dmi_write(0x05, d1);
@@ -486,14 +556,36 @@ impl<T: DtmAccess> Ch32Target<T> {
         if self.flash_pages[idx].current == desired {
             return Ok(false); // no net change: skip the flash write
         }
+        // en: The page has been kept since it was read, and the program may have written it (its
+        // own settings beside its code): what it changed is the page's content from now on.
+        // ja: 読んだ後にプログラムがこの page に書いたかもしれない(コードの隣の設定など)。変わった所は
+        // 今の中身を元とする。
+        let now = self.dm().read_mem(page_addr, page)?;
+        let p = &mut self.flash_pages[idx];
+        for (i, b) in now.iter().enumerate() {
+            if p.current.get(i) == Some(b) || i >= desired.len() {
+                continue;
+            }
+            p.pristine[i] = *b;
+            let at = page_addr + i as u32;
+            if !self
+                .flash_bps
+                .iter()
+                .any(|bp| at.wrapping_sub(bp.addr) < bp.len as u32)
+            {
+                desired[i] = *b;
+            }
+        }
         let phys = Self::flash_phys(page_addr);
         let mode = self.flash_prog_mode;
+        self.record_flash(Some((idx, &desired)));
         // The program being debugged runs on after this: its registers stay its own.
         self.dm().keeping_scratch(|dm| {
             dm.flash_page_erase(phys, mode)?;
             dm.flash_program_page(phys, &desired, mode)
         })??;
         self.flash_pages[idx].current = desired;
+        self.record_flash(None);
         self.stale_fetch |= mode == FlashProgMode::V103;
         Ok(true)
     }
@@ -546,16 +638,95 @@ impl<T: DtmAccess> Ch32Target<T> {
         Ok(())
     }
 
-    /// en: Add a flash software breakpoint by rewriting the containing page. Returns Ok(false)
-    /// if this family has no verified flash profile. The hart must be halted.
-    /// ja: 該当 page を書き換えて flash SW breakpoint を張る。未対応 family は Ok(false)。
+    /// en: Write the pages whose breakpoints changed, right before the hart runs. GDB takes every
+    /// breakpoint out at a stop and puts them all back before it goes on; written at once, each of
+    /// them was a page rewrite (32 for a short session on a CH32V006, all of the same page).
+    /// ja: breakpoint の変わった page を、hart を走らせる直前に書く。GDB は止まるたびに全部外し、走る前に
+    /// 全部戻す。その都度書くと、1 つごとに page の書き直しになった(V006 の短い session で 32 回、
+    /// すべて同じ page)。
+    fn write_flash_breakpoints(&mut self) -> Result<(), DmiError> {
+        let Some(page) = self.flash_page_size else {
+            return Ok(());
+        };
+        let at: Vec<u32> = self.flash_pages.iter().map(|p| p.page_addr).collect();
+        for page_addr in at {
+            self.reprogram_flash_page(page, page_addr)?;
+        }
+        // A page that is as it was, with no breakpoint, is not looked after any more.
+        self.flash_pages.retain(|p| p.current != p.pristine);
+        Ok(())
+    }
+
+    /// en: Before a step: the instruction at pc must be the program's own. One that lies under a
+    /// breakpoint still in the flash and only writes a register is run from the program buffer
+    /// (true: that was the step); for any other the pages are written.
+    /// ja: step の前に、pc の命令を program のものにする。flash に残っている breakpoint の下の命令が
+    /// register に書くだけなら program buffer から実行する(true。これが step)。ほかは page を書く。
+    fn step_over_flash_breakpoint(&mut self) -> Result<bool, DmiError> {
+        if self.flash_pages.is_empty() {
+            return Ok(false);
+        }
+        let pc = self.dm().read_reg(RegName::Pc)?;
+        let at = |addr: u32| {
+            let addr = Self::flash_phys(addr);
+            self.flash_pages.iter().find_map(|p| {
+                let i = addr.wrapping_sub(Self::flash_phys(p.page_addr)) as usize;
+                Some((*p.pristine.get(i)?, *p.current.get(i)?))
+            })
+        };
+        let code: Vec<(u8, u8)> = (0..4).map_while(|i| at(pc.wrapping_add(i))).collect();
+        if code.iter().all(|(own, now)| own == now) {
+            return Ok(false);
+        }
+        let own: Vec<u8> = code.iter().map(|(own, _)| *own).collect();
+        let len = if own[0] & 3 == 3 { 4 } else { 2 };
+        // Not auipc, which takes the pc it runs at.
+        if own.len() >= len
+            && own[0] & 0x7f != 0x17
+            && matches!(register_only(&own[..len], self.gpr_count), Some((0, _)))
+            && self.dm().run_instruction(&own[..len]).is_ok()
+        {
+            self.dm().write_reg(RegName::Pc, pc + len as u32)?;
+            return Ok(true);
+        }
+        self.write_flash_breakpoints()?;
+        Ok(false)
+    }
+
+    /// en: What GDB reads of a managed page is the program's own code, not the breakpoints in it.
+    /// ja: 管理中の page の読みには、breakpoint でなく元のコードを返す。
+    fn hide_flash_breakpoints(&self, start: u32, data: &mut [u8]) {
+        let start = Self::flash_phys(start);
+        for p in &self.flash_pages {
+            let page = Self::flash_phys(p.page_addr);
+            for (i, b) in data.iter_mut().enumerate() {
+                let at = start.wrapping_add(i as u32).wrapping_sub(page) as usize;
+                if let (Some(own), Some(now)) = (p.pristine.get(at), p.current.get(at))
+                    && b == now
+                {
+                    *b = *own;
+                }
+            }
+        }
+    }
+
+    fn in_code_flash(addr: u32) -> bool {
+        (0x0800_0000..0x1000_0000).contains(&Self::flash_phys(addr))
+    }
+
+    /// en: Set a flash software breakpoint. The page is written right before the hart runs
+    /// ([`Self::write_flash_breakpoints`]), but for the first breakpoint in it, which shows whether
+    /// the page takes a write at all. Returns Ok(false) if it does not, or if this family has no
+    /// verified flash profile. The hart must be halted.
+    /// ja: flash の SW breakpoint を張る。page は走らせる直前に書くが、その page の最初の 1 つは
+    /// すぐ書き、書き込めるかを確かめる。書けない page と未対応 family は Ok(false)。
     fn add_flash_breakpoint(&mut self, addr: u32, len: usize) -> TargetResult<bool, Self> {
         let Some(page) = self.flash_page_size else {
             return Ok(false);
         };
         // Only code flash is rewritten: never the option bytes or a boot ROM, which do not take the
         // RAM patch either.
-        if !(0x0800_0000..0x1000_0000).contains(&Self::flash_phys(addr)) {
+        if !Self::in_code_flash(addr) {
             return Ok(false);
         }
         let page_addr = addr & !(page - 1);
@@ -569,6 +740,9 @@ impl<T: DtmAccess> Ch32Target<T> {
             });
         }
         self.flash_bps.push(FlashBp { addr, len });
+        if self.flash_takes.contains(&Self::flash_phys(page_addr)) {
+            return Ok(true);
+        }
         self.reprogram_flash_page(page, page_addr)
             .map_err(TargetError::Fatal)?;
         // Verify the ebreak actually landed (flash programming can silently fail on protect).
@@ -579,33 +753,33 @@ impl<T: DtmAccess> Ch32Target<T> {
             let _ = self.reprogram_flash_page(page, page_addr);
             return Ok(false);
         }
+        self.flash_takes.insert(Self::flash_phys(page_addr));
         Ok(true)
     }
 
-    /// en: Remove a flash software breakpoint, restoring the page (dropping the managed page once
-    /// it holds no more breakpoints). Returns Ok(false) if `addr` was not a flash breakpoint.
-    /// ja: flash SW breakpoint を外して page を復元(その page の breakpoint が無くなれば管理解除)。
-    fn remove_flash_breakpoint(&mut self, addr: u32) -> TargetResult<bool, Self> {
-        let Some(page) = self.flash_page_size else {
-            return Ok(false);
-        };
+    /// en: Remove a flash software breakpoint; the page is written before the hart runs. False if
+    /// `addr` was not a flash breakpoint.
+    /// ja: flash SW breakpoint を外す(page は走らせる前に書く)。flash の breakpoint でなければ false。
+    fn remove_flash_breakpoint(&mut self, addr: u32) -> bool {
         let Some(pos) = self.flash_bps.iter().position(|b| b.addr == addr) else {
-            return Ok(false);
+            return false;
         };
-        let page_addr = addr & !(page - 1);
         self.flash_bps.remove(pos);
-        self.reprogram_flash_page(page, page_addr)
-            .map_err(TargetError::Fatal)?;
-        // If nothing else lives in this page, stop managing it (it is now pristine again).
-        if !self
-            .flash_bps
-            .iter()
-            .any(|b| b.addr & !(page - 1) == page_addr)
-        {
-            self.flash_pages.retain(|p| p.page_addr != page_addr);
-        }
-        Ok(true)
+        true
     }
+}
+
+/// A line of the record of patched pages: address, own content, patched content.
+fn record_line(line: &str) -> Option<(u32, Vec<u8>, Vec<u8>)> {
+    let bytes = |h: &str| {
+        h.as_bytes()
+            .chunks(2)
+            .map(|b| u8::from_str_radix(std::str::from_utf8(b).ok()?, 16).ok())
+            .collect::<Option<Vec<u8>>>()
+    };
+    let mut w = line.split_ascii_whitespace();
+    let addr = u32::from_str_radix(w.next()?, 16).ok()?;
+    Some((addr, bytes(w.next()?)?, bytes(w.next()?)?))
 }
 
 /// en: The first instruction in `code` that does nothing but write one register below `gprs`:
@@ -756,9 +930,11 @@ impl<T: DtmAccess> Flash for Ch32Target<T> {
         let Some((mut host, map)) = self.host.take() else {
             return Err(TargetError::NonFatal);
         };
-        // Breakpoints patched into flash are part of the old image: forget them (the write
-        // replaces those pages); GDB inserts its breakpoints again before it runs the target.
+        // Breakpoints patched into flash are part of the old image: taken out first, since a page
+        // the new image does not fill keeps the rest of its content; GDB inserts its breakpoints
+        // again before it runs the target.
         self.flash_bps.clear();
+        let _ = self.write_flash_breakpoints();
         self.flash_pages.clear();
         let total: usize = joined.iter().map(|(_, d)| d.len()).sum();
         eprintln!("gdb: load: writing {total} bytes to code flash");
@@ -885,6 +1061,7 @@ impl<T: DtmAccess> SingleThreadBase for Ch32Target<T> {
             .map_err(memory_error)?;
         let n = bytes.len().min(data.len());
         data[..n].copy_from_slice(&bytes[..n]);
+        self.hide_flash_breakpoints(start, &mut data[..n]);
         Ok(n)
     }
 
@@ -909,6 +1086,7 @@ impl<T: DtmAccess> SingleThreadResume for Ch32Target<T> {
         if std::mem::take(&mut self.let_go) && !self.is_halted()? {
             return Ok(());
         }
+        self.write_flash_breakpoints()?;
         self.restore_mailbox();
         self.resume_hart()
     }
@@ -927,6 +1105,9 @@ impl<T: DtmAccess> SingleThreadSingleStep for Ch32Target<T> {
             return Ok(());
         }
         self.hold()?;
+        if self.step_over_flash_breakpoint()? {
+            return Ok(());
+        }
         self.refetch_flash()?;
         self.dm().step()
     }
@@ -980,7 +1161,7 @@ impl<T: DtmAccess> HwBreakpoint for Ch32Target<T> {
                 .map_err(TargetError::Fatal)?;
             Ok(true)
         } else {
-            self.remove_flash_breakpoint(addr)
+            Ok(self.remove_flash_breakpoint(addr))
         }
     }
 }
@@ -1016,8 +1197,12 @@ impl<T: DtmAccess> SwBreakpoint for Ch32Target<T> {
         } else {
             (&[0x73, 0x00, 0x10, 0x00], 4) // ebreak (0x00100073)
         };
-        // Try a RAM memory-patch first. Scope the DM borrow so we can touch other fields after.
-        let (stuck, original) = {
+        // Try a RAM memory-patch first. Scope the DM borrow so we can touch other fields after. Not
+        // in code flash: it does not take one, and an `ebreak` still there from a breakpoint GDB
+        // took out would look as if it had.
+        let (stuck, original) = if Self::in_code_flash(addr) {
+            (false, Vec::new())
+        } else {
             let mut dm = self.dm().keep_trap_regs();
             let original = dm.read_mem(addr, len as u32).map_err(memory_error)?;
             dm.write_mem(addr, patch).map_err(memory_error)?;
@@ -1063,7 +1248,7 @@ impl<T: DtmAccess> SwBreakpoint for Ch32Target<T> {
             return Ok(true);
         }
         // Or by a flash software breakpoint (page rewrite).
-        self.remove_flash_breakpoint(addr)
+        Ok(self.remove_flash_breakpoint(addr))
     }
 }
 
@@ -1267,6 +1452,82 @@ mod tests {
             assert!(matches!(t.add_hw_breakpoint(addr, 2), Ok(false)));
         }
         assert!(t.flash_pages.is_empty() && t.flash_bps.is_empty());
+    }
+
+    /// A session on a part without triggers, with a real flash controller behind it, is a bench
+    /// case (`gdb`, `killed-debugger`); here, what the server decides, with the pages given.
+    fn with_page<'a>(core: &'a mut Core, own: &[u8], now: &[u8]) -> Ch32Target<&'a mut Core> {
+        let mut t = Ch32Target::new(core, Some((8, FlashProgMode::Buffered))).unwrap();
+        t.hw_trigger_count = 0;
+        t.flash_pages.push(FlashPage {
+            page_addr: 0x100,
+            pristine: own.to_vec(),
+            current: now.to_vec(),
+        });
+        t
+    }
+
+    // c.addi s0, -1 / lw a0, -4(s6) / c.nop, and c.ebreak over the first.
+    const OWN: [u8; 8] = [0x7d, 0x14, 0x03, 0x25, 0xcb, 0xff, 0x01, 0x00];
+    const PATCHED: [u8; 8] = [0x02, 0x90, 0x03, 0x25, 0xcb, 0xff, 0x01, 0x00];
+
+    #[test]
+    fn gdb_reads_its_own_code_under_a_flash_breakpoint() {
+        let mut core = Core::default();
+        let t = with_page(&mut core, &OWN, &PATCHED);
+        for start in [0x0fe, 0x0800_00fe] {
+            let mut read = [[0xaa, 0xbb].as_slice(), &PATCHED].concat();
+            t.hide_flash_breakpoints(start, &mut read);
+            assert_eq!(read, [[0xaa, 0xbb].as_slice(), &OWN].concat());
+        }
+    }
+
+    /// Taken out and put back between two runs, the usual round of GDB, a breakpoint costs no write.
+    #[test]
+    fn a_breakpoint_put_back_before_the_hart_runs_writes_nothing() {
+        let mut core = Core::default();
+        let mut t = with_page(&mut core, &OWN, &PATCHED);
+        t.flash_takes.insert(0x0800_0100);
+        t.flash_bps.push(FlashBp {
+            addr: 0x100,
+            len: 2,
+        });
+        assert!(t.remove_sw_breakpoint(0x100, 2).unwrap_or(false));
+        assert!(t.add_sw_breakpoint(0x100, 2).unwrap_or(false));
+        assert!(matches!(t.reprogram_flash_page(8, 0x100), Ok(false)));
+    }
+
+    /// The step off a breakpoint: an instruction that only writes a register needs no page write.
+    #[test]
+    fn a_step_from_a_flash_breakpoint_runs_the_covered_instruction() {
+        let mut core = Core::default();
+        let mut t = with_page(&mut core, &OWN, &PATCHED);
+        t.dtm.dpc = 0x100;
+        assert!(t.step_over_flash_breakpoint().unwrap());
+        assert_eq!(t.dtm.dpc, 0x102);
+        // The next one is the program's own already: an ordinary step.
+        assert!(!t.step_over_flash_breakpoint().unwrap());
+        assert_eq!(t.flash_pages.len(), 1);
+    }
+
+    #[test]
+    fn a_record_names_the_patched_pages_only() {
+        let at = std::env::temp_dir().join(format!("ch32rv-flashbp-{}", std::process::id()));
+        let mut core = Core::default();
+        let mut t = with_page(&mut core, &OWN, &PATCHED);
+        t.flash_record = Some(at.clone());
+        t.record_flash(None);
+        let text = std::fs::read_to_string(&at).unwrap();
+        let kept: Vec<_> = text.lines().filter_map(record_line).collect();
+        assert_eq!(kept, [(0x0800_0100, OWN.to_vec(), PATCHED.to_vec())]);
+        // About to be restored: still named until it is.
+        t.record_flash(Some((0, &OWN.to_vec())));
+        assert!(at.exists());
+        t.flash_pages[0].current = OWN.to_vec();
+        t.record_flash(None);
+        assert!(!at.exists());
+        assert_eq!(record_line("zz 00 00"), None);
+        assert_eq!(record_line("08000000 00"), None);
     }
 
     /// Only an instruction that writes one register and nothing else is stepped for a refetch.

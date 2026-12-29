@@ -3139,8 +3139,18 @@ pub(crate) fn gdb(cli: &Cli, args: &crate::args::GdbArgs, a: &OepAddr) -> ExitCo
             block: host.plan.map_or(256, |p| p.page),
         };
         let in_ram = x.family.as_deref() == Some("CH32H417");
+        let record = ch32rv_usb::runtime_dir().join(format!("{}.flashbp", hold_key(a)));
         if x.core == 0 {
-            return serve_gdb(cli, &mut x.t, flash, Box::new(host), map, in_ram, stream);
+            return serve_gdb(
+                cli,
+                &mut x.t,
+                flash,
+                Box::new(host),
+                map,
+                in_ram,
+                record,
+                stream,
+            );
         }
         let mut c1 = crate::h417::Core1::new(&mut x.t);
         match c1.awake() {
@@ -3178,12 +3188,14 @@ pub(crate) fn gdb(cli: &Cli, args: &crate::args::GdbArgs, a: &OepAddr) -> ExitCo
             Box::new(GdbHost1 { host, start: None }),
             map,
             in_ram,
+            record,
             stream,
         )
     })
 }
 
 /// Halt the hart `dtm` reaches, serve GDB on it, and let it run at the end.
+#[allow(clippy::too_many_arguments)]
 fn serve_gdb<T: ch32rv_dmi::DtmAccess>(
     cli: &Cli,
     dtm: T,
@@ -3191,10 +3203,19 @@ fn serve_gdb<T: ch32rv_dmi::DtmAccess>(
     host: Box<dyn ch32rv_debug::Host<T>>,
     map: ch32rv_debug::FlashMap,
     code_in_ram: bool,
+    record: std::path::PathBuf,
     stream: crate::cmd_gdb::Peer,
 ) -> ExitCode {
     let mut target = match ch32rv_debug::Ch32Target::new(dtm, flash) {
-        Ok(t) => t.with_host(host, map).code_in_ram(code_in_ram),
+        Ok(t) => {
+            let (t, back) = t.with_flash_record(record);
+            if back > 0 {
+                eprintln!(
+                    "note: took breakpoints out of {back} flash page(s) that a killed debugger had left (they outlast a reset and stop the program)"
+                );
+            }
+            t.with_host(host, map).code_in_ram(code_in_ram)
+        }
         Err(e) => {
             return fail(
                 cli,

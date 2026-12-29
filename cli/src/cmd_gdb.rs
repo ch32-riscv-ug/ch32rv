@@ -210,9 +210,8 @@ pub(crate) fn run_session<T: ch32rv_dmi::DtmAccess>(
         if hw > 0 {
             " (plain `break` on flash auto-uses a hardware trigger)".to_owned()
         } else if flash_bp {
-            " (no trigger module; plain `break` on flash rewrites the flash page - flash wear; \
-             `set breakpoint always-inserted on` reduces it; one page rewrite takes about 2 s, \
-             so give GDB `set remotetimeout 10`)"
+            " (no trigger module; a `break` on flash is written into the flash page when the \
+             program runs on, which wears the flash)"
                 .to_owned()
         } else {
             " (no trigger module and no verified flash profile; RAM software breakpoints only)"

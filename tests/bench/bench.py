@@ -134,10 +134,8 @@ class Board:
         return HERE / ("bench-rv32e.elf" if self.family.startswith(RV32E) else "bench-rv32i.elf")
 
     def gdb_argv(self, commands, elf=None, late=0, extra=()):
-        # Without hardware triggers a breakpoint rewrites a flash page, slower than gdb's 2 s; the
-        # server says so. `gdb-late` keeps gdb's own wait.
-        wait = [] if late else ["set remotetimeout 10"]
-        first = [*wait, "set confirm off", "set pagination off", "set breakpoint pending off",
+        # gdb's own patience (2 s an answer), which is what an IDE has.
+        first = ["set confirm off", "set pagination off", "set breakpoint pending off",
                  f"target extended-remote | {self.server(*extra, late=late)}"]
         argv = [self.gdb, "-nx", "-batch", str(elf or self.elf())]
         for c in [*first, *commands]:
@@ -245,14 +243,14 @@ def not_running(b):
 
 def gdb(b):
     """Breakpoint, step, registers, detach."""
-    slow = b.family.startswith("CH32V103")  # a flash page per breakpoint, about 3 s each
-    text, took = b.gdb_do(*(["set breakpoint always-inserted on"] if slow else []), "break *tick", "continue", 'printf "one=%u\\n", $s0', "continue",
+    text, took = b.gdb_do("break *tick", "continue", 'printf "one=%u\\n", $s0', "continue",
                           'printf "two=%u\\n", $s0', "delete", "stepi", 'printf "pc=%u\\n", $pc', "detach", timeout=90)
     one, two, pc = values(text, "one")[0], values(text, "two")[0], values(text, "pc")[0]
     need(two == (one + 1) & 0xFFFFFFFF, f"two stops, but s0 went from {one} to {two}")
     need(pc & 0xFFFF == 0x1C, f"a step from tick (0x18) ended at {pc:#x}, not 0x1c")
-    limit = 60 if slow else 10
-    need(took < limit, f"the session took {took:.1f} s (limit {limit} s)")
+    # Without hardware triggers a breakpoint is a flash page rewritten; a CH32V103 took over 20 s
+    # when each one gdb takes out and puts back was written.
+    need(took < 10, f"the session took {took:.1f} s (limit 10 s)")
     b.must_run()
 
 
@@ -313,18 +311,18 @@ def gdb_busy(b):
 def killed_debugger(b):
     """gdb, its server and the broker end at once with a breakpoint set: reset, flash and the
     next session each make the program run again. On a part without hardware triggers the
-    breakpoint is in the flash, and only a flash takes it out."""
+    breakpoint is in the flash, and a reset does not take it out."""
     heal = {
         "reset": lambda: b.cli("reset", "--confirm-run", timeout=90),
         "flash": lambda: b.cli("flash", str(IMAGE), "--confirm-run", timeout=90),
-        # With gdb's own patience: what an IDE does.
-        "gdb": lambda: b.gdb_do("set remotetimeout 2", "detach", timeout=90),
+        "gdb": lambda: b.gdb_do("detach", timeout=90),
     }
     # A CH32H417 takes up to 10 s for a flash by itself.
     limits = {"reset": 5, "flash": 15 if b.family.startswith("CH32H417") else 5, "gdb": 5}
     text, _ = b.gdb_do("detach")
-    if " 0 hardware breakpoint slot" in text:
-        heal = {"flash": heal["flash"]}
+    in_flash = " 0 hardware breakpoint slot" in text
+    if in_flash:
+        del heal["reset"]
     for name, do in heal.items():
         argv = b.gdb_argv(["set breakpoint always-inserted on", "hbreak *tick", "continue", "echo armed\\n", HOLD])
         out = b.out / f"killed-{name}.txt"
@@ -340,8 +338,10 @@ def killed_debugger(b):
         b.note(text)
         need("Breakpoint 1, " in text and "armed" in text, f"no hardware breakpoint was set: {text[-300:]}")
         start = time.monotonic()
-        do()
+        did = do()
         took = time.monotonic() - start
+        if in_flash and name == "gdb":
+            need("took breakpoints out" in did[0], "the next session did not put the flash page back")
         need(took < limits[name], f"{name} after the kill took {took:.1f} s (limit {limits[name]} s)")
         b.must_run()
 

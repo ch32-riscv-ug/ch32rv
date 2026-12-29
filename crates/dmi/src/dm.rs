@@ -158,6 +158,8 @@ pub struct DebugModule<'a, T: DtmAccess> {
     keep_trap: bool,
     /// An abstract command since [`Self::keeping_scratch`] began ended in an exception (cmderr 3).
     raised: bool,
+    /// The debug module turned out to have no `abstractauto` ([`Self::autoexec_taken`]).
+    no_auto: bool,
 }
 
 impl<'a, T: DtmAccess> DebugModule<'a, T> {
@@ -170,6 +172,7 @@ impl<'a, T: DtmAccess> DebugModule<'a, T> {
             boot_area: false,
             keep_trap: false,
             raised: false,
+            no_auto: false,
         }
     }
 
@@ -911,11 +914,38 @@ impl<'a, T: DtmAccess> DebugModule<'a, T> {
             }
             off?;
             self.clear_cmderr()?;
+            if self.no_auto && self.write_mem32_repeat(addr, data).is_ok() {
+                return Ok(());
+            }
         }
         for (i, w) in data.iter().enumerate() {
             self.write_mem32(addr + 4 * i as u32, *w)?;
         }
         Ok(())
+    }
+
+    /// en: [`Self::write_mem32_block`] on a debug module without `abstractauto` (CH32V103): the
+    /// program buffer stays, and each word is a DATA0 and a COMMAND write instead of nine
+    /// accesses. ja: `abstractauto` の無い DM(CH32V103)用。program buffer はそのままにし、1 語を
+    /// DATA0 と COMMAND の 2 回で書く(1 語ずつだと 9 回)。
+    fn write_mem32_repeat(&mut self, addr: u32, data: &[u32]) -> Result<(), DmiError> {
+        let mut ops = vec![
+            DmiOp::Write(DMPROGBUF0, 0x0072_a023), // sw x7, 0(x5)
+            DmiOp::Write(DMPROGBUF1, 0x0042_8293), // addi x5, x5, 4
+            DmiOp::Write(DMPROGBUF2, 0x0010_0073), // ebreak
+            DmiOp::Write(DMABSTRACTCS, ABSTRACTCS_CMDERR_MASK),
+            DmiOp::Write(DMDATA0, addr),
+            DmiOp::Write(DMCOMMAND, 0x0023_1005), // x5 <- data0
+            POLL_COMMAND,
+        ];
+        for w in data {
+            ops.push(DmiOp::Write(DMDATA0, *w));
+            ops.push(DmiOp::Write(DMCOMMAND, 0x0027_1007)); // x7 <- data0, then the program buffer
+        }
+        // A command that met a busy or failed one leaves cmderr set, seen here.
+        ops.push(POLL_COMMAND);
+        let v = self.command_sequence(&ops)?;
+        self.abstract_done(v.last().copied())
     }
 
     fn write_mem32_auto(&mut self, addr: u32, data: &[u32]) -> Result<(), DmiError> {
@@ -943,7 +973,7 @@ impl<'a, T: DtmAccess> DebugModule<'a, T> {
         ])?;
         self.abstract_done(v.first().copied())?;
         self.abstract_done(v.get(1).copied())?;
-        autoexec_taken(v.get(2).copied())?;
+        self.autoexec_taken(v.get(2).copied())?;
         let mut ops: Vec<DmiOp> = data[1..]
             .iter()
             .map(|w| DmiOp::Write(DMDATA0, *w))
@@ -955,6 +985,23 @@ impl<'a, T: DtmAccess> DebugModule<'a, T> {
         });
         let v = self.command_sequence(&ops)?;
         self.abstract_done(v.last().copied())
+    }
+
+    /// en: `abstractauto.autoexecdata[0]` read back as written (the field is WARL): a DM that does
+    /// not implement it ignores the write, and a block access through it would quietly touch only
+    /// the first word - seen on a CH32V103 (V3A), whose DM reads it back as 0.
+    /// ja: `abstractauto.autoexecdata[0]` が書いたとおり読めるか(WARL)。持たない DM は書き込みを
+    /// 無視し、ブロックの読み書きが 1 語目しか届かない(CH32V103 で 0 と読めた)。
+    fn autoexec_taken(&mut self, v: Option<u32>) -> Result<(), DmiError> {
+        match v {
+            Some(v) if v & 1 != 0 => Ok(()),
+            _ => {
+                self.no_auto = true;
+                Err(DmiError::OperationFailed(
+                    "the debug module has no abstractauto".to_owned(),
+                ))
+            }
+        }
     }
 
     /// en: Store one 16-bit halfword to target memory via program buffer (`sh x7,0(x5)`). The
@@ -1112,6 +1159,14 @@ impl<'a, T: DtmAccess> DebugModule<'a, T> {
                 Err(_) => {
                     off?;
                     self.clear_cmderr()?;
+                    if self.no_auto
+                        && let Ok(words) = self.read_mem32_repeat(start, count as usize)
+                    {
+                        out.extend(words.into_iter().flat_map(u32::to_le_bytes));
+                        out.drain(0..(addr - start) as usize);
+                        out.truncate(len as usize);
+                        return Ok(out);
+                    }
                 }
             }
         }
@@ -1157,7 +1212,7 @@ impl<'a, T: DtmAccess> DebugModule<'a, T> {
         ])?;
         self.abstract_done(v.first().copied())?;
         self.abstract_done(v.get(1).copied())?;
-        autoexec_taken(v.get(2).copied())?;
+        self.autoexec_taken(v.get(2).copied())?;
         // Reads 1..count-2 each return w(k-1) and load w(k+1) into x6 (the last load is w(count-1)).
         let mut ops: Vec<DmiOp> = (0..count - 2).map(|_| DmiOp::Read(DMDATA0)).collect();
         ops.extend([
@@ -1176,6 +1231,61 @@ impl<'a, T: DtmAccess> DebugModule<'a, T> {
         words.push(v[count - 1]);
         words.push(v[count + 1]);
         Ok(words)
+    }
+
+    /// en: `count` (>= 2) words on a debug module without `abstractauto`: a COMMAND write and a DATA0
+    /// read each. ja: `abstractauto` の無い DM での読み。1 語を COMMAND と DATA0 の 2 回で読む。
+    fn read_mem32_repeat(&mut self, addr: u32, count: usize) -> Result<Vec<u32>, DmiError> {
+        let mut ops = vec![
+            DmiOp::Write(DMPROGBUF0, 0x0002_a303), // lw x6, 0(x5)
+            DmiOp::Write(DMPROGBUF1, 0x0042_8293), // addi x5, x5, 4
+            DmiOp::Write(DMPROGBUF2, 0x0010_0073), // ebreak
+            DmiOp::Write(DMABSTRACTCS, ABSTRACTCS_CMDERR_MASK),
+            DmiOp::Write(DMDATA0, addr),
+            DmiOp::Write(DMCOMMAND, 0x0027_1005), // x5 <- data0, then the program buffer: x6 = w0
+            POLL_COMMAND,
+        ];
+        for k in 0..count {
+            // data0 <- x6 (this word), then the next one into x6; none past the last.
+            let next = if k + 1 < count {
+                0x0026_1006
+            } else {
+                0x0022_1006
+            };
+            ops.push(DmiOp::Write(DMCOMMAND, next));
+            ops.push(DmiOp::Read(DMDATA0));
+        }
+        ops.push(POLL_COMMAND);
+        let v = self.command_sequence(&ops)?;
+        self.abstract_done(v.first().copied())?;
+        self.abstract_done(v.last().copied())?;
+        v.get(1..=count)
+            .map(<[u32]>::to_vec)
+            .ok_or(DmiError::Timeout)
+    }
+
+    /// en: Run one instruction from the program buffer instead of from where it lies: for one that
+    /// only writes a register, with the program's own registers. pc does not move. The hart must
+    /// be halted. ja: 命令 1 つを、置かれた所でなく program buffer から実行する(register に書くだけの
+    /// もの用)。pc は動かない。
+    pub fn run_instruction(&mut self, code: &[u8]) -> Result<(), DmiError> {
+        let word = match *code {
+            [a, b] => u32::from_le_bytes([a, b, 0x01, 0x00]), // and a c.nop
+            [a, b, c, d] => u32::from_le_bytes([a, b, c, d]),
+            _ => {
+                return Err(DmiError::OperationFailed(
+                    "an instruction is 2 or 4 bytes long".to_owned(),
+                ));
+            }
+        };
+        let v = self.command_sequence(&[
+            DmiOp::Write(DMPROGBUF0, word),
+            DmiOp::Write(DMPROGBUF1, 0x0010_0073), // ebreak
+            DmiOp::Write(DMABSTRACTCS, ABSTRACTCS_CMDERR_MASK),
+            DmiOp::Write(DMCOMMAND, 0x0024_0000), // no transfer, the program buffer only
+            POLL_COMMAND,
+        ])?;
+        self.abstract_done(v.first().copied())
     }
 
     // ---- Direct FLASH-controller programming over DMI (fast page erase / program) ----
@@ -1585,11 +1695,9 @@ impl<'a, T: DtmAccess> DebugModule<'a, T> {
             FlashProgMode::V103 => unreachable!("handled above"),
             FlashProgMode::PgStart => {
                 self.write_mem32(FLASH_CTLR, FLASH_FTPG)?;
-                for (i, word) in data.chunks(4).enumerate() {
-                    let w = u32::from_le_bytes([word[0], word[1], word[2], word[3]]);
-                    self.write_mem32(addr + i as u32 * 4, w)?;
-                    self.flash_wait(FLASH_WRBUSY)?;
-                }
+                // Block writes: each of the probe's accesses takes far longer than a word needs.
+                self.write_mem32_block(addr, &le_words(data))?;
+                self.flash_wait(FLASH_WRBUSY)?;
                 self.write_mem32(FLASH_CTLR, FLASH_FTPG | FLASH_PGSTART)?;
             }
             FlashProgMode::Buffered => {
@@ -1597,12 +1705,22 @@ impl<'a, T: DtmAccess> DebugModule<'a, T> {
                 self.write_mem32(FLASH_CTLR, FLASH_FTPG)?;
                 self.write_mem32(FLASH_CTLR, FLASH_FTPG | FLASH_BUFRST)?;
                 self.flash_wait(FLASH_BUSY)?;
-                for (i, word) in data.chunks(4).enumerate() {
-                    let w = u32::from_le_bytes([word[0], word[1], word[2], word[3]]);
-                    self.write_mem32(addr + i as u32 * 4, w)?;
-                    self.write_mem32(FLASH_CTLR, FLASH_FTPG | FLASH_BUFLOAD)?;
+                let words = le_words(data);
+                let fast = self.flash_load_buffer_auto(addr, &words);
+                let off = self.write(DMABSTRACTAUTO, 0);
+                if fast.is_err() {
+                    // Word by word, from an empty buffer again: nothing is programmed before STRT.
+                    self.clear_cmderr()?;
+                    self.write_mem32(FLASH_CTLR, FLASH_FTPG | FLASH_BUFRST)?;
                     self.flash_wait(FLASH_BUSY)?;
+                    for (i, w) in words.iter().enumerate() {
+                        self.write_mem32(addr + i as u32 * 4, *w)?;
+                        self.write_mem32(FLASH_CTLR, FLASH_FTPG | FLASH_BUFLOAD)?;
+                        self.flash_wait(FLASH_BUSY)?;
+                    }
                 }
+                off?;
+                self.flash_wait(FLASH_BUSY)?;
                 self.write_mem32(FLASH_ADDR, addr)?;
                 self.write_mem32(FLASH_CTLR, FLASH_FTPG | FLASH_STRT)?;
             }
@@ -1644,6 +1762,109 @@ impl<'a, T: DtmAccess> DebugModule<'a, T> {
         Ok(())
     }
 
+    /// en: A page's words into the buffered controllers' page buffer, one DATA0 write each: the
+    /// program buffer stores the word, sets BUFLOAD and steps on. One by one each word was some 30
+    /// accesses (256 bytes on a CH32V006 behind a WCH-LinkE: 1 s on Windows). The caller turns
+    /// `abstractauto` off. ja: buffered の controller の page buffer へ、1 語を DATA0 の 1 回で積む。
+    /// program buffer が store、BUFLOAD、次の番地まで行う。`abstractauto` は呼び手が切る。
+    fn flash_load_buffer_auto(&mut self, addr: u32, words: &[u32]) -> Result<(), DmiError> {
+        let Some((first, rest)) = words.split_first() else {
+            return Ok(());
+        };
+        if (self.read(DMABSTRACTCS)? >> 24) & 0x1f < 5 {
+            return Err(DmiError::OperationFailed(
+                "the program buffer is too short".to_owned(),
+            ));
+        }
+        let v = self.command_sequence(&[
+            DmiOp::Write(DMPROGBUF0, 0x0072_a023),     // sw x7, 0(x5)
+            DmiOp::Write(DMPROGBUF1, 0x4002_23b7),     // lui x7, 0x40022 (FLASH)
+            DmiOp::Write(DMPROGBUF2, 0x0063_a823),     // sw x6, 0x10(x7) (CTLR)
+            DmiOp::Write(DMPROGBUF0 + 3, 0x0042_8293), // addi x5, x5, 4
+            DmiOp::Write(DMPROGBUF0 + 4, 0x0010_0073), // ebreak
+            DmiOp::Write(DMABSTRACTCS, ABSTRACTCS_CMDERR_MASK),
+            DmiOp::Write(DMDATA0, addr),
+            DmiOp::Write(DMCOMMAND, 0x0023_1005), // x5 <- data0
+            POLL_COMMAND,
+            DmiOp::Write(DMDATA0, FLASH_FTPG | FLASH_BUFLOAD),
+            DmiOp::Write(DMCOMMAND, 0x0023_1006), // x6 <- data0
+            POLL_COMMAND,
+            DmiOp::Write(DMDATA0, *first),
+            DmiOp::Write(DMCOMMAND, 0x0027_1007), // x7 <- data0, then the program buffer
+            POLL_COMMAND,
+            DmiOp::Write(DMABSTRACTAUTO, 1), // a DATA0 write runs the command again
+            DmiOp::Read(DMABSTRACTAUTO),
+        ])?;
+        for done in v.iter().take(3) {
+            self.abstract_done(Some(*done))?;
+        }
+        self.autoexec_taken(v.get(3).copied())?;
+        let mut ops: Vec<DmiOp> = rest.iter().map(|w| DmiOp::Write(DMDATA0, *w)).collect();
+        ops.push(POLL_COMMAND);
+        let v = self.command_sequence(&ops)?;
+        self.abstract_done(v.last().copied())
+    }
+
+    /// en: The same for a CH32V103, which has no `abstractauto` and loads 16 bytes at a time: four
+    /// registers take them, and the program buffer stores them, sets BUFLOAD, waits and does the
+    /// commit ([`Self::flash_v103_commit`]). The registers are the program's again afterwards.
+    /// ja: 同じことを CH32V103 で。4 つの register に 16 バイトを置き、program buffer が store、
+    /// BUFLOAD、待ち、commit まで行う。使った register は元に戻す。
+    fn flash_load_buffer_v103(&mut self, addr: u32, words: &[u32]) -> Result<(), DmiError> {
+        // c.sw a0-a3, 0-12(s0); c.sw a4, 0x10(s1); 1: c.lw a0, 0xc(s1); c.andi a0, 1; c.bnez a0, 1b;
+        // c.lw a0, 0(a5); c.sw a0, 0x34(s1); c.addi s0, 16; c.addi a5, 16; c.ebreak; c.nop
+        const CODE: [u32; 7] = [
+            0xc04c_c008,
+            0xc454_c410,
+            0x44c8_c898,
+            0xfd75_8905,
+            0xd8c8_4388,
+            0x07c1_0441,
+            0x0001_9002,
+        ];
+        const USED: [u8; 8] = [8, 9, 10, 11, 12, 13, 14, 15];
+        if (self.read(DMABSTRACTCS)? >> 24) & 0x1f < CODE.len() as u32 {
+            return Err(DmiError::OperationFailed(
+                "the program buffer is too short".to_owned(),
+            ));
+        }
+        let mut kept = [0; USED.len()];
+        for (v, r) in kept.iter_mut().zip(USED) {
+            *v = self.read_reg(RegName::Gpr(r))?;
+        }
+        let loaded = (|| {
+            for (r, v) in [
+                (8, addr),
+                (9, FLASH_BASE),
+                (14, FLASH_FTPG | FLASH_BUFLOAD),
+                (15, addr ^ 0x1000),
+            ] {
+                self.write_reg(RegName::Gpr(r), v)?;
+            }
+            let mut ops: Vec<DmiOp> = (DMPROGBUF0..)
+                .zip(CODE)
+                .map(|(at, w)| DmiOp::Write(at, w))
+                .collect();
+            for chunk in words.chunks(4) {
+                for (r, w) in (10u32..).zip(chunk) {
+                    // The last one runs the program buffer after it.
+                    let exec = if r == 13 { 1 << 18 } else { 0 };
+                    ops.push(DmiOp::Write(DMDATA0, *w));
+                    ops.push(DmiOp::Write(DMCOMMAND, 0x0023_1000 | exec | r));
+                }
+                ops.push(POLL_COMMAND);
+            }
+            for done in self.command_sequence(&ops)? {
+                self.abstract_done(Some(done))?;
+            }
+            Ok(())
+        })();
+        for (v, r) in kept.into_iter().zip(USED) {
+            self.write_reg(RegName::Gpr(r), v)?;
+        }
+        loaded
+    }
+
     /// en: CH32V103's fast page programming (FTPG, 128-byte page): reset the page buffer, load it
     /// 16 bytes at a time (four words, then BUFLOAD, then the V103 commit), set ADDR, STRT, commit.
     /// Its standard halfword programming (FlashProgMode::V103) leaves the BOOT area untouched
@@ -1666,17 +1887,21 @@ impl<'a, T: DtmAccess> DebugModule<'a, T> {
         self.write_mem32(FLASH_CTLR, FLASH_FTPG)?;
         self.write_mem32(FLASH_CTLR, FLASH_FTPG | FLASH_BUFRST)?;
         self.flash_wait(FLASH_BUSY)?;
-        for (i, chunk) in data.chunks(16).enumerate() {
-            let a = addr + i as u32 * 16;
-            for (j, w) in chunk.chunks(4).enumerate() {
-                self.write_mem32(
-                    a + j as u32 * 4,
-                    u32::from_le_bytes([w[0], w[1], w[2], w[3]]),
-                )?;
-            }
-            self.write_mem32(FLASH_CTLR, FLASH_FTPG | FLASH_BUFLOAD)?;
+        let words = le_words(data);
+        if self.flash_load_buffer_v103(addr, &words).is_err() {
+            // Word by word, from an empty buffer again: nothing is programmed before STRT.
+            self.clear_cmderr()?;
+            self.write_mem32(FLASH_CTLR, FLASH_FTPG | FLASH_BUFRST)?;
             self.flash_wait(FLASH_BUSY)?;
-            self.flash_v103_commit(a)?;
+            for (i, chunk) in words.chunks(4).enumerate() {
+                let a = addr + i as u32 * 16;
+                for (j, w) in chunk.iter().enumerate() {
+                    self.write_mem32(a + j as u32 * 4, *w)?;
+                }
+                self.write_mem32(FLASH_CTLR, FLASH_FTPG | FLASH_BUFLOAD)?;
+                self.flash_wait(FLASH_BUSY)?;
+                self.flash_v103_commit(a)?;
+            }
         }
         self.write_mem32(FLASH_ADDR, addr)?;
         self.write_mem32(FLASH_CTLR, FLASH_FTPG | FLASH_STRT)?;
@@ -1865,6 +2090,7 @@ pub enum FlashProgMode {
 
 // FLASH controller registers (memory-mapped at 0x4002_2000) and bit masks. Transcribed from
 // the QingKe reference manual / wlink / WCH EVT drivers; see the FLASH-controller section above.
+const FLASH_BASE: u32 = 0x4002_2000;
 const FLASH_KEYR: u32 = 0x4002_2004;
 const FLASH_STATR: u32 = 0x4002_200C;
 const FLASH_CTLR: u32 = 0x4002_2010;
@@ -1906,11 +2132,6 @@ const FLASH_WRBUSY: u32 = 1 << 1;
 const FLASH_WPRERR: u32 = 1 << 4;
 const FLASH_EOP: u32 = 1 << 5;
 
-/// en: `abstractauto.autoexecdata[0]` read back as written (the field is WARL): a DM that does
-/// not implement it ignores the write, and a block access through it would quietly touch only
-/// the first word - seen on a CH32V103 (V3A), whose DM reads it back as 0.
-/// ja: `abstractauto.autoexecdata[0]` が書いたとおり読めるか(WARL)。持たない DM は書き込みを
-/// 無視し、ブロックの読み書きが 1 語目しか届かない(CH32V103 で 0 と読めた)。
 /// en: What an abstract command's `cmderr` (debug spec 0.13 §3.12.6) means, for the message.
 /// ja: abstract command の `cmderr` の意味(メッセージ用)。
 fn cmderr_meaning(cmderr: u32) -> &'static str {
@@ -1924,13 +2145,20 @@ fn cmderr_meaning(cmderr: u32) -> &'static str {
     }
 }
 
-fn autoexec_taken(v: Option<u32>) -> Result<(), DmiError> {
-    match v {
-        Some(v) if v & 1 != 0 => Ok(()),
-        _ => Err(DmiError::OperationFailed(
-            "the debug module has no abstractauto".to_owned(),
-        )),
-    }
+/// Wait for the last abstract command.
+const POLL_COMMAND: DmiOp = DmiOp::PollClear {
+    addr: DMABSTRACTCS,
+    mask: ABSTRACTCS_BUSY,
+    max_reads: 64,
+};
+
+/// Little-endian words; a length that is no multiple of 4 loses its rest (the callers check).
+fn le_words(data: &[u8]) -> Vec<u32> {
+    data.as_chunks::<4>()
+        .0
+        .iter()
+        .map(|w| u32::from_le_bytes(*w))
+        .collect()
 }
 
 impl<T: DtmAccess> Drop for DebugModule<'_, T> {
