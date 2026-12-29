@@ -145,6 +145,10 @@ fn run_auto(cli: &Cli, args: &MonitorArgs, addr: Option<crate::oep::OepAddr>) ->
                     .timeout(Duration::from_millis(1))
                     .open()
                     .ok()
+                    .map(|mut p| {
+                        raise_lines(p.as_mut());
+                        p
+                    })
             };
             let port = path.as_deref().and_then(open_port);
             match Auto::open_wch(
@@ -276,6 +280,16 @@ fn resolve_port(
     }
 }
 
+/// en: DTR and RTS up, as the IDE's monitor and a Linux open have them. On Windows a port opens with
+/// both down, and a sketch that prints to a USB serial only while a host has it open stayed silent.
+/// DTR first: RTS alone would hold an ESP32 board in reset.
+/// ja: DTR と RTS を立てる(IDE の monitor や Linux の open と同じ)。Windows では下りたまま開くので、
+/// DTR を見てから出す USB シリアルのスケッチが何も出さなかった。RTS だけだと ESP32 の板が reset に入る。
+fn raise_lines(port: &mut dyn serialport::SerialPort) {
+    let _ = port.write_data_terminal_ready(true);
+    let _ = port.write_request_to_send(true);
+}
+
 /// en: Stream the probe's CDC port until the deadline / Ctrl-C, through the serialport crate so
 /// that `--baud` takes effect, with stdin going to the port.
 /// ja: probe の CDC を流す(serialport で baud を効かせ、stdin を port へ)。
@@ -321,6 +335,7 @@ fn stream_port(
             );
         }
     };
+    raise_lines(sp.as_mut());
     let input = source::spawn_reader(std::io::stdin());
     let mut pending = Vec::new();
     loop {
