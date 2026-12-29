@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 1.0.0 - 2026-12-29
+
 - (EN) Fix: `erase --all`, `flash --erase chip` and `recover --method unbrick` on a CH32H417 through a WCH-Link no longer use the Link's own chip erase; ch32rv erases the code flash itself, block by block (960 KiB in about 1.5 s). One of our CH32H417 was found with its factory bootloader erased, and such a chip no longer starts at power-on, only after a reset through a probe. `flash` can write it back now (below). What erased it is not known; this is a precaution, as the Link's erase was among what that chip had been through, and block erases have been checked to leave the bootloader alone. `erase --all` and `recover --method unbrick` on a CH32V00x, V205, X315, V407 and M030 through a WCH-Link likewise erase the code flash over the Debug Module now, as `flash --erase chip` did. Erases through an OEP probe never used the Link's. `ch32rv recover` warns of such a chip (`boot-area-empty`).
 - (JA) 修正: WCH-Link での CH32H417 の `erase --all`、`flash --erase chip`、`recover --method unbrick` で、Link 自身の全消去を使わず、ch32rv が code flash を block ごとに消すようにした(960 KiB で約 1.5 秒)。手元の CH32H417 の 1 台で、工場出荷の bootloader が消えていた。そうなると、電源を入れただけでは起動せず、probe からの reset の後にだけ動く。`flash` で書き戻せるようにした(下)。何が消したのかは分かっていない。その石が受けた操作に Link の全消去も含まれていたので、用心のため、bootloader が残ることを確かめた block 消去に替えた。WCH-Link での CH32V00x、V205、X315、V407、M030 の `erase --all` と `recover --method unbrick` も、`flash --erase chip` と同じく、Debug Module 越しに code flash を消すようにした。OEP の probe での消去は、もともと Link の全消去を使っていない。`ch32rv recover` は、そうなった石を warning `boot-area-empty` で知らせる。
 
