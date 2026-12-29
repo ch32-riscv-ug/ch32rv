@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.71.0 - 2026-12-29
+
 - (EN) Fix: `flash` failed over a running sketch whose DMA goes round and round (an ADC into a circular buffer, for example) with `the flash loader written to the target's RAM did not read back as written after 3 tries`: every time on a CH32V203C8T6 whose sketch uses no USB, where `--before auto`, the default, took the switched-off USB peripheral for one in use and halted the sketch without a reset. The clock of the USB peripheral is now looked at first (CH32V103, V20x, V30x, L103, X035, M030), and the DMA channels are stopped before anything goes to the target's RAM, whether it was halted in place (`--before halt`, or a USB in use) or reset: a CH32V103 goes on with its DMA through an OEP probe's reset, and failed with `--before reset-halt` too. The same in `run`, GDB's `load`, `recover` and the writes to the BOOT area. A CH32X035 with its USB connected and such a DMA ended with `verify-mismatch` on every page, its sketch lost. Reported by [core].
 - (JA) 修正: DMA を回し続けるスケッチ(ADC を循環バッファに取り込むものなど)が走っていると、`flash` が `the flash loader written to the target's RAM did not read back as written after 3 tries` で失敗することがあった。USB を使わないスケッチの CH32V203C8T6 では毎回。既定の `--before auto` が、クロックの切れた USB の周辺を使用中と取り違え、reset せずに止めていた。USB の周辺のクロックを先に見るようにし(CH32V103・V20x・V30x・L103・X035・M030)、RAM に何かを置く前に DMA のチャネルを止めるようにした。その場で止めたとき(`--before halt` と、USB が使用中のとき)も、reset したときも同じ。CH32V103 は OEP の probe の reset の後も DMA が動き続け、`--before reset-halt` でも失敗していた。`run`、GDB の `load`、`recover`、BOOT 領域の書き込みでも同じ。USB をつないだ CH32X035 で同じように DMA を回していると、全ページが `verify-mismatch` になり、スケッチが失われていた。[core] の報告。
 
