@@ -245,7 +245,7 @@ fn erased_boot_area<E>(
         Warning {
             code: "boot-area-empty".to_owned(),
             msg: format!(
-                "the factory bootloader at 0x{BOOT:08x} is erased: this chip starts there at power-on, so its program runs only after a reset through a probe (`ch32rv reset`); ch32rv does not write that area on this chip"
+                "the factory bootloader at 0x{BOOT:08x} is erased: this chip starts there at power-on, so its program runs only after a reset through a probe (`ch32rv reset`). Write a copy from another CH32H417 back: `ch32rv read --range 0x{BOOT:08x}+0x2c00 -o boot.bin` there, `ch32rv flash boot.bin --at 0x{BOOT:08x}` here"
             ),
         }
     })

@@ -165,26 +165,36 @@ impl BootArea {
 /// CH641) 1,920 B at 0x1FFFF000; CH32V00x, CH32X035, CH32L103 and CH32V205 3,328 B at 0x1FFF0000
 /// (V205: RM "3328-byte SystemFLASH", readable at 0x1FFF0000; 0.30-era tries at 0x1FFF8000 were the
 /// wrong address); CH32V103 in two parts around its option bytes (2 KiB at 0x1FFFF000, 1,792 B at
-/// 0x1FFFF900). Each was written and read back on the bench (2026-12-01; V205 2026-12-10). Empty for
-/// the rest: on CH32V20x, V307, V407, X315 and H417 the page erase with FLASH_BOOT_MODEKEYR unlocked
-/// leaves the 28 KiB BOOT area as it was and the fast program then never finishes (WRBSY); a
-/// CH32M030 has none.
+/// 0x1FFFF900). Each was written and read back on the bench (2026-12-01; V205 2026-12-10). CH32H417:
+/// 28 KiB at 0x1FFF0000 (the smaller of the RM's two layouts), only filled where it is erased
+/// ([`boot_area_erases`]). Empty for the rest: on CH32V20x, V307, V407 and X315 the page erase with
+/// FLASH_BOOT_MODEKEYR unlocked leaves the 28 KiB BOOT area as it was and the fast program then
+/// never finishes (WRBSY); a CH32M030 has none.
 /// ja: DM で書ける family の BOOT 領域(1 つか、V103 は 2 つ)。V205 は 0x1FFF0000 の 3,328 B
-/// (以前は 0x1FFF8000 という誤った番地で試していた)。V20x・V307・V407・X315・H417 は消去が効かず
-/// 書き込みが終わらない。M030 には無い。それらは空。
+/// (以前は 0x1FFF8000 という誤った番地で試していた)。H417 は 0x1FFF0000 の 28 KiB で、
+/// 消えている所にだけ書く。V20x・V307・V407・X315 は消去が効かず書き込みが終わらない。M030 には無い。それらは空。
 pub fn boot_areas(family: &str) -> &'static [BootArea] {
     const fn a(base: u32, size: u32) -> BootArea {
         BootArea { base, size }
     }
     const V003: [BootArea; 1] = [a(0x1FFF_F000, 1920)];
     const SMALL: [BootArea; 1] = [a(0x1FFF_0000, 3328)];
+    const H417: [BootArea; 1] = [a(0x1FFF_0000, 28 * 1024)];
     const V103: [BootArea; 2] = [a(0x1FFF_F000, 2048), a(0x1FFF_F900, 1792)];
     match family {
         "CH32V003" => &V003,
         "CH32V006" | "CH32X035" | "CH32L103" | "CH32V205" => &SMALL,
         "CH32V103" => &V103,
+        "CH32H417" => &H417,
         _ => &[],
     }
+}
+
+/// en: Whether ch32rv erases the BOOT area of a DB family before it writes. Not a CH32H417's: how
+/// far an erase reaches there is not known, and the chip's UID lies above.
+/// ja: BOOT 領域を消してから書く family か。H417 は消去の範囲が分からないので消さない。
+pub fn boot_area_erases(family: &str) -> bool {
+    family != "CH32H417"
 }
 
 fn db_family(family_byte: u8) -> Option<&'static str> {

@@ -2,7 +2,7 @@
 //! place of the factory one (rv003usb, the UIAPduino's, WCH's USART_IAP generation A). It goes
 //! through the Debug Module's FLASH-controller page erase / program with FLASH_BOOT_MODEKEYR
 //! unlocked as well, on a WCH-Link and an OEP probe alike; the bytes of a covered page outside the
-//! image are kept. Where the BOOT area is: [`ch32rv_flash::boot_areas`].
+//! image are kept. A CH32H417's is only filled where it is erased ([`fill_erased`]). Where the BOOT area is: [`ch32rv_flash::boot_areas`].
 //! ja: BOOT 領域(system memory)に入る image の `flash`。工場の bootloader の代わりに自作のものを置く。
 //! DM の FLASH controller の page 消去と書き込みを、BOOT_MODEKEYR も外して行う(WCH-Link と OEP の
 //! どちらでも)。覆う page の image の外の byte は残す。
@@ -91,7 +91,7 @@ pub(crate) fn flash(cli: &Cli, args: &FlashArgs, image: Image) -> ExitCode {
                 ErrorKind::CapabilityUnsupported,
                 format!("ch32rv does not write the BOOT area of {family}"),
                 Some(
-                    "it writes those of CH32V003, CH32V00x, CH32X035, CH32L103 and CH32V103; on CH32V20x / V30x / V407 / X315 / H417 the FLASH controller leaves the BOOT area as it is",
+                    "it writes those of CH32V003, CH32V00x, CH32X035, CH32L103, CH32V205 and CH32V103, and an erased one of CH32H417; on CH32V20x / V30x / V407 / X315 the FLASH controller leaves the BOOT area as it is",
                 ),
             );
         }
@@ -158,7 +158,7 @@ fn write(
     to: &To<'_>,
     image: &Image,
 ) -> ExitCode {
-    let (family, db_family, area, profile) = (to.family, to.db_family, to.area, to.profile);
+    let (db_family, profile) = (to.db_family, to.profile);
     let started = std::time::Instant::now();
     if let Err(e) = t.halt() {
         return fail(
@@ -168,6 +168,9 @@ fn write(
             format!("could not halt the target: {e}"),
             Some(crate::cmd_flash::HALT_HINT),
         );
+    }
+    if !ch32rv_flash::boot_area_erases(db_family) {
+        return fill_erased(cli, args, t, to, image, started);
     }
     let page = profile.page_size;
     let pages = covered_pages(
@@ -265,6 +268,129 @@ fn write(
             );
         }
     }
+    finish(cli, args, t, to, image, pages.len(), started)
+}
+
+/// en: What a page of the BOOT area needs, on a chip where it is only filled.
+/// ja: 消さずに書く chip での page の扱い。
+#[derive(Debug, PartialEq, Eq)]
+enum Fill {
+    /// It holds the wanted bytes already.
+    Same,
+    /// It is erased: write it.
+    Write,
+    /// It holds something else.
+    Other,
+}
+
+fn fill_of(now: &[u8], want: &[u8], erased_word: Option<u32>) -> Fill {
+    if now == want {
+        Fill::Same
+    } else if ch32rv_flash::erase_plan::all_erased(now, erased_word) {
+        Fill::Write
+    } else {
+        Fill::Other
+    }
+}
+
+/// en: The BOOT area of a CH32H417, written without an erase: every page the image covers is
+/// looked at first, and one that holds something else stops it before anything is written.
+/// ja: H417 の BOOT 領域。消さずに書く。別の中身の page が 1 つでもあれば、何も書かずに断る。
+fn fill_erased(
+    cli: &Cli,
+    args: &FlashArgs,
+    t: &mut OnTarget<'_, '_>,
+    to: &To<'_>,
+    image: &Image,
+    started: std::time::Instant,
+) -> ExitCode {
+    const PAGE: u32 = 256;
+    const ERASED: Option<u32> = Some(0xe339_e339);
+    let family = to.family;
+    let mut todo: Vec<(u32, [u8; PAGE as usize])> = Vec::new();
+    for pg in covered_pages(
+        image.segments.iter().map(|s| (s.addr, s.data.len() as u32)),
+        PAGE,
+    ) {
+        let now: [u8; PAGE as usize] = match t.read_mem(pg, PAGE).map(TryInto::try_into) {
+            Ok(Ok(b)) => b,
+            r => {
+                let why = match r {
+                    Err(e) => e,
+                    _ => "a short read".to_owned(),
+                };
+                return fail(
+                    cli,
+                    CMD,
+                    ErrorKind::TransferFailed,
+                    format!("reading the BOOT area page at 0x{pg:08x} failed: {why}"),
+                    None,
+                );
+            }
+        };
+        let mut want = now.to_vec();
+        overlay_page(pg, &mut want, &image.segments);
+        match (fill_of(&now, &want, ERASED), want.try_into()) {
+            (Fill::Same, _) => {}
+            (Fill::Write, Ok(want)) => todo.push((pg, want)),
+            _ => {
+                return fail(
+                    cli,
+                    CMD,
+                    ErrorKind::CapabilityUnsupported,
+                    format!(
+                        "the BOOT area of {family} already holds something else at 0x{pg:08x}; nothing was written"
+                    ),
+                    Some(
+                        "on this chip ch32rv only fills an erased BOOT area (to put a lost factory bootloader back); it does not erase it",
+                    ),
+                );
+            }
+        }
+    }
+    for (pg, want) in &todo {
+        // en: Looked at again inside: a run that failed on core 0 is tried again through core 1,
+        // and a page must not be programmed twice.
+        // ja: core 0 で失敗すると core 1 でやり直すので、書けた page を 2 度書かないように見直す。
+        let r = t.with_flash_dm(|dm| {
+            let now = dm.read_mem(*pg, PAGE)?;
+            match fill_of(&now, want, ERASED) {
+                Fill::Same => Ok(()),
+                Fill::Write => dm.flash_program_h417_boot_page(*pg, want),
+                Fill::Other => Err(ch32rv_dmi::DmiError::OperationFailed(
+                    "the page was written only in part".to_owned(),
+                )),
+            }
+        });
+        if let Err(e) = r {
+            if args.reset == ResetPolicy::Run {
+                t.system_reset();
+            }
+            return fail(
+                cli,
+                CMD,
+                ErrorKind::TransferFailed,
+                format!("writing the BOOT area page at 0x{pg:08x} failed: {e}"),
+                Some(
+                    "write it again: the pages already written are left as they are (the debug probe reaches the chip whatever the BOOT area holds)",
+                ),
+            );
+        }
+    }
+    finish(cli, args, t, to, image, todo.len(), started)
+}
+
+/// Verify, reset and report.
+fn finish(
+    cli: &Cli,
+    args: &FlashArgs,
+    t: &mut OnTarget<'_, '_>,
+    to: &To<'_>,
+    image: &Image,
+    pages: usize,
+    started: std::time::Instant,
+) -> ExitCode {
+    let (family, db_family, area) = (to.family, to.db_family, to.area);
     let verified = args.verify == VerifyMode::Readback;
     if verified {
         for s in &image.segments {
@@ -316,13 +442,15 @@ fn write(
         ResetPolicy::None => t.resume().is_ok(),
     };
     let bytes = image.total_len();
-    let warnings = vec![Warning {
+    // Where it is only filled, nothing was replaced.
+    let replaced = ch32rv_flash::boot_area_erases(db_family).then(|| Warning {
         code: "boot-area-rewritten".to_owned(),
         msg: format!(
             "the BOOT area of {family} was rewritten: unless this image is the factory bootloader, that is gone - keep a copy (`ch32rv read --range 0x{:08x}+{}` before writing) to write back the same way",
             area.base, area.size
         ),
-    }];
+    });
+    let warnings: Vec<Warning> = replaced.into_iter().collect();
     let secs = started.elapsed().as_secs_f64();
     if cli.json {
         let mut env = ResultEnvelope::success(CMD);
@@ -331,7 +459,7 @@ fn write(
             "family": family,
             "flash": {
                 "bytes": bytes,
-                "pages": pages.len(),
+                "pages": pages,
                 "base": format!("0x{:08x}", area.base),
                 "verified": verified,
             },
@@ -344,7 +472,7 @@ fn write(
             "flashed {bytes} bytes to the BOOT area of {family} (0x{:08x}, {} bytes) in {secs:.2} s: {} page(s){}",
             area.base,
             area.size,
-            pages.len(),
+            pages,
             if verified { ", verified" } else { "" }
         );
         for w in &warnings {
@@ -361,9 +489,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_an_erased_page_is_filled() {
+        let erased = [0x39u8, 0xe3].repeat(128);
+        let want = vec![0x6fu8; 256];
+        let w = Some(0xe339_e339);
+        assert_eq!(fill_of(&erased, &want, w), Fill::Write);
+        assert_eq!(fill_of(&want, &want, w), Fill::Same);
+        assert_eq!(fill_of(&erased, &erased, w), Fill::Same);
+        let mut other = erased.clone();
+        other[255] = 0;
+        assert_eq!(fill_of(&other, &want, w), Fill::Other);
+        // The H417's area ends below its UID, settings and option bytes.
+        let a = ch32rv_flash::boot_areas("CH32H417")[0];
+        assert!(a.end() <= 0x1FFF_7000);
+        assert!(!ch32rv_flash::boot_area_erases("CH32H417"));
+    }
+
+    #[test]
     fn every_boot_area_lies_in_the_system_span() {
         for f in [
-            "CH32V003", "CH32V006", "CH32X035", "CH32L103", "CH32V205", "CH32V103",
+            "CH32V003", "CH32V006", "CH32X035", "CH32L103", "CH32V205", "CH32V103", "CH32H417",
         ] {
             let areas = ch32rv_flash::boot_areas(f);
             assert!(!areas.is_empty(), "{f}");
@@ -374,9 +519,7 @@ mod tests {
                 );
             }
         }
-        for f in [
-            "CH32V20x", "CH32V307", "CH32V407", "CH32X315", "CH32H417", "CH32M030",
-        ] {
+        for f in ["CH32V20x", "CH32V307", "CH32V407", "CH32X315", "CH32M030"] {
             assert!(ch32rv_flash::boot_areas(f).is_empty(), "{f}");
         }
     }

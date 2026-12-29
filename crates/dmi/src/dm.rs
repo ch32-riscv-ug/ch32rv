@@ -1621,6 +1621,57 @@ impl<'a, T: DtmAccess> DebugModule<'a, T> {
         Ok(())
     }
 
+    /// en: Program one erased 256-byte page of a CH32H417's BOOT area: the family's fast page
+    /// program with CTLR bit 29 set beside FTPG. The RM does not name that bit; without it the
+    /// first store never finishes (WRBSY). Found by [core], who wrote a factory bootloader back
+    /// with it (2026-12-29). There is no erase here: what bit 29 makes an erase reach is not known,
+    /// and the UID and the vendor's settings lie above. The hart must be halted.
+    /// ja: H417 の BOOT 領域の、消えている 256 B の page を書く。CTLR の bit 29(RM に無い)を FTPG と
+    /// 一緒に立てる。消去は持たない(bit 29 での消去の範囲が分かっていない)。
+    pub fn flash_program_h417_boot_page(
+        &mut self,
+        addr: u32,
+        data: &[u8; 256],
+    ) -> Result<(), DmiError> {
+        const BOOT_PROGRAM: u32 = 1 << 29;
+        if !addr.is_multiple_of(256) {
+            return Err(DmiError::OperationFailed(
+                "the BOOT area is programmed in aligned 256-byte pages".to_owned(),
+            ));
+        }
+        self.flash_unlock()?;
+        let r = self.h417_boot_page(addr, data, BOOT_PROGRAM | FLASH_FTPG);
+        // The mode comes down and the controller is locked whatever happened.
+        let down = self.write_mem32(FLASH_CTLR, 0);
+        let lock = self.flash_lock();
+        r.and(down).and(lock)
+    }
+
+    fn h417_boot_page(&mut self, addr: u32, data: &[u8; 256], mode: u32) -> Result<(), DmiError> {
+        let statr = self.read_mem32(FLASH_STATR)?;
+        if statr & (FLASH_BUSY | FLASH_WRBUSY) != 0 {
+            return Err(DmiError::OperationFailed(
+                "the FLASH controller is still busy with an earlier operation".to_owned(),
+            ));
+        }
+        // EOP and WRPRTERR go down on a 1, so that what is read below is this page's.
+        self.write_mem32(FLASH_STATR, statr | FLASH_EOP | FLASH_WPRERR)?;
+        self.write_mem32(FLASH_CTLR, mode)?;
+        for (i, w) in data.as_chunks::<4>().0.iter().enumerate() {
+            self.write_mem32(addr + i as u32 * 4, u32::from_le_bytes(*w))?;
+            self.flash_wait(FLASH_WRBUSY)?;
+        }
+        self.write_mem32(FLASH_CTLR, mode | FLASH_PGSTART)?;
+        let statr = self.flash_wait(FLASH_BUSY)?;
+        self.write_mem32(FLASH_STATR, statr)?;
+        if statr & FLASH_WPRERR != 0 {
+            return Err(DmiError::OperationFailed(
+                "the FLASH controller reported a write-protect error".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
     /// en: Program the 16 option bytes at `base` (8 halfwords of value+complement). The hart must
     /// be halted. `bytes` is the full 16-byte image exactly as `read_mem(base, 16)` returns it; each
     /// halfword is written verbatim, so the CALLER owns the complement bytes. `base` is per family
@@ -1871,6 +1922,37 @@ mod tests {
         fn dmi_nop(&mut self) -> Result<(), DmiError> {
             Ok(())
         }
+    }
+
+    /// The register values are fixed ones: an OR with what CTLR held once seemed to reach the next
+    /// page ([core]'s trials), and an erase bit there must never be set.
+    #[test]
+    fn an_h417_boot_page_is_programmed_with_bit_29_and_no_erase() {
+        let mut m = MockDtm::default();
+        let mut dm = DebugModule::new(&mut m);
+        assert!(
+            dm.flash_program_h417_boot_page(0x1FFF_0080, &[0; 256])
+                .is_err()
+        );
+        dm.flash_program_h417_boot_page(0x1FFF_0100, &[0x6f; 256])
+            .unwrap();
+        drop(dm);
+        let data: Vec<u32> = m
+            .writes
+            .iter()
+            .filter(|(a, _)| *a == DMDATA0)
+            .map(|(_, v)| *v)
+            .collect();
+        assert_eq!(data.iter().filter(|v| **v == 0x6f6f_6f6f).count(), 64);
+        for mode in [0x2001_0000, 0x2021_0000] {
+            assert_eq!(data.iter().filter(|v| **v == mode).count(), 1);
+        }
+        // Nothing else with bit 29 but the addresses' and keys' own values.
+        assert!(
+            !data
+                .iter()
+                .any(|v| v >> 24 == 0x20 && ![0x2001_0000, 0x2021_0000].contains(v))
+        );
     }
 
     #[test]
