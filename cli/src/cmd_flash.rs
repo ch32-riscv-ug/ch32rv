@@ -2336,14 +2336,33 @@ fn confirm_run(session: &mut Session, mode: ConfirmRunMode) -> bool {
     match mode {
         ConfirmRunMode::Status => dm.is_running().unwrap_or(false),
         ConfirmRunMode::Pc => {
-            if dm.halt().is_err() {
-                return false;
+            // en: At the reset vector it is looked at again: a program has left it long before, and
+            // one whose first instruction traps goes back to it for ever (a CH32V305 that did not
+            // start was told to run, Windows bench 2026-12-29).
+            // ja: リセットの番地に居たら見直す。起動できず trap を繰り返す石は、いつ見てもそこに居る。
+            for look in 0..4 {
+                if look > 0 {
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+                if dm.halt().is_err() {
+                    return false;
+                }
+                let pc = dm.read_reg(ch32rv_dmi::RegName::Pc).ok();
+                let _ = dm.resume();
+                match pc {
+                    Some(p) if at_reset_vector(p) => {}
+                    Some(p) => return pc_runs_the_image(p, flash, h417),
+                    None => return false,
+                }
             }
-            let pc = dm.read_reg(ch32rv_dmi::RegName::Pc).ok();
-            let _ = dm.resume();
-            pc.is_some_and(|p| pc_runs_the_image(p, flash, h417))
+            false
         }
     }
+}
+
+/// The first instruction of the code flash, by either of its addresses.
+fn at_reset_vector(pc: u32) -> bool {
+    pc == 0 || pc == 0x0800_0000
 }
 
 /// en: Whether `pc` lies where a flashed image runs: code flash, through its low alias or the
@@ -4034,6 +4053,8 @@ mod tests {
     #[test]
     fn a_pc_runs_the_image_where_the_part_puts_it() {
         use super::pc_runs_the_image as runs;
+        assert!(super::at_reset_vector(0) && super::at_reset_vector(0x0800_0000));
+        assert!(!super::at_reset_vector(4) && !super::at_reset_vector(0x2000_0000));
         // Past 128 KiB on a big part (V307: 288 KiB of zero-wait flash).
         assert!(runs(0x0003_0000, 288 * 1024, false));
         assert!(runs(0x0803_0000, 288 * 1024, false));
