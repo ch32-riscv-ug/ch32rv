@@ -1555,6 +1555,9 @@ impl<'a, T: DtmAccess> DebugModule<'a, T> {
                 "the FLASH controller is still busy with an earlier operation".to_owned(),
             ));
         }
+        if mode == FlashProgMode::V103 && data.len() == 128 && addr.is_multiple_of(128) {
+            return self.flash_program_page_v103_fast(addr, data);
+        }
         if mode == FlashProgMode::V103 {
             // Standard programming via 16-bit halfword stores. Set PG once for the whole page,
             // store each halfword (waiting for BSY), then clear PG and do the commit once - this

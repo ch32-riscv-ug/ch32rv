@@ -6,7 +6,9 @@
  * and that were verified on hardware:
  *   a3 = 0  buffered : BUFRST, per word store + BUFLOAD, then STRT   (V003, V00x, X035, L103)
  *   a3 = 1  pgstart  : FTPG, per word store (wait WRBSY), then PGSTART (V20x, V30x)
- *   a3 = 2  v103     : PG, halfword stores, then the V103 commit        (V103)
+ *   a3 = 2  v103     : BUFRST, four words + BUFLOAD (128 bit), then STRT; after the erase, every
+ *                      buffer load and the program the commit *(FLASH + 0x34) = *((addr & ~3) ^ 0x1000)
+ *                      (V103; EVT ch32v10x_flash.c FLASH_BufLoad / FLASH_ProgramPage_Fast)
  *   a3 = 3  x315     : PER erase (4 KiB), sixteen 256-byte PGSTART commits (X315)
  *   a3 = 4  m030     : BUFRST, two words + BUFLOAD (64 bit), then STRT; after every buffer load,
  *                      erase and program the commit *(FLASH + 0x34) = *((addr & ~3) ^ 0x100)
@@ -46,9 +48,9 @@
     sw      t0, MAGIC(a4)
     .endm
 
-    /* CH32V103 commit: *(FLASH + 0x34) = *((a0 & ~3) ^ 0x1000). Clobbers t0, t1. */
-    .macro COMMIT
-    andi    t0, a0, -4
+    /* CH32V103 commit: *(FLASH + 0x34) = *((\reg & ~3) ^ 0x1000). Clobbers t0, t1. */
+    .macro COMMIT reg
+    andi    t0, \reg, -4
     li      t1, 0x1000
     xor     t0, t0, t1
     lw      t0, 0(t0)
@@ -84,7 +86,7 @@ page:
     sw      t2, STATR(a4)       /* write the flags back to clear them (EOP) */
     li      t0, 2
     bne     a3, t0, 8f
-    COMMIT                      /* V103: the commit follows the erase too */
+    COMMIT  a0                  /* V103: the commit follows the erase too */
 8:
     li      t0, 4
     bne     a3, t0, 2f
@@ -101,18 +103,32 @@ page:
     li      t0, 4
     beq     a3, t0, m030
 
-/* ---- CH32V103: standard halfword programming ---- */
+/* ---- CH32V103: buffered fast page, 128 bits per BUFLOAD, the commit after each step ---- */
 v103:
-    li      t0, 1               /* PG */
+    lui     t0, 0x10            /* FTPG */
     sw      t0, CTLR(a4)
-3:  lhu     t0, 0(s1)
-    sh      t0, 0(s0)
+    lui     t0, 0x90            /* FTPG | BUFRST */
+    sw      t0, CTLR(a4)
     WAIT    BSY
-    addi    s0, s0, 2
-    addi    s1, s1, 2
+3:  lw      t2, 0(s1)
+    sw      t2, 0(s0)
+    addi    s0, s0, 4
+    addi    s1, s1, 4
+    andi    t0, s0, 15
+    bnez    t0, 3b
+    lui     t0, 0x50            /* FTPG | BUFLOAD */
+    sw      t0, CTLR(a4)
+    WAIT    BSY
+    addi    t0, s0, -16         /* the 16 bytes just loaded */
+    COMMIT  t0
     bltu    s1, ra, 3b
+    sw      a0, ADDR(a4)
+    lui     t0, 0x10
+    addi    t0, t0, 0x40        /* FTPG | STRT */
+    sw      t0, CTLR(a4)
+    WAIT    BSY
     sw      zero, CTLR(a4)
-    COMMIT
+    COMMIT  a0
     j       finish
 
 /* ---- V003 / V00x / X035 / L103: buffered fast page ---- */

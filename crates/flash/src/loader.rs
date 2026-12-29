@@ -30,7 +30,7 @@ const SRAM: u32 = 0x2000_0000;
 /// shared SRAM's data part, clear of that code copy. ja: H417 は 0x20000000 に RAM が無いので、
 /// 共有 SRAM のデータ側に置く。
 const H417_SRAM: u32 = 0x2012_0000;
-/// The page buffer sits this far after the loader (which is well under 512 bytes).
+/// The page buffer sits this far after the loader (a test holds it to that).
 const BUFFER_OFFSET: u32 = 0x300;
 const FLASH_BASE: u32 = 0x4002_2000;
 const FLASH_KEYR: u32 = FLASH_BASE + 0x04;
@@ -42,11 +42,10 @@ const KEY2: u32 = 0xCDEF_89AB;
 const CTLR_LOCK: u32 = 1 << 7;
 const CTLR_FLOCK: u32 = 1 << 15;
 /// en: Bounds one run (up to [`MAX_BATCH_PAGES`] pages) and a controller that never clears BSY. A
-/// page is not always quick: measured over a WCH-Link (host-side, DMI polling included), a
-/// CH32V307 page took about 22 ms and a CH32V103 page about 0.2 s, so 8 V103 pages take about
-/// 1.6 s. Kept under the 3 s session lease: the probe answers nothing while a run is in progress.
-/// ja: 1 回の run(最大 [`MAX_BATCH_PAGES`] page)の上限。V103 は 1 page 約 0.2 s なので 8 page で
-/// 約 1.6 s。run の間 probe は答えないので、3 s の lease より短く。
+/// CH32V307 page took about 22 ms (over a WCH-Link, DMI polling included). Kept under the 3 s
+/// session lease: the probe answers nothing while a run is in progress.
+/// ja: 1 回の run(最大 [`MAX_BATCH_PAGES`] page)の上限。run の間 probe は答えないので、3 s の
+/// lease より短く。
 const RUN_TIMEOUT: Duration = Duration::from_millis(2500);
 /// Runs in a row that may time out before the write is given up.
 const MAX_TIMEOUTS: u32 = 4;
@@ -61,7 +60,7 @@ pub enum LoaderMode {
     Buffered = 0,
     /// FTPG, per word store, then PGSTART (V20x, V30x).
     PgStart = 1,
-    /// Halfword programming + the V103 commit.
+    /// Buffered fast page, 128 bits per BUFLOAD, the V103 commit after each step.
     V103 = 2,
     /// X315: standard 4 KiB page erase, then sixteen 256-byte PG_STRT commits.
     PgStartPageErase = 3,

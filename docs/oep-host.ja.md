@@ -142,7 +142,7 @@ pub trait TargetAccess: DtmAccess {
 |---|---|---|---|
 | 0 | buffered | V003 / V00x / X035 / L103 / V205 など | fast page erase → BUFRST → 1 語ずつ BUFLOAD → STRT |
 | 1 | pgstart | V20x / V30x | fast page erase → FTPG で 1 語ずつ書く(WRBSY を待つ)→ PGSTART |
-| 2 | v103 | V103 | PG で halfword ずつ書き、V103 の commit |
+| 2 | v103 | V103 | FTPG + BUFRST、4 word store ごとに BUFLOAD(128 bit)と V103 の commit、最後に STRT と commit |
 | 3 | x315 | X315 / H417 / V407 | PER で 4 KiB を消し、256 byte ずつ 16 回 PG_STRT |
 | 4 | m030 | M030 | BUFRST → 2 語ずつ BUFLOAD(64 bit)→ STRT。buffer の load ごとに commit を書く |
 

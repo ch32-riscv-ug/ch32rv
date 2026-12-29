@@ -38,6 +38,9 @@
 - (EN) GDB's `load` through a WCH-Link is faster (9.4 KB to a CH32H417: 8 to 12 s instead of 13 to 25 s): what goes to the target's RAM is written in one go instead of word by word.
 - (JA) WCH-Link での GDB の `load` を速くした(CH32H417 に 9.4 KB で、13〜25 秒が 8〜12 秒)。target の RAM へ送る分を、1 語ずつでなくまとめて書く。
 
+- (EN) Writing the flash of a CH32V103 is faster on an OEP probe (32 KiB: 17 s instead of 62 s), and so are GDB's `load` and its breakpoints on both kinds of probe (the breakpoints go into the flash on this chip, which has no hardware triggers): a page is written with the chip's fast page programming, 16 bytes at a time, no longer 2 bytes at a time. Reported by [core].
+- (JA) CH32V103 の flash への書き込みを速くした。OEP の probe では 32 KiB が 62 秒から 17 秒。GDB の `load` とブレークポイントも、どちらの probe でも速くなった(このチップはハードウェアトリガが無く、ブレークポイントを flash に書く)。page を 2 バイトずつでなく、チップの高速ページ書き込みで 16 バイトずつ書く。[core] の報告。
+
 ## 0.71.0 - 2026-12-29
 
 - (EN) Fix: `flash` failed over a running sketch whose DMA goes round and round (an ADC into a circular buffer, for example) with `the flash loader written to the target's RAM did not read back as written after 3 tries`: every time on a CH32V203C8T6 whose sketch uses no USB, where `--before auto`, the default, took the switched-off USB peripheral for one in use and halted the sketch without a reset. The clock of the USB peripheral is now looked at first (CH32V103, V20x, V30x, L103, X035, M030), and the DMA channels are stopped before anything goes to the target's RAM, whether it was halted in place (`--before halt`, or a USB in use) or reset: a CH32V103 goes on with its DMA through an OEP probe's reset, and failed with `--before reset-halt` too. The same in `run`, GDB's `load`, `recover` and the writes to the BOOT area. A CH32X035 with its USB connected and such a DMA ended with `verify-mismatch` on every page, its sketch lost. Reported by [core].

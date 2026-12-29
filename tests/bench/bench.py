@@ -262,6 +262,9 @@ def gdb_load(b):
 
 def bad_address(b):
     """Looking at an address that does not exist leaves the program's registers alone."""
+    if b.family.startswith("CH32V103"):
+        raise Skipped("no address makes a load trap on a CH32V103 (16 regions tried)")
+
     def csrs():
         return [b.cli("dbg", "reg", "read", f"csr:{n}")[1].split("=")[-1].strip() for n in ("0x342", "0x343")]
 
