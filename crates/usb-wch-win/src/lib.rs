@@ -24,6 +24,10 @@ mod drives;
 #[cfg(windows)]
 pub use drives::removable_drives;
 #[cfg(windows)]
+mod process;
+#[cfg(windows)]
+pub use process::process_alive;
+#[cfg(windows)]
 mod stdio;
 #[cfg(windows)]
 pub use stdio::without_inherited_std_handles;

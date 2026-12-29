@@ -340,9 +340,8 @@ fn private_dirs_ok(dir: &Path) -> bool {
     }
 }
 
-/// en: Whether process `pid` still runs (unix: signal 0; a process of another user counts). Always
-/// true elsewhere, where the caller's next step (a connection) decides. ja: プロセス `pid` が
-/// まだ動いているか(unix は signal 0)。ほかの OS では常に true(次の接続で決まる)。
+/// en: Whether process `pid` still runs (a process of another user counts). ja: プロセス `pid` が
+/// まだ動いているか(ほかの利用者のプロセスも含む)。
 pub fn process_alive(pid: u32) -> bool {
     #[cfg(unix)]
     {
@@ -357,7 +356,11 @@ pub fn process_alive(pid: u32) -> bool {
             Err(rustix::io::Errno::SRCH)
         )
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        ch32rv_usb_wch_win::process_alive(pid)
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = pid;
         true
@@ -394,6 +397,23 @@ mod tests {
         assert_eq!(sanitize("bus1-port2.3"), "bus1-port2.3");
         assert_eq!(sanitize(""), "unknown");
         assert_eq!(sanitize("../evil"), ".._evil");
+    }
+
+    #[test]
+    fn a_process_that_ended_is_not_alive() {
+        assert!(process_alive(std::process::id()));
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--list")
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        child.wait().unwrap();
+        // en: `child` still holds a handle here, which keeps an ended process openable on Windows.
+        // ja: ここでは `child` が handle を持つ(Windows では終了後も開ける)。
+        assert!(!process_alive(pid));
+        drop(child);
+        assert!(!process_alive(pid));
     }
 
     #[test]
