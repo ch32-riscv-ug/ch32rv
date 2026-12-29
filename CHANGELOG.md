@@ -17,6 +17,9 @@
 - (EN) Fix: in gdb, looking at an address that does not exist (one bad entry in the IDE's watch list is enough) set the program's a0 to 0 on a CH32H417, V407 and X315, and it crashed when it ran on. The registers such an access overwrites (a0, mcause, mtval) are put back.
 - (JA) 修正: gdb で存在しない番地を見ると(IDE のウォッチに無効な番地が 1 つあるだけで)、CH32H417・V407・X315 でプログラムの a0 が 0 になり、再開した後に落ちた。その読み書きで壊れるレジスタ(a0・mcause・mtval)を元に戻す。
 
+- (EN) Fix: gdb could not start a session ("Remote replied unexpectedly to 'vMustReplyEmpty'") when the attach took longer than gdb waits for its first answer, about 5 s (seen on Windows after a debugger had been killed): gdb asks again, and both were answered.
+- (JA) 修正: attach に、gdb が最初の返事を待つ時間(約 5 秒)より長くかかると、gdb の session を始められなかった("Remote replied unexpectedly to 'vMustReplyEmpty'"。Windows で、デバッガを強制終了した後に起きた)。gdb が送り直した分にも答えていたため。
+
 - (EN) Fix: `--confirm-run` through a WCH-Link told a program that never leaves the reset vector (its first instruction traps, over and over) to be running; it is not running now (exit 50). `reset --confirm-run` told a CH32H417 V5F build, which runs from ITCM, not to be running.
 - (JA) 修正: WCH-Link での `--confirm-run` が、リセットの番地から進まないプログラム(最初の命令で trap を繰り返す)を「動いている」と判定していた。動いていないと判定する(exit 50)。ITCM で動く CH32H417 の V5F 向けのスケッチを、`reset --confirm-run` が「動いていない」と判定していたのも直した。
 

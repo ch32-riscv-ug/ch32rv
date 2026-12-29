@@ -208,14 +208,16 @@ pub(crate) fn run_session<T: ch32rv_dmi::DtmAccess>(
         }
     );
 
-    let conn = match peer {
+    let mut conn = match peer {
         Peer::Tcp(s) => GdbConn::Tcp(s),
         Peer::Pipe => GdbConn::pipe(),
     };
     let piped = matches!(conn, GdbConn::Pipe { .. });
     let shutdown = target.shutdown_flag();
+    let early = opening(&mut conn);
     let gdb = GdbStub::new(Conn {
         inner: conn,
+        early,
         shutdown: shutdown.clone(),
     });
     let outcome = gdb.run_blocking::<Ch32EventLoop<T>>(target);
@@ -296,11 +298,55 @@ impl GdbConn {
     }
 }
 
+/// en: What GDB has sent while the target was being attached. It sends its first packet again
+/// every few seconds without an answer, and each copy would be answered: from then on every answer
+/// is one packet late ("Remote replied unexpectedly to 'vMustReplyEmpty'"). One copy is kept.
+/// ja: attach の間に GDB が送ったもの。返事が数秒無いと最初の packet を送り直し、全部に答えると
+/// 以後の返事が 1 つずつずれる。1 つだけ残す。
+fn opening(conn: &mut GdbConn) -> VecDeque<u8> {
+    let mut got = Vec::new();
+    // GDB speaks first and at once; then what is there already, up to a short silence.
+    let mut quiet_until = std::time::Instant::now() + Duration::from_millis(300);
+    while got.len() < 4096 && std::time::Instant::now() < quiet_until {
+        match conn.peek() {
+            Ok(Some(_)) => {
+                let Ok(b) = conn.read() else { break };
+                got.push(b);
+                quiet_until = std::time::Instant::now() + Duration::from_millis(10);
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(1)),
+            // Closed: the stub finds it out for itself.
+            Err(_) => break,
+        }
+    }
+    without_repeats(&got).into()
+}
+
+/// `sent` with the copies that follow its first packet taken out.
+fn without_repeats(sent: &[u8]) -> Vec<u8> {
+    let Some(start) = sent.iter().position(|b| *b == b'$') else {
+        return sent.to_vec();
+    };
+    let Some(len) = sent[start..].iter().position(|b| *b == b'#').map(|n| n + 3) else {
+        return sent.to_vec();
+    };
+    let Some(packet) = sent.get(start..start + len) else {
+        return sent.to_vec();
+    };
+    let mut rest = &sent[start + len..];
+    while let Some(after) = rest.strip_prefix(packet) {
+        rest = after;
+    }
+    [&sent[..start + len], rest].concat()
+}
+
 /// en: The connection the stub uses: GDB's, ended by `monitor shutdown` (the read after the
 /// answer reports the connection closed). ja: stub が使う接続。`monitor shutdown` の答えの後の
 /// 読みで「閉じた」と返して session を終える。
 struct Conn {
     inner: GdbConn,
+    /// What GDB had said before it was served, repeats taken out ([`opening`]).
+    early: VecDeque<u8>,
     shutdown: Arc<AtomicBool>,
 }
 
@@ -333,10 +379,16 @@ impl Connection for Conn {
 impl ConnectionExt for Conn {
     fn read(&mut self) -> Result<u8, Self::Error> {
         self.ended()?;
+        if let Some(b) = self.early.pop_front() {
+            return Ok(b);
+        }
         self.inner.read()
     }
     fn peek(&mut self) -> Result<Option<u8>, Self::Error> {
         self.ended()?;
+        if let Some(b) = self.early.front() {
+            return Ok(Some(*b));
+        }
         self.inner.peek()
     }
 }
@@ -488,6 +540,25 @@ impl<T: ch32rv_dmi::DtmAccess> BlockingEventLoop for Ch32EventLoop<T> {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    #[test]
+    fn a_first_packet_sent_again_is_answered_once() {
+        let q = b"$qSupported:multiprocess+;swbreak+#c6";
+        let twice = [b"+", &q[..], q, q].concat();
+        assert_eq!(without_repeats(&twice), [b"+", &q[..]].concat());
+        // Other packets behind it, a packet cut short, and nothing at all are left as they are.
+        let two = [&q[..], b"$vCont?#49"].concat();
+        assert_eq!(without_repeats(&two), two);
+        assert_eq!(without_repeats(&q[..20]), &q[..20]);
+        assert_eq!(without_repeats(&q[..q.len() - 1]), &q[..q.len() - 1]);
+        assert_eq!(without_repeats(b"+"), b"+");
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut gdb = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        Write::write_all(&mut gdb, &twice).unwrap();
+        let mut conn = GdbConn::Tcp(listener.accept().unwrap().0);
+        assert_eq!(Vec::from(opening(&mut conn)), [b"+", &q[..]].concat());
+    }
 
     /// While the target runs only `peek` looks at the socket, so it must tell a GDB that has
     /// gone from one that has nothing to say.
