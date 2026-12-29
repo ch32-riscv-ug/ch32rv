@@ -388,7 +388,7 @@ ch32rv erase (--all | --region <r> | --range <a>..<b>)                範囲指�
 #### reset / run / recover
 
 ```text
-ch32rv reset [--halt] [--dm] [--confirm-run]      既定: reset して実行、detach。**soft reset 後に `ackhavereset` → DMSTATUS → halt なら resume**(probe の reset 単体では attach 由来の halt 要求で hart がリセットベクタに止まる。CH32V00x の DM は `havereset` を ack するまで halt/running bit が固着するので ack が先。V006 実測)
+ch32rv reset [--halt] [--dm] [--confirm-run]      既定: reset して実行、detach。**soft reset 後に `ackhavereset` → DMSTATUS → halt なら resume**(probe の reset 単体では attach 由来の halt 要求で hart がリセットベクタに止まる。CH32V00x の DM は `havereset` を ack するまで halt/running bit が固着するので ack が先。V006 実測)。`--halt` は止めたまま終えるが、WCH-LinkE は切り離し(DetachChip)で hart を走らせることがある(CH32V006 で実測)。止めた状態で調べるときは `gdb` を使う
 ch32rv run <ELF> [--no-flash] [--source dmdata|dmseq|sdi|rtt]
              [--exit-on semihosting|timeout] [--duration <s>]  target の結果を tool の exit で返す(HIL 用。target が 0 なら 0、それ以外は 60、target のコードは result.exit)。
                                                               出力は debug の経路の source のみ(uart / fixture-uart は monitor)。stdin は target へ
