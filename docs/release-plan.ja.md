@@ -109,6 +109,10 @@ binary と GitHub Release は揃っても、crates.io への公開が途中で�
 決めること:
 
 - [ ] 1.0.0 を出す前に一緒に凍結するもの: device-data の名前(chip / family / variant)、ArduinoCore-CH32RV が渡す flag とアドレス(`ch32rv-bootloader://WAIT_FOR_BOOT`、`ch32rv-app://`、`--unprotect` など)、OEP host の版。どれかが動くなら ch32rv の 1.0 を待つ。
+  - ArduinoCore-CH32RV の側(2026-12-29、[core] の返事): 変えたいものは無い。コアと試験が使っているものは次のとおりで、ch32rv の側で変えるときは先に知らせ、platform.txt と同時に直す。
+    - subcommand と flag: `flash`(`--format elf --chip --reset run --confirm-run --non-interactive --progress none --verbose --erase chip --unprotect --probe`、試験で `--before halt`)、`isp flash`(`--entry auto --device`)、`boot dfu` / `boot hid` / `boot iap flash`(`--device`、dfu は `--format elf --chip` も)、`ota flash`(`--format elf --chip --password= --device`)、`arduino discovery`、`arduino monitor --protocol`、OpenOCD の引数での GDB サーバー(`--file ch32rv:chip=` / `ch32rv:probe=`)。試験で `write word:… --at`、`reset`、`ota list`、環境変数 `CH32RV_OTA_PASSWORD`。
+    - アドレス: `oep://`、`wchlink://`、`ch32rv-bootloader://WAIT_FOR_BOOT`、`ch32rv-app://`、`ch32rv-isp://`、`ch32rv-hid://`、`ch32rv-iap://`、`ch32rv-ota://`。
+    - 出力: `--json` の `version`、`target info`(`ok` / `error` / `target`)、`capabilities`(`result.capabilities[]` の `op` / `supported` / `reason`)、`db list`、`ota` の最後の 1 行と終了コード 15 / 24 / 50。monitor の設定名 `source` と値 `dmseq` / `fixture-uart` / `dmdata` / `sdi`。
 
 OEP v1 に合わせること(oep-spec はタグを付けず commit で指し、適合の基準は oep-client-python の適合の試験。2026-12-22、ユーザーの判断):
 
