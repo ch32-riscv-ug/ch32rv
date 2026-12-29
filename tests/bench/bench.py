@@ -267,8 +267,11 @@ def bad_address(b):
 
     b.cli("dbg", "reg", "write", "csr:0x342", "0xb")
     was = csrs()
-    looks = [f"x/1x{size} {a}" for a in ("0x60000000", "0xfffffff0") for size in "wb"]
+    # Which of these traps depends on the part (0xfffffff0 does not on a V003, V006, V203, V205 or
+    # L103); 0x20100000 is RAM on a CH32H417, so it is only read.
+    looks = [f"x/1x{size} {a}" for a in ("0x60000000", "0xfffffff0", "0x00100000", "0x20100000") for size in "wb"]
     text, _ = b.gdb_do(*looks, "set var *(int *)0xfffffff0 = 1", 'printf "a0=%u\\n", $a0', "detach")
+    need("Cannot access memory" in text, "every address answered: this case tested nothing")
     need(values(text, "a0")[0] == A0, f"a0 is {values(text, 'a0')[0]:#x} after the look")
     now = csrs()
     need(was == now, f"mcause, mtval were {was} and are {now} after the look")
