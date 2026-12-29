@@ -514,15 +514,14 @@ pub(crate) fn loader_chip_erase<T: ch32rv_dmi::DtmAccess>(
 
 /// en: A whole-chip erase through a WCH-Link: the Link's own (`Program 0x01`) for the families WCH
 /// has a write stub for, else ch32rv's own over the Debug Module ([`loader_chip_erase`]), which
-/// keeps to the code flash. A bench CH32H417QEU6 was found with its BOOT area (the factory
-/// bootloader, which a power-on starts from) erased: it no longer started at power-on. That area
-/// had still worked after everything on record but two of the Link's chip erases (WCH-LinkE 2.22) -
-/// not reproduced, as nothing here writes the area back. A CH32V307 and a CH32V103 that had the
-/// Link's erase many times still have theirs.
+/// keeps to the code flash. A precaution: a bench CH32H417QEU6 was found with its BOOT area (the
+/// factory bootloader, which a power-on starts from) erased, by what is not known. The Link's erase
+/// was among what it had been through; a reading of the LinkE firmware by [core] has it erase
+/// 0x08000000..0x080EFFFF only. ch32rv's own erases are measured to leave the BOOT area (H417,
+/// V205, V006, X315, V407). A CH32V307 and a CH32V103 that had the Link's many times still have theirs.
 /// ja: WCH-Link での全消去。WCH の書き込み stub がある family は Link 自身の消去(`Program 0x01`)、
-/// ほかは DM 越しに code flash だけを消す。ベンチの H417 の 1 台で BOOT 領域(電源投入時にここから
-/// 起動する)が消え、電源だけでは起動しなくなった。記録上、残る候補は Link の全消去 2 回だけ
-/// (戻す手段が無いので再現はしていない)。Link の全消去を何度も受けた V307 と V103 の BOOT 領域は残っている。
+/// ほかは DM 越しに code flash だけを消す。用心のため: ベンチの H417 の 1 台で BOOT 領域(電源投入時に
+/// ここから起動する)が消えていたが、何が消したかは分かっていない。ch32rv 自身の消去では残ることを確かめた。
 fn link_chip_erase(session: &mut Session) -> Result<(), (ErrorKind, String, Option<&'static str>)> {
     let family = session.family();
     if params_for_family(session.attach.family_byte).is_none()

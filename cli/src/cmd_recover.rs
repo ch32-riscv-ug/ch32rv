@@ -229,8 +229,8 @@ fn try_attach(
 }
 
 /// en: A CH32H417 starts from its BOOT area (the factory bootloader) at power-on, and goes on to
-/// the program from there; with that area erased it runs only after a reset through a probe. A
-/// WCH-Link's own chip erase probably does that (`link_chip_erase`), so tell it here.
+/// the program from there; with that area erased it runs only after a reset through a probe. One of
+/// our CH32H417 was found so (what erased it is not known).
 /// ja: H417 は電源投入時に BOOT 領域から起動する。そこが空だと、probe からの reset の後にしか動かない。
 fn erased_boot_area<E>(
     db_family: &str,
@@ -245,7 +245,7 @@ fn erased_boot_area<E>(
         Warning {
             code: "boot-area-empty".to_owned(),
             msg: format!(
-                "the factory bootloader at 0x{BOOT:08x} is erased: this chip starts there at power-on, so its program runs only after a reset through a probe (`ch32rv reset`); ch32rv cannot write that area back"
+                "the factory bootloader at 0x{BOOT:08x} is erased: this chip starts there at power-on, so its program runs only after a reset through a probe (`ch32rv reset`); ch32rv does not write that area on this chip"
             ),
         }
     })
