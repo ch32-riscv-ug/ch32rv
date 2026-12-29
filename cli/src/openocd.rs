@@ -10,7 +10,7 @@
 //!   (`--reset-halt`), as OpenOCD does. Other commands (`telnet_port`, `tcl_port`, cortex-debug's
 //!   own) are ignored. `monitor shutdown` ends the server, as OpenOCD's does.
 //! - `-f` / `--file` values of the form `ch32rv:chip=<chip>`, `ch32rv:probe=<address>`,
-//!   `ch32rv:speed=<speed>` name the chip, the probe and the speed (an empty value, or one
+//!   `ch32rv:speed=<speed>`, `ch32rv:core=<n>` name the chip, the probe, the speed and the core (an empty value, or one
 //!   arduino-cli left unexpanded like `{debug.port}`, is none: the only probe there is). Other files (OpenOCD scripts, cortex-debug's helpers) are not read.
 //! - `-s` / `--search`, `-d<N>`, `-l` / `--log_output` are taken and ignored.
 //!
@@ -18,7 +18,7 @@
 //! (arduino-cli の debug、cortex-debug 経由の Arduino IDE 2)が代わりに ch32rv を起動する。引数は clap の
 //! 前に `ch32rv gdb` のコマンド行へ読み替える。`-c "gdb_port pipe"` は stdin/stdout、`-c "gdb_port N"`
 //! は TCP の N(OpenOCD の待ち受けの行を出す)、`-f` の `ch32rv:chip=` / `ch32rv:probe=` /
-//! `ch32rv:speed=` で chip と probe と速度。ほかの `-c` とファイルは読まない。
+//! `ch32rv:speed=` / `ch32rv:core=` で chip と probe と速度と core。ほかの `-c` とファイルは読まない。
 
 use std::ffi::OsString;
 
@@ -98,6 +98,7 @@ pub(crate) fn translate(argv: &[OsString]) -> Option<Vec<OsString>> {
             "chip" => out.extend(["--chip".into(), v.into()]),
             "probe" => out.extend(["--probe".into(), v.into()]),
             "speed" => out.extend(["--speed".into(), v.into()]),
+            "core" => out.extend(["--core".into(), v.into()]),
             _ => {}
         }
     }
@@ -129,6 +130,15 @@ mod tests {
                 .map(|a| a.to_string_lossy().into_owned())
                 .collect()
         })
+    }
+
+    #[test]
+    fn a_core_is_passed_on_and_an_unexpanded_one_is_not() {
+        let core = |f: &str| t(&["ch32rv", "-f", f, "-c", "gdb_port pipe"]).unwrap_or_default();
+        let v = core("ch32rv:core=1");
+        assert!(v.windows(2).any(|w| w == ["--core", "1"]), "{v:?}");
+        assert!(!core("ch32rv:core=").contains(&"--core".to_owned()));
+        assert!(!core("ch32rv:core={build.x}").contains(&"--core".to_owned()));
     }
 
     #[test]

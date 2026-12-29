@@ -3061,6 +3061,9 @@ pub(crate) fn with_attached_reset(
 pub(crate) fn gdb(cli: &Cli, args: &crate::args::GdbArgs, a: &OepAddr) -> ExitCode {
     const CMD: &str = "gdb";
     with_attached(cli, CMD, a, false, |x| {
+        if let Err(m) = other_hart_here(x) {
+            return fail(cli, CMD, ErrorKind::CapabilityUnsupported, m, None);
+        }
         let profile = x
             .family
             .as_deref()
@@ -3085,16 +3088,23 @@ pub(crate) fn gdb(cli: &Cli, args: &crate::args::GdbArgs, a: &OepAddr) -> ExitCo
             Ok(s) => s,
             Err(c) => return c,
         };
-        if args.reset_halt
-            && let Err(e) = x.t.reset(ResetMode::HaltAtReset)
-        {
-            return fail(
-                cli,
-                CMD,
-                ErrorKind::AttachFailed,
-                format!("--reset-halt: {e}"),
-                None,
-            );
+        if args.reset_halt {
+            let held = if x.core == 1 {
+                crate::h417::hold_core1_at_start(&mut x.t).map(|_| ())
+            } else {
+                x.t.reset(ResetMode::HaltAtReset)
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+            };
+            if let Err(e) = held {
+                return fail(
+                    cli,
+                    CMD,
+                    ErrorKind::AttachFailed,
+                    format!("--reset-halt: {e}"),
+                    None,
+                );
+            }
         }
         let flash = profile
             .filter(|p| p.gdb_breakpoints)
@@ -3115,23 +3125,105 @@ pub(crate) fn gdb(cli: &Cli, args: &crate::args::GdbArgs, a: &OepAddr) -> ExitCo
                 .map_or(GDB_UNKNOWN_FLASH, |(f, _)| f),
             block: host.plan.map_or(256, |p| p.page),
         };
-        let mut target = match ch32rv_debug::Ch32Target::new(&mut x.t, flash) {
-            Ok(t) => t.with_host(Box::new(host), map),
+        let in_ram = x.family.as_deref() == Some("CH32H417");
+        if x.core == 0 {
+            return serve_gdb(cli, &mut x.t, flash, Box::new(host), map, in_ram, stream);
+        }
+        let mut c1 = crate::h417::Core1::new(&mut x.t);
+        match c1.awake() {
+            Ok(true) => {}
+            // en: Nothing to halt yet: start the program over, held at core 1's first instruction.
+            // ja: まだ止められない。program を最初から始め、core 1 の最初の命令で止める。
+            Ok(false) => {
+                eprintln!(
+                    "gdb: core 1 (V5F) sleeps; resetting to hold it at its first instruction"
+                );
+                if let Err(e) = crate::h417::hold_core1_at_start(c1.probe()) {
+                    return fail(
+                        cli,
+                        CMD,
+                        ErrorKind::AttachFailed,
+                        format!("--core 1: {e}"),
+                        None,
+                    );
+                }
+            }
             Err(e) => {
                 return fail(
                     cli,
                     CMD,
                     ErrorKind::AttachFailed,
-                    format!("halt for gdb failed: {e}"),
+                    format!("--core 1: {e}"),
                     None,
                 );
             }
-        };
-        let code = crate::cmd_gdb::run_session(cli, &mut target, stream);
-        // The direct path's detach resumes the core; an OEP detach leaves it as it is.
-        let _ = target.resume_if_halted();
-        code
+        }
+        serve_gdb(
+            cli,
+            c1,
+            flash,
+            Box::new(GdbHost1 { host, start: None }),
+            map,
+            in_ram,
+            stream,
+        )
     })
+}
+
+/// Halt the hart `dtm` reaches, serve GDB on it, and let it run at the end.
+fn serve_gdb<T: ch32rv_dmi::DtmAccess>(
+    cli: &Cli,
+    dtm: T,
+    flash: Option<(u32, ch32rv_dmi::FlashProgMode)>,
+    host: Box<dyn ch32rv_debug::Host<T>>,
+    map: ch32rv_debug::FlashMap,
+    code_in_ram: bool,
+    stream: crate::cmd_gdb::Peer,
+) -> ExitCode {
+    let mut target = match ch32rv_debug::Ch32Target::new(dtm, flash) {
+        Ok(t) => t.with_host(host, map).code_in_ram(code_in_ram),
+        Err(e) => {
+            return fail(
+                cli,
+                "gdb",
+                ErrorKind::AttachFailed,
+                format!("halt for gdb failed: {e}"),
+                None,
+            );
+        }
+    };
+    let code = crate::cmd_gdb::run_session(cli, &mut target, stream);
+    // The direct path's detach resumes the core; an OEP detach leaves it as it is.
+    let _ = target.resume_if_halted();
+    code
+}
+
+/// en: [`GdbHost`] for a CH32H417's core 1: the flash is written through core 0, and a reset ends
+/// with core 1 held at its first instruction. ja: H417 の core 1 用。書き込みは core 0 越し、reset は
+/// core 1 を最初の命令で止めて終わる。
+struct GdbHost1 {
+    host: GdbHost,
+    start: Option<u32>,
+}
+
+impl<'b> ch32rv_debug::Host<crate::h417::Core1<'_, 'b>> for GdbHost1 {
+    fn reset_halt(&mut self, dtm: &mut crate::h417::Core1<'_, 'b>) -> Result<(), String> {
+        self.start = Some(crate::h417::hold_core1_at_start(dtm.probe())?);
+        Ok(())
+    }
+
+    fn start(&self) -> Option<u32> {
+        self.start
+    }
+
+    fn program(
+        &mut self,
+        dtm: &mut crate::h417::Core1<'_, 'b>,
+        segments: &[(u32, Vec<u8>)],
+    ) -> Result<(), String> {
+        self.host.write(dtm.probe(), segments)?;
+        self.reset_halt(dtm)
+    }
 }
 
 /// en: The code flash GDB's memory map shows when the DB does not say the part's (the largest).
@@ -3160,6 +3252,12 @@ impl ch32rv_debug::Host<&mut OepDtm<'_>> for GdbHost {
         dtm: &mut &mut OepDtm<'_>,
         segments: &[(u32, Vec<u8>)],
     ) -> Result<(), String> {
+        self.write(dtm, segments)
+    }
+}
+
+impl GdbHost {
+    fn write(&mut self, dtm: &mut OepDtm<'_>, segments: &[(u32, Vec<u8>)]) -> Result<(), String> {
         if self.no_flash {
             return Err("--no-flash: load is refused".to_owned());
         }
@@ -3175,12 +3273,19 @@ impl ch32rv_debug::Host<&mut OepDtm<'_>> for GdbHost {
             .collect();
         dtm.reset(ResetMode::HaltAtReset)
             .map_err(|e| format!("reset-halt: {e}"))?;
+        // Core 1 halted for the write, as `flash` does; the reset after it puts it back to sleep.
+        let parked = self.family.as_deref() == Some("CH32H417") && park_v5f(dtm);
         if let Some(family) = &self.family {
-            crate::cmd_target::stop_dma(&mut **dtm, family);
+            crate::cmd_target::stop_dma(dtm, family);
         }
-        ch32rv_flash::loader::program(&mut **dtm, plan, &segs, &mut |_, _| {})
+        let r = ch32rv_flash::loader::program(dtm, plan, &segs, &mut |_, _| {})
             .map(|_| ())
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string());
+        if parked {
+            dtm.reset(ResetMode::HaltAtReset)
+                .map_err(|e| format!("reset-halt after the write: {e}"))?;
+        }
+        r
     }
 }
 

@@ -32,6 +32,7 @@ mod cmd_target;
 mod cmd_uf2;
 mod cmd_write;
 mod config;
+mod h417;
 mod hid_serial;
 mod mdns;
 mod oep;
@@ -320,10 +321,11 @@ fn run_command(cli: &Cli) -> std::process::ExitCode {
                         | args::DbgCmd::Reg(_)
                         | args::DbgCmd::Dmi(_)
                 ) | Command::Read(_)
+                    | Command::Gdb(_)
             ));
     if !core_supported {
         let what = format!(
-            "--core {} is not supported here: only --core 1 (a CH32H417's second core) with `read` or `dbg` (halt without --reset, resume, step, regs, reg, dmi)",
+            "--core {} is not supported here: only --core 1 (a CH32H417's second core) with `gdb`, `read` or `dbg` (halt without --reset, resume, step, regs, reg, dmi)",
             cli.core
         );
         return cmd_probe::fail(

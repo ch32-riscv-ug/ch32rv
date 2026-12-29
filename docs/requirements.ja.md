@@ -127,7 +127,7 @@ probe-rs は CH32 向けの target と AttachChip による自動検出を持ち
 | `wlink_rstout` / `wlink_chip_reset` | `reset` / `probe power cycle` | 提供 | |
 | `wlink_getromram` | `target option get` | 提供 | |
 | `wlink_set_index` | `--probe` | 提供 | |
-| dual-core config(H41x) | `--core <n>` | 一部 | H417 の core 1 は `dbg`(reset なし)と `read` |
+| dual-core config(H41x) | `--core <n>` | 一部 | H417 の core 1 は `gdb`・`dbg`(reset なし)・`read` |
 
 ### 3.5 WCH-LinkUtility(manual V2.4 の公表機能)
 

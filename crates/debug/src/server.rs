@@ -75,6 +75,14 @@ pub trait Host<T> {
     /// en: Write `segments` (physical code-flash addresses, sorted, not overlapping) into code
     /// flash, erasing the pages they touch. The hart is halted. ja: code flash へ書く(hart は停止中)。
     fn program(&mut self, dtm: &mut T, segments: &[(u32, Vec<u8>)]) -> Result<(), String>;
+
+    /// en: Where this hart's program starts when that is not the image's entry (a CH32H417's core
+    /// 1: the entry, 0, is core 0's code). GDB's `load` ends by setting pc to the entry.
+    /// ja: この hart の program の始まりが image の入口と違うときの番地(H417 の core 1。入口の 0 は
+    /// core 0 のコード)。GDB の `load` は最後に pc を入口にする。
+    fn start(&self) -> Option<u32> {
+        None
+    }
 }
 
 /// en: Code flash as GDB's memory map shows it: `size` bytes at 0x0800_0000 and at its alias
@@ -132,6 +140,12 @@ pub struct Ch32Target<T: DtmAccess> {
     /// ja: V103 の flash を書き換えた。先読みに前の内容が残りうる。次に走らせる時に片付ける。breakpoint
     /// への返事の中ではしない(GDB が待つのは 2 秒で、page の書き換えだけでほぼ使う)。
     stale_fetch: bool,
+    /// en: The part's code runs from RAM that its startup copies out of flash (CH32H417): an
+    /// `ebreak` written there while the core is held at its reset vector is copied over, so a
+    /// plain breakpoint takes a free hardware trigger first ([`Ch32Target::code_in_ram`]).
+    /// ja: 起動時に flash から RAM へ写したコードで動く chip(H417)。reset vector で止めた間に RAM へ
+    /// 書いた `ebreak` は写しで消えるので、普通の breakpoint も空いた trigger を先に使う。
+    code_in_ram: bool,
     /// `monitor shutdown`: the server ends after answering (as OpenOCD does).
     shutdown: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
@@ -172,6 +186,7 @@ impl<T: DtmAccess> Ch32Target<T> {
             sync: false,
             let_go: false,
             stale_fetch: false,
+            code_in_ram: false,
             shutdown: Default::default(),
         };
         t.dm().halt()?;
@@ -196,6 +211,13 @@ impl<T: DtmAccess> Ch32Target<T> {
     /// (vFlash) and the `monitor` commands are then offered. ja: reset と flash の書き込みと map を渡す。
     pub fn with_host(mut self, host: Box<dyn Host<T>>, map: FlashMap) -> Self {
         self.host = Some((host, map));
+        self
+    }
+
+    /// en: The part copies its code to RAM as it starts: plain breakpoints use the hardware
+    /// triggers while one is free. ja: 起動時にコードを RAM へ写す chip。trigger を先に使う。
+    pub fn code_in_ram(mut self, on: bool) -> Self {
+        self.code_in_ram = on;
         self
     }
 
@@ -813,13 +835,14 @@ impl<T: DtmAccess> SingleThreadBase for Ch32Target<T> {
     fn write_registers(&mut self, regs: &Rv32CoreRegs) -> TargetResult<(), Self> {
         self.hold().map_err(TargetError::Fatal)?;
         let gpr_count = self.gpr_count;
+        let start = self.host.as_ref().and_then(|(h, _)| h.start());
+        let pc = start.filter(|_| regs.pc == 0).unwrap_or(regs.pc);
         let mut dm = self.dm();
         for i in 1..gpr_count {
             dm.write_reg(RegName::Gpr(i), regs.x[i as usize])
                 .map_err(TargetError::Fatal)?;
         }
-        dm.write_reg(RegName::Pc, regs.pc)
-            .map_err(TargetError::Fatal)?;
+        dm.write_reg(RegName::Pc, pc).map_err(TargetError::Fatal)?;
         Ok(())
     }
 
@@ -944,6 +967,15 @@ impl<T: DtmAccess> SwBreakpoint for Ch32Target<T> {
     /// 順序は RAM → HW trigger → flash-patch。どれも不可なら未対応を返す。
     fn add_sw_breakpoint(&mut self, addr: u32, kind: usize) -> TargetResult<bool, Self> {
         self.hold().map_err(TargetError::Fatal)?;
+        if self.code_in_ram
+            && let Some(slot) = self.alloc_hw_slot()
+        {
+            self.dm()
+                .set_hw_breakpoint(slot, addr)
+                .map_err(TargetError::Fatal)?;
+            self.hw_breakpoints.push(HwBp { slot, addr });
+            return Ok(true);
+        }
         // kind is the instruction size GDB expects (2 for RVC, 4 otherwise).
         let (patch, len): (&[u8], usize) = if kind == 2 {
             (&[0x02, 0x90], 2) // c.ebreak (0x9002, little-endian)
@@ -1019,6 +1051,7 @@ mod tests {
         refused: u32,
         tselect: u32,
         tdata: [[u32; 2]; 4],
+        dpc: u32,
     }
 
     impl Core {
@@ -1028,6 +1061,7 @@ mod tests {
                 0x7a0 => Some(&mut self.tselect),
                 0x7a1 => Some(&mut self.tdata[slot][0]),
                 0x7a2 => Some(&mut self.tdata[slot][1]),
+                0x7b1 => Some(&mut self.dpc),
                 _ => None,
             }
         }
@@ -1220,5 +1254,56 @@ mod tests {
         assert!(t.dtm.running);
         assert_eq!(t.dtm.refused, 0);
         assert_eq!(t.dtm.tdata[0], [0x2800_105c, 0x100]);
+    }
+
+    /// A host of a hart that starts elsewhere than at the image's entry.
+    struct StartsAt(u32);
+
+    impl Host<&mut Core> for StartsAt {
+        fn reset_halt(&mut self, dtm: &mut &mut Core) -> Result<(), String> {
+            dtm.running = false;
+            Ok(())
+        }
+        fn program(&mut self, _: &mut &mut Core, _: &[(u32, Vec<u8>)]) -> Result<(), String> {
+            Ok(())
+        }
+        fn start(&self) -> Option<u32> {
+            Some(self.0)
+        }
+    }
+
+    /// GDB's `load` ends by setting pc to the image's entry: on a hart that does not start there,
+    /// 0 becomes the hart's own start, and any other address is taken as it is.
+    #[test]
+    fn the_entry_becomes_the_harts_own_start() {
+        let map = FlashMap {
+            size: 0x1_0000,
+            block: 256,
+        };
+        let mut core = Core::default();
+        let mut t = Ch32Target::new(&mut core, None)
+            .unwrap()
+            .with_host(Box::new(StartsAt(0x0800_0400)), map);
+        let mut regs = Rv32CoreRegs::default();
+        t.write_registers(&regs).ok().unwrap();
+        assert_eq!(t.dtm.dpc, 0x0800_0400);
+        regs.pc = 0x200a_0260;
+        t.write_registers(&regs).ok().unwrap();
+        assert_eq!(t.dtm.dpc, 0x200a_0260);
+    }
+
+    /// Code copied to RAM at startup: a plain breakpoint takes a trigger while one is free.
+    #[test]
+    fn a_breakpoint_in_copied_code_takes_a_trigger_first() {
+        let mut core = Core::default();
+        let mut t = Ch32Target::new(&mut core, None).unwrap().code_in_ram(true);
+        for n in 0..4 {
+            let at = 0x2010_0000 + 2 * n;
+            assert!(t.add_sw_breakpoint(at, 2).ok().unwrap());
+        }
+        assert_eq!(t.hw_breakpoints.len(), 4);
+        assert!(t.breakpoints.is_empty());
+        assert!(t.remove_sw_breakpoint(0x2010_0002, 2).ok().unwrap());
+        assert_eq!(t.hw_breakpoints.len(), 3);
     }
 }

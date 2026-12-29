@@ -797,7 +797,11 @@ impl WchUpstream {
         match c.op {
             o if o == dm::op::DMI => dmi_steps(s, &p[4..]),
             o if o == dm::op::HALT => st(s.dm().halt(), status::TIMEOUT),
-            o if o == dm::op::RESUME => st(s.dm().resume(), status::STATE),
+            o if o == dm::op::RESUME => {
+                let r = st(s.dm().resume(), status::STATE);
+                s.link().set_first_hart_only(false);
+                r
+            }
             o if o == dm::op::RESET => {
                 // Mode 0 run (checked running), 1 halt at reset; anything else unsupported
                 // (oep-if-debug §4.3).
@@ -807,6 +811,20 @@ impl WchUpstream {
                     Some(_) => return rejected_unsupported_fixed(),
                     None => return rejected(reject_reasons::MALFORMED),
                 };
+                // en: Core 0 is the one that starts out of a reset. With a V5F build running the
+                // session's hart is a CH32H417's core 1, which sleeps after the reset until core 0
+                // wakes it: the halt went to it, core 0 ran on, and the debug pins could stay
+                // unanswered until the power was cut (2026-12-29). It stays core 0 after.
+                // ja: reset から動き出すのは core 0。V5F のビルドが走っていると session の hart は
+                // core 1 で、reset の後は core 0 が起こすまで眠っている。haltreq がそこへ行き、core 0 は
+                // 走り続け、電源を切るまで端子が応えなくなることがあった。その後も core 0 のまま。
+                if mode == ResetMode::HaltAtReset
+                    && s.link().selected_hart() != 0
+                    && s.link().select_hart(0).is_err()
+                {
+                    return failed(vec![status::FAULT, 0, 0, 0, 0, 0]);
+                }
+                s.link().set_first_hart_only(mode == ResetMode::HaltAtReset);
                 match DmTarget::new(s.link()).reset(mode) {
                     Ok(r) => {
                         // flags bit0 = reached: mode 0 running seen, mode 1 halted with dpc read.
@@ -892,6 +910,24 @@ impl WchUpstream {
                     .collect();
                 if words.len() != usize::from(count) {
                     return rejected(reject_reasons::MALFORMED);
+                }
+                // en: Several words in one go, as the direct path's loader writes (a loader block of
+                // 1 KiB took 0.5 to 1.6 s word by word). A failure in it is told as at the first
+                // word: the caller starts over. A lone word, a register's, is written by itself.
+                // ja: 直接の経路の loader と同じまとめ書き(1 語ずつでは 1 KiB に 0.5〜1.6 秒)。
+                if words.len() >= 4 {
+                    // The halted program's x5-x7 are put back: it may run on (`write` to its RAM).
+                    let wrote = s
+                        .dm()
+                        .keeping_scratch(|dm| dm.write_mem32_block(addr, &words));
+                    return match wrote.and_then(|r| r) {
+                        Ok(()) => {
+                            let mut out = count.to_le_bytes().to_vec();
+                            out.push(status::OK);
+                            ok(out)
+                        }
+                        Err(_) => failed(vec![0, 0, status::FAULT]),
+                    };
                 }
                 let mut dmx = s.dm();
                 for (i, w) in words.iter().enumerate() {
@@ -1114,6 +1150,10 @@ fn dmi_steps(s: &mut Session, b: &[u8]) -> Reply {
                     return rejected(reject_reasons::MALFORMED);
                 };
                 at += 6;
+                // DMCONTROL with resumereq: core 0 may wake core 1 from here on.
+                if a == 0x10 && v & (1 << 30) != 0 {
+                    link.set_first_hart_only(false);
+                }
                 link.dmi_write(a, v).map(|_| None).map_err(|_| ())
             }
             x if x == k::READ => {

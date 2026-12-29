@@ -579,6 +579,22 @@ impl<'a, T: DtmAccess> DebugModule<'a, T> {
         Ok(())
     }
 
+    /// en: Trigger `slot` stops the hart at a store to `addr`; false when the part does not keep
+    /// the store bit. The hart must be halted. ja: `addr` への store で止める。使えなければ false。
+    pub fn set_store_trigger(&mut self, slot: u32, addr: u32) -> Result<bool, DmiError> {
+        const TSELECT: u16 = 0x7a0;
+        const TDATA1: u16 = 0x7a1;
+        const TDATA2: u16 = 0x7a2;
+        // As an execute breakpoint's, with store (bit 1) for execute (bit 2).
+        const MCONTROL: u32 = 0x2800_105a;
+        self.write_reg(RegName::Csr(TSELECT), slot)?;
+        self.write_reg(RegName::Csr(TDATA1), 0)?;
+        self.write_reg(RegName::Csr(TDATA2), addr)?;
+        self.write_reg(RegName::Csr(TDATA1), MCONTROL)?;
+        let kept = self.read_reg(RegName::Csr(TDATA1))?;
+        Ok(kept & 0b10 != 0)
+    }
+
     /// Read back a trigger slot's tdata1/tdata2 (for diagnostics). The hart must be halted.
     pub fn read_trigger(&mut self, slot: u32) -> Result<(u32, u32), DmiError> {
         const TSELECT: u16 = 0x7a0;

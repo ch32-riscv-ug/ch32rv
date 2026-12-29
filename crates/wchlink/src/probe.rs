@@ -561,6 +561,8 @@ fn link_reset_misses(family_byte: u8) -> bool {
 
 pub struct WchLink {
     selected_hart: u32,
+    /// See [`WchLink::set_first_hart_only`].
+    first_hart_only: bool,
     /// Family byte of the last AttachChip answer (decides how [`WchLink::soft_reset`] resets).
     attached_family: Option<u8>,
     iface: UsbInterface,
@@ -581,6 +583,7 @@ impl WchLink {
             iface,
             timeout: DEFAULT_TIMEOUT,
             selected_hart: 0,
+            first_hart_only: false,
             attached_family: None,
         })
     }
@@ -610,6 +613,17 @@ impl WchLink {
     /// The hart the DMI operations address (0 unless [`Self::select_hart`] chose another).
     pub fn selected_hart(&self) -> u32 {
         self.selected_hart
+    }
+
+    /// en: Core 0 is held at its reset vector, so a CH32H417's core 1 sleeps until core 0 wakes it:
+    /// the debug module takes core 0 for the only hart. DMSTATUS says "running" of the sleeping
+    /// core, and halting it with the other harts, as is usual around a register access, left the
+    /// debug pins unanswered until the power was cut (2026-12-29).
+    /// ja: core 0 が reset vector で止まっていて、H417 の core 1 は起こされるまで眠っている間。
+    /// DM は core 0 だけを hart とみなす。眠っている core 1 も DMSTATUS では running に見え、ほかの
+    /// hart と同じに止めると、電源を切るまでデバッグの端子が応えなくなった。
+    pub fn set_first_hart_only(&mut self, on: bool) {
+        self.first_hart_only = on;
     }
 
     pub fn set_timeout(&mut self, timeout: Duration) {
@@ -725,6 +739,7 @@ impl WchLink {
     pub fn detach_chip(&mut self) -> Result<(), WchLinkError> {
         let _ = self.command(&Request::detach_chip())?;
         self.selected_hart = 0;
+        self.first_hart_only = false;
         Ok(())
     }
 
@@ -1094,6 +1109,9 @@ impl DtmAccess for WchLink {
     /// unknown otherwise (the debug module counts them then).
     /// ja: attach した family の hart の数。H4 は 2、1 つと分かっている family は 1、ほかは不明。
     fn hart_count(&self) -> Option<u32> {
+        if self.first_hart_only {
+            return Some(1);
+        }
         match self.attached_family? {
             0xC6 => Some(2),
             0x01 | 0x04 | 0x05 | 0x06 | 0x09 | 0x0D | 0x0E | 0x4E | 0x8E | 0xCE => Some(1),

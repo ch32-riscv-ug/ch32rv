@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- (EN) GDB on a CH32H417's core 1 (V5F), where ArduinoCore-CH32RV runs the sketch by default: `ch32rv --core 1 gdb`, or `-f ch32rv:core=1` for an IDE that starts ch32rv as OpenOCD, over a WCH-Link or an OEP probe. Until now GDB saw core 0 only, which waits, so no breakpoint was ever hit. `monitor reset halt`, `--reset-halt` and `load` leave core 1 held at the first instruction of its program: core 0 is run up to the point where it wakes it. `core=0` is accepted for every chip; another core on a chip without one is refused (exit 24). Reported by [core].
+- (JA) CH32H417 の core 1(V5F。ArduinoCore-CH32RV の既定でスケッチが動く側)を GDB でデバッグできるようにした。`ch32rv --core 1 gdb`、または ch32rv を OpenOCD として起動する IDE からは `-f ch32rv:core=1`。WCH-Link でも OEP の probe でも使える。これまで GDB が見ていたのは待っているだけの core 0 で、ブレークポイントには一度も当たらなかった。`monitor reset halt`・`--reset-halt`・`load` の後は、core 0 が core 1 を起こすところまで走らせて、core 1 をそのプログラムの最初の命令で止める。`core=0` はどのチップでも受け付け、無い core は断る(exit 24)。[core] の報告。
+
+- (EN) Fix: on a CH32H417, a plain GDB `break` set after `monitor reset halt` was never hit: the startup code copies the program to RAM, over the breakpoint written there. Plain breakpoints now take a free hardware trigger first on this chip. Reported by [core].
+- (JA) 修正: CH32H417 で、`monitor reset halt` の後に GDB の普通の `break` を置いても止まらなかった。起動コードがプログラムを RAM へ写すときに、そこに書いたブレークポイントを上書きしていたため。このチップでは、普通の `break` も空いているハードウェアトリガを先に使う。[core] の報告。
+
+- (EN) Fix: with a CH32H417 running a V5F build, a reset that holds the chip (GDB's `load` and `monitor reset halt`) could leave the debug pins unanswered until the power was cut. Core 1 sleeps after a reset until core 0 wakes it, yet looks as if it were running, and it was halted and let go again, which starts it in core 0's code; through a WCH-LinkE the halt went to core 1 instead of core 0. A sleeping core 1 is now left alone.
+- (JA) 修正: V5F のビルドが走る CH32H417 で、止めたままにする reset(GDB の `load` と `monitor reset halt`)の後、電源を切るまでデバッグの端子が応えなくなることがあった。core 1 は reset の後、core 0 が起こすまで眠っているが、見かけは走行中で、止めて放すと core 0 用のコードを走り出す。WCH-LinkE では、停止の要求が core 0 でなく core 1 に行っていた。眠っている core 1 には触らないようにした。
+
+- (EN) GDB's `load` through a WCH-Link is faster (9.4 KB to a CH32H417: 8 to 12 s instead of 13 to 25 s): what goes to the target's RAM is written in one go instead of word by word.
+- (JA) WCH-Link での GDB の `load` を速くした(CH32H417 に 9.4 KB で、13〜25 秒が 8〜12 秒)。target の RAM へ送る分を、1 語ずつでなくまとめて書く。
+
 ## 0.71.0 - 2026-12-29
 
 - (EN) Fix: `flash` failed over a running sketch whose DMA goes round and round (an ADC into a circular buffer, for example) with `the flash loader written to the target's RAM did not read back as written after 3 tries`: every time on a CH32V203C8T6 whose sketch uses no USB, where `--before auto`, the default, took the switched-off USB peripheral for one in use and halted the sketch without a reset. The clock of the USB peripheral is now looked at first (CH32V103, V20x, V30x, L103, X035, M030), and the DMA channels are stopped before anything goes to the target's RAM, whether it was halted in place (`--before halt`, or a USB in use) or reset: a CH32V103 goes on with its DMA through an OEP probe's reset, and failed with `--before reset-halt` too. The same in `run`, GDB's `load`, `recover` and the writes to the BOOT area. A CH32X035 with its USB connected and such a DMA ended with `verify-mismatch` on every page, its sketch lost. Reported by [core].

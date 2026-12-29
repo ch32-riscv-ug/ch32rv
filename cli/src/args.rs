@@ -39,7 +39,7 @@ pub struct Cli {
     /// mark at 0x18 of a .bin / .hex). What `--chip` itself is checked against is not changed
     #[arg(long, global = true)]
     pub allow_other_chip: bool,
-    /// Core index: CH32H417 core 1 supports dbg (without reset) and read, over a WCH-Link or an OEP probe
+    /// Core index: CH32H417 core 1 supports gdb, dbg (without reset) and read, over a WCH-Link or an OEP probe
     #[arg(long, global = true, default_value_t = 0)]
     pub core: u32,
     /// Debug speed: low|medium|high|<kHz>

@@ -540,6 +540,13 @@ pub struct OepDtm<'a> {
     max_op_ms: u32,
     /// The optional ops the fn offers (only dmi is required, oep-if-debug §4).
     offered: Offered,
+    /// en: The last reset held core 0 at its reset vector and nothing has let it run since: a
+    /// CH32H417's core 1 sleeps until core 0 wakes it, looks "running" in DMSTATUS, and must not
+    /// be sent a halt request (the debug pins then answer nothing until the power is cut), so the
+    /// debug module takes core 0 for the only hart.
+    /// ja: 最後の reset で core 0 を reset vector に止めたまま。H417 の core 1 は起こされるまで眠って
+    /// いて、DMSTATUS では running に見え、haltreq を送ると電源を切るまで端子が応えなくなる。
+    held_at_reset: bool,
 }
 
 /// The riscv-dm ops beyond dmi that the fn declares in describe ops.
@@ -591,6 +598,7 @@ impl<'a> OepDtm<'a> {
             max_words,
             max_op_ms,
             offered,
+            held_at_reset: false,
         })
     }
 
@@ -628,6 +636,7 @@ impl<'a> OepDtm<'a> {
             max_words,
             max_op_ms,
             offered,
+            held_at_reset: false,
         }
     }
 
@@ -642,6 +651,13 @@ impl<'a> OepDtm<'a> {
     /// Several DMI steps in one request (keep an abstract-command sequence together: the probe
     /// may poll the console between requests).
     pub fn dmi_batch(&mut self, steps: &[DmiStep]) -> Result<DmiResult, DmiError> {
+        // DMCONTROL with resumereq: core 0 may wake core 1 from here on.
+        if steps
+            .iter()
+            .any(|s| matches!(s, DmiStep::Write { addr: 0x10, value } if value & (1 << 30) != 0))
+        {
+            self.held_at_reset = false;
+        }
         let mut pl = self.body();
         pl.extend_from_slice(&(steps.len() as u16).to_le_bytes());
         use crate::registry::target_riscv_dm::enums::dmi_step as k;
@@ -730,6 +746,10 @@ impl<'a> OepDtm<'a> {
 }
 
 impl DtmAccess for OepDtm<'_> {
+    fn hart_count(&self) -> Option<u32> {
+        self.held_at_reset.then_some(1)
+    }
+
     /// en: The probe's own resume (with the CH32 retry rule): it is what lets the probe poll its
     /// console again after the host drove the debug module through raw DMI. The rule reads dpc
     /// with an abstract command, which goes through DATA0; the probe gives nothing back on its
@@ -739,6 +759,7 @@ impl DtmAccess for OepDtm<'_> {
     /// command で、probe は resume で何も戻さない(host が使ったものは host が戻す)。だから読むたびに
     /// target の DATA0 / DATA1(dmseq のフレームが待っている)を戻す。
     fn resume_hart(&mut self) -> Option<Result<(), DmiError>> {
+        self.held_at_reset = false;
         let r = ch32rv_dmi::resume_ch32(self, |t| t.dpc_keeping_mailbox());
         Some(match r {
             Ok(true) => Ok(()),
@@ -1011,6 +1032,7 @@ impl TargetAccess for OepDtm<'_> {
             ResetMode::Run | ResetMode::RunVerified => dm::enums::reset_mode::RUN,
             ResetMode::HaltAtReset => dm::enums::reset_mode::HALT_AT_RESET,
         });
+        self.held_at_reset = false;
         let r = self.call(dm::op::RESET, pl)?;
         // en: A reset that did not reach the mode is completed failed with the same answer and
         // status timeout; only the outcome and flags bit0 (reached) tell it from success.
@@ -1028,6 +1050,7 @@ impl TargetAccess for OepDtm<'_> {
         if a[0] != status::OK || !succeeded {
             return Err(failed("reset", a[0]));
         }
+        self.held_at_reset = mode == ResetMode::HaltAtReset;
         Ok(ResetResult { pc: le32(&a, 2) })
     }
 }
