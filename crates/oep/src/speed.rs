@@ -354,6 +354,21 @@ enum Phase {
     Both,
 }
 
+/// en: How much data a source answer carries when it is right: len(u16) and that many bytes, byte k
+/// being k & 0xFF. A probe may return less than was asked for - max_frame is what it receives -
+/// but no less than 57 bytes, so its own len is what counts (oep-if-link §2, oep-spec 70be63d).
+/// ja: 正しい source の答えが運んだ量。probe は求めた長さより短く返してよい(少なくても 57)ので、答えの
+/// len で数える。
+fn source_len(payload: &[u8], asked: usize) -> Option<usize> {
+    const LEAST: usize = 57;
+    let (head, data) = payload.split_at_checked(2)?;
+    let len = usize::from(u16::from_le_bytes([head[0], head[1]]));
+    (len == data.len()
+        && (LEAST.min(asked)..=asked).contains(&len)
+        && data.iter().enumerate().all(|(k, &b)| b == k as u8))
+    .then_some(len)
+}
+
 /// en: Both ways with max_frame-sized frames, `inflight` at a time: source (in), sink (out), then
 /// the two interleaved (both); stops at the first frame that breaks.
 /// ja: 両方向に max_frame の大きさで流す(in、次に out)。最初に壊れた所で止める。
@@ -378,9 +393,6 @@ fn verify(
         / f64::from(rate.max(1));
     let timeout = Duration::from_millis(u64::from(crate::registry::timing::HOST_WAIT_ADD_MS))
         + Duration::from_secs_f64(transfer);
-    // source's answer: len(u16) data, the data k & 0xFF (oep-if-link §2).
-    let mut pattern: Vec<u8> = (n_in as u16).to_le_bytes().to_vec();
-    pattern.extend((0..n_in).map(|k| k as u8));
     let mut sink: Vec<u8> = (n_out as u16).to_le_bytes().to_vec();
     sink.extend((0..n_out).map(|k| (k * 7) as u8));
     // In, out, then both at once: a line may carry each way alone and break when both run
@@ -434,18 +446,24 @@ fn verify(
                 .collect();
             let sent = calls.len();
             let replies = p.link().exchange_once(calls, inflight, timeout);
-            let good = replies
+            // What each good answer moved, up to the first that did not come or came wrong.
+            let sizes: Vec<usize> = replies
                 .iter()
                 .zip(&kinds)
-                .take_while(|(r, inward)| {
-                    r.resolution == crate::codec::Resolution::Completed(outcomes::SUCCESS)
-                        && (!**inward || r.payload == pattern)
+                .map_while(|(r, inward)| {
+                    (r.resolution == crate::codec::Resolution::Completed(outcomes::SUCCESS))
+                        .then_some(())
+                        .and_then(|()| {
+                            if *inward {
+                                source_len(&r.payload, n_in)
+                            } else {
+                                Some(n_out)
+                            }
+                        })
                 })
-                .count();
-            moved += kinds[..good]
-                .iter()
-                .map(|&inward| if inward { n_in } else { n_out })
-                .sum::<usize>();
+                .collect();
+            let good = sizes.len();
+            moved += sizes.iter().sum::<usize>();
             // en: Only the first answer that did not come (or came wrong) is a broken frame: the
             // link stops waiting there, so the requests behind it were not measured and count
             // neither way (counting them all overstated one break up to the batch size: "broken
@@ -516,4 +534,31 @@ pub fn revert(p: &mut Probe) -> bool {
         Duration::from_millis(300),
     );
     p.link().back_to_base(wait_back(rate))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_source_answer_counts_by_its_own_len() {
+        let answer = |len: usize, n: usize| {
+            let mut a = (len as u16).to_le_bytes().to_vec();
+            a.extend((0..n).map(|k| k as u8));
+            a
+        };
+        assert_eq!(source_len(&answer(1017, 1017), 1017), Some(1017));
+        // A probe whose answers are shorter than its max_frame, down to 57 bytes.
+        assert_eq!(source_len(&answer(505, 505), 1017), Some(505));
+        assert_eq!(source_len(&answer(57, 57), 1017), Some(57));
+        assert_eq!(source_len(&answer(56, 56), 1017), None);
+        assert_eq!(source_len(&answer(40, 40), 40), Some(40));
+        // Cut short, too long, a wrong byte, no len at all.
+        assert_eq!(source_len(&answer(505, 504), 1017), None);
+        assert_eq!(source_len(&answer(1018, 1018), 1017), None);
+        let mut wrong = answer(300, 300);
+        wrong[290] ^= 1;
+        assert_eq!(source_len(&wrong, 1017), None);
+        assert_eq!(source_len(&[1], 1017), None);
+    }
 }

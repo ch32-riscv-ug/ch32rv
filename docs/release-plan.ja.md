@@ -112,8 +112,8 @@ binary と GitHub Release は揃っても、crates.io への公開が途中で�
 
 OEP v1 に合わせること(oep-spec はタグを付けず commit で指し、適合の基準は oep-client-python の適合の試験。2026-12-22、ユーザーの判断):
 
-- [ ] oep-client-python 1.0.0 が PyPI に出たら `tests/oep-virtual` の固定(`pyproject.toml` / `uv.lock`、`crates/oep/tests/virtual_bench/uv.rs` の `BENCH_REV`)を上げ、全試験を通す。
-- [ ] 同じ時に、oep-spec の最新の commit から `cargo xtask oep-gen` で `crates/oep/src/registry.rs` を生成し直す。
+- [x] (2026-12-29) oep-client-python 1.0.0 が PyPI に出たら `tests/oep-virtual` の固定(`pyproject.toml` / `uv.lock`、`crates/oep/tests/virtual_bench/uv.rs` の `BENCH_REV`)を上げ、全試験を通す。
+- [x] (2026-12-29、70be63d) 同じ時に、oep-spec の最新の commit から `cargo xtask oep-gen` で `crates/oep/src/registry.rs` を生成し直す。
 
 確かめること:
 

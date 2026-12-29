@@ -20,6 +20,9 @@
 - (EN) Fix: a monitor that was stopped for a moment and went on (Ctrl-Z, then `fg`) could end with `Interrupted system call`, or, after 15 s or more, with `no answer from the probe within 15s` although the answer was there. It now goes on reading.
 - (JA) 修正: 一時停止して再開した monitor(Ctrl-Z の後に `fg`)が、`Interrupted system call` で終わることがあった。15 秒以上止まっていると、答えが届いているのに `no answer from the probe within 15s` で終わっていた。続きから読むようにした。
 
+- (EN) OEP v1 is released (oep-client-python 1.0.0): the number table is generated from oep-spec 70be63d (the numbers are the same), and the tests run against oep-client-python 1.0.0. Raising a serial OEP probe's speed now accepts a probe whose answers are shorter than what it can receive, as the specification allows; every speed was taken for a broken line there, and the port stayed at its boot speed.
+- (JA) OEP v1 が正式リリースになった(oep-client-python 1.0.0)のに合わせ、番号表を oep-spec 70be63d から生成し(番号は同じ)、試験を oep-client-python 1.0.0 で行うようにした。シリアルの OEP の probe の速さを上げるとき、受け取れる長さより短い答えを返す probe も受けるようにした(仕様で許されている)。今までは、どの速さでも線が壊れているとみなし、起動時の速さのままになった。
+
 ## 0.70.0 - 2026-12-26
 
 - (EN) Fix: `arduino monitor` ended when it opened while another tool was using the same OEP probe (`stopped: the probe holds its lock for another session`, after `--lock-timeout`, 10 s), for example another chip being written through it. It now says once who has the probe (`waiting: another session holds the probe (...)`), waits for as long as it takes, and starts when the probe is free; the same with a WCH-Link another ch32rv is using. With the source `auto`, the default, it was worse: the monitor stayed open and silent for good. `auto` now also says why when the probe cannot be reached at all, instead of opening. Reported by [core].
