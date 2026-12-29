@@ -27,10 +27,16 @@ pub use drives::removable_drives;
 mod process;
 #[cfg(windows)]
 pub use process::process_alive;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod cmdline;
 #[cfg(windows)]
-mod stdio;
+mod detached;
 #[cfg(windows)]
-pub use stdio::without_inherited_std_handles;
+pub use detached::{Detached, spawn_detached};
+#[cfg(windows)]
+mod stderr;
+#[cfg(windows)]
+pub use stderr::{UnblockedStderr, unblocked_stderr};
 
 use thiserror::Error;
 

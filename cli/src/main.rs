@@ -98,6 +98,11 @@ fn main() -> std::process::ExitCode {
             format!("--capture disabled: cannot write {}: {e}", path.display()),
         );
     }
+    // GDB on Windows gives its server a pipe of 256 bytes for stderr and may not read it.
+    #[cfg(windows)]
+    let stderr = matches!(&cli.command, Command::Gdb(a) if a.pipe)
+        .then(|| ch32rv_usb_wch_win::unblocked_stderr().ok())
+        .flatten();
     let code = run_command(&cli);
     // A command that printed no envelope (gdb, a streaming monitor) still shows its warnings.
     for w in take_warnings() {
@@ -110,6 +115,10 @@ fn main() -> std::process::ExitCode {
         eprintln!(
             "warning: replay diverged from the recording ({divergences} write mismatch(es), {underruns} short read(s)) - the code may produce a different protocol than the capture"
         );
+    }
+    #[cfg(windows)]
+    if let Some(e) = stderr {
+        e.finish(std::time::Duration::from_secs(1));
     }
     code
 }

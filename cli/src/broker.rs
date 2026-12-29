@@ -647,59 +647,57 @@ impl BrokerTarget {
 }
 
 /// Start `ch32rv broker serve` for `target`, detached from this process and its group.
-fn spawn_broker(target: &BrokerTarget) -> Result<std::process::Child, String> {
+#[cfg(windows)]
+type BrokerProcess = ch32rv_usb_wch_win::Detached;
+#[cfg(not(windows))]
+type BrokerProcess = std::process::Child;
+
+fn spawn_broker(target: &BrokerTarget) -> Result<BrokerProcess, String> {
     let exe = std::env::current_exe().map_err(|e| format!("current exe: {e}"))?;
-    let mut cmd = std::process::Command::new(exe);
-    cmd.args(["broker", "serve", "--probe", &target.selector()])
-        // How long it waits for a probe another host holds, and one transfer's limit: the
-        // command's that started it.
-        .args([
-            "--lock-timeout".to_owned(),
-            crate::oep::lock_wait().as_secs().to_string(),
-        ]);
+    // How long it waits for a probe another host holds, and one transfer's limit: the command's
+    // that started it.
+    let mut args = ["broker", "serve", "--probe", &target.selector()]
+        .map(str::to_owned)
+        .to_vec();
+    args.extend([
+        "--lock-timeout".to_owned(),
+        crate::oep::lock_wait().as_secs().to_string(),
+    ]);
     let timeout = crate::oep::LINK_TIMEOUT_S.load(std::sync::atomic::Ordering::Relaxed);
     if timeout != 0 {
-        cmd.args(["--timeout".to_owned(), timeout.to_string()]);
-    }
-    cmd.stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    #[cfg(unix)]
-    {
-        // A group of its own: arduino-cli's end (or a Ctrl-C to this command) does not reach it.
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
+        args.extend(["--timeout".to_owned(), timeout.to_string()]);
     }
     #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const DETACHED_PROCESS: u32 = 0x0000_0008;
-        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-        const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
-        cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB);
+    let started = {
         // en: A job that does not allow breakaway (cargo's, an IDE's, a CI runner's or a
-        // service's) refuses that flag with ERROR_ACCESS_DENIED: start it inside the job then (it
+        // service's) refuses it with ERROR_ACCESS_DENIED: start it inside the job then (it
         // ends with the job, not with this command). Found by [dev-win] under `cargo test`.
-        // ja: breakaway を許さない job の中では、その flag は ERROR_ACCESS_DENIED。その時は job の中で
-        // 起動する(job と一緒に終わるが、このコマンドとは一緒に終わらない)。
+        // ja: breakaway を許さない job の中では ERROR_ACCESS_DENIED。その時は job の中で起動する
+        // (job と一緒に終わるが、このコマンドとは一緒に終わらない)。
         const ERROR_ACCESS_DENIED: i32 = 5;
-        // Without this process's standard handles: the broker outlives this command, and holding
-        // the caller's stdout pipe made the caller wait for the broker's end (found by [dev-win]).
-        let spawn = |c: &mut std::process::Command| {
-            ch32rv_usb_wch_win::without_inherited_std_handles(|| c.spawn())
-        };
-        let started = match spawn(&mut cmd) {
+        match ch32rv_usb_wch_win::spawn_detached(&exe, &args, true) {
             Err(e) if e.raw_os_error() == Some(ERROR_ACCESS_DENIED) => {
-                cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
-                spawn(&mut cmd)
+                ch32rv_usb_wch_win::spawn_detached(&exe, &args, false)
             }
             r => r,
-        };
-        started.map_err(|e| format!("could not start the probe's broker: {e}"))
-    }
+        }
+    };
     #[cfg(not(windows))]
-    cmd.spawn()
-        .map_err(|e| format!("could not start the probe's broker: {e}"))
+    let started = {
+        let mut cmd = std::process::Command::new(exe);
+        cmd.args(args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        #[cfg(unix)]
+        {
+            // A group of its own: arduino-cli's end (or a Ctrl-C to this command) does not reach it.
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
+        cmd.spawn()
+    };
+    started.map_err(|e| format!("could not start the probe's broker: {e}"))
 }
 
 /// en: Why no link to a broker came: `busy` when the broker found the probe held by another host
