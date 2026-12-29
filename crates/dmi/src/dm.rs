@@ -1649,11 +1649,27 @@ impl<'a, T: DtmAccess> DebugModule<'a, T> {
                     "this programming mode requires one aligned {page}-byte erase page"
                 )));
             }
+            // en: A CH32H417 has to finish each word (WRBSY) before it is given the next: written in
+            // one go through a fast probe its bus hung, and only a power cycle brought it back
+            // (2026-12-29). ja: H417 は 1 語ごとに WRBSY を待つ。速い probe でまとめて書くとバスが
+            // 固まり、電源を入れ直すまで戻らなかった。
+            let each_word = mode == FlashProgMode::PgStartSectorErase8K;
             for (i, chunk) in data.as_chunks::<256>().0.iter().enumerate() {
-                self.flash_program_page(addr + i as u32 * 256, chunk, FlashProgMode::PgStart)?;
+                let at = addr + i as u32 * 256;
+                self.flash_program_fast_page(at, chunk, FlashProgMode::PgStart, each_word)?;
             }
             return Ok(());
         }
+        self.flash_program_fast_page(addr, data, mode, false)
+    }
+
+    fn flash_program_fast_page(
+        &mut self,
+        addr: u32,
+        data: &[u8],
+        mode: FlashProgMode,
+        each_word: bool,
+    ) -> Result<(), DmiError> {
         if !data.len().is_multiple_of(4) {
             return Err(DmiError::OperationFailed(
                 "page data length must be a multiple of 4".to_owned(),
@@ -1695,9 +1711,16 @@ impl<'a, T: DtmAccess> DebugModule<'a, T> {
             FlashProgMode::V103 => unreachable!("handled above"),
             FlashProgMode::PgStart => {
                 self.write_mem32(FLASH_CTLR, FLASH_FTPG)?;
-                // Block writes: each of the probe's accesses takes far longer than a word needs.
-                self.write_mem32_block(addr, &le_words(data))?;
-                self.flash_wait(FLASH_WRBUSY)?;
+                if each_word {
+                    for (i, w) in le_words(data).into_iter().enumerate() {
+                        self.write_mem32(addr + i as u32 * 4, w)?;
+                        self.flash_wait(FLASH_WRBUSY)?;
+                    }
+                } else {
+                    // Each of the probe's accesses takes far longer than a word needs.
+                    self.write_mem32_block(addr, &le_words(data))?;
+                    self.flash_wait(FLASH_WRBUSY)?;
+                }
                 self.write_mem32(FLASH_CTLR, FLASH_FTPG | FLASH_PGSTART)?;
             }
             FlashProgMode::Buffered => {

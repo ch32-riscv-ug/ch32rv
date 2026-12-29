@@ -254,6 +254,27 @@ def gdb(b):
     b.must_run()
 
 
+def gdb_other_address(b):
+    """Breakpoints in one flash page by both of its addresses (0x18 and 0x08000018): every continue
+    comes back, and nothing stays in the flash."""
+    stops = 8
+    # A CH32H417 has four triggers and takes no breakpoint in its flash: no fifth one there.
+    fifth = [] if b.family.startswith("CH32H417") else ["break *0x0800001c"]
+    text, _ = b.gdb_do("monitor reset halt", "break *0x08000020", "break *0x08000018", *fifth, "break *0x18",
+                       "break *0xc", *["continue", 'printf "pc=%u s0=%u\\n", $pc, $s0'] * stops, "delete", "detach")
+    got = list(zip((pc & 0xFFFF for pc in values(text, "pc")), values(text, "s0")))
+    if " 0 hardware breakpoint slot" in text:
+        # In the flash a breakpoint stops the program by whichever address it runs.
+        want = [(pc, s0) for s0 in (0, 1) for pc in (0xC, 0x18, 0x1C, 0x20)]
+        want = [(pc, s0 + (pc != 0xC)) for pc, s0 in want]
+        need(got == want, f"the stops were {got}, not {want}")
+    else:
+        # A trigger watches the one address it was given.
+        need(len(got) == stops and got[-1][1] > got[0][1], f"the program did not go on: {got}")
+    b.cli("verify", str(IMAGE))
+    b.must_run()
+
+
 def gdb_load(b):
     text, _ = b.gdb_do("monitor reset halt", "load", "monitor reset halt", "break *tick", "continue",
                        'printf "one=%u\\n", $s0', "delete", "detach")
@@ -405,7 +426,7 @@ def boot_area(b):
 
 
 CASES = {f.__name__.replace("_", "-"): f for f in (
-    flash, flash_again, reset, not_running, gdb, gdb_load, bad_address, gdb_late, gdb_busy,
+    flash, flash_again, reset, not_running, gdb, gdb_other_address, gdb_load, bad_address, gdb_late, gdb_busy,
     killed_debugger, killed_broker, core1, boot_area)}
 
 

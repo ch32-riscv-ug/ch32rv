@@ -529,7 +529,16 @@ impl<T: ch32rv_dmi::DtmAccess> BlockingEventLoop for Ch32EventLoop<T> {
             }
             // Poll the core.
             match target.is_halted() {
-                Ok(true) => return Ok(Event::TargetStopped(SingleThreadStopReason::SwBreak(()))),
+                Ok(true) => {
+                    let other = target
+                        .at_other_address_breakpoint()
+                        .map_err(WaitForStopReasonError::Target)?;
+                    return Ok(Event::TargetStopped(if other {
+                        SingleThreadStopReason::Signal(gdbstub::common::Signal::SIGTRAP)
+                    } else {
+                        SingleThreadStopReason::SwBreak(())
+                    }));
+                }
                 Ok(false) => std::thread::sleep(Duration::from_millis(5)),
                 Err(e) => return Err(WaitForStopReasonError::Target(e)),
             }

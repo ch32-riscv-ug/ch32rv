@@ -44,6 +44,7 @@ core1_elf = "/path/to/v5f-sketch.elf"      # CH32H417 だけ。core 1 で loop()
 | `reset` | `reset --confirm-run` の後に走っている |
 | `not-running` | 最初の命令で落ち続けるプログラムを「走っていない」と判定する(exit 50)。直前の GDB のブローカーが残っていても同じ。そこで stepi しても GDB の session が切れない |
 | `gdb` | ブレークポイントで 2 周続けて止まり、1 命令進み、切り離した後も走る |
+| `gdb-other-address` | flash の同じ page に、2 通りの番地(0x18 と 0x08000018)でブレークポイントを置いても、continue が毎回戻り、外した後の flash が元どおり |
 | `gdb-load` | `load` と `monitor reset halt` の後、最初の 1 周目で止まる |
 | `bad-address` | 無い番地を見たり書いたりしても a0・mcause・mtval が変わらない。CH32V103 は、どの番地を読んでも例外にならないので流さない |
 | `gdb-late` | サーバーの返事が 6 秒遅れても GDB がつながる |

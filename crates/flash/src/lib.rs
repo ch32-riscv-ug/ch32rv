@@ -255,7 +255,10 @@ pub fn flash_controller_profile_for(family: &str) -> Option<FlashCtrlProfile> {
         return Some(FlashCtrlProfile {
             page_size: 8192,
             mode: FlashProgMode::PgStartSectorErase8K,
-            gdb_breakpoints: true,
+            // An 8 KiB page takes longer to rewrite than gdb waits (over a WCH-LinkE the session
+            // ended), and a rewrite cut short leaves a part that does not start. Its programs run
+            // from RAM, which takes breakpoints; the startup code in flash has the triggers.
+            gdb_breakpoints: false,
             attach_corrupts_regs: false,
             erased_reads_ff: geometry.erased_word == Some(0xFFFF_FFFF),
         });
