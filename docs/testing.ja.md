@@ -1,6 +1,6 @@
 # 実機テスト手順(全 OS)
 
-ch32rv を実機でテストする手順。**まず Linux で通し、次に Windows / macOS で追試**する(Linux x64・Windows x64・macOS(Apple Silicon)は verified、Linux と Windows の arm は experimental)。転送用バイナリは `tests/fixtures/` に用意済みで、Arduino ツールチェーンが無くても flash まで試せる。
+ch32rv を実機でテストする手順。**まず Linux で通し、次に Windows / macOS で追試**する(Linux x64・Windows x64・macOS(Apple Silicon)は verified、Linux の arm64 は experimental)。転送用バイナリは `tests/fixtures/` に用意済みで、Arduino ツールチェーンが無くても flash まで試せる。
 
 ## 1. ch32rv バイナリの入手
 

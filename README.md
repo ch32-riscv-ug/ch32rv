@@ -23,7 +23,7 @@ management, a built-in device database, and the Arduino IDE integration protocol
 > Prebuilt binaries are provided for Linux / macOS / Windows; **Linux x86_64, Windows
 > x86_64 and macOS (Apple Silicon) are verified** (on macOS: flashing, monitor and gdb through a
 > WCH-Link, a WCH-LinkE and an OEP probe, and writing through the USB ISP and HID bootloaders; DFU
-> and network OTA have not been run there). The Linux and Windows arm targets are **experimental**
+> and network OTA have not been run there). The Linux arm64 binary is **experimental**
 > (not validated on real hardware). On Windows it works with WCH's stock driver as installed by WCH-LinkUtility — **no Zadig
 > / WinUSB swap needed** (see [Windows](#windows-usb-driver)).
 

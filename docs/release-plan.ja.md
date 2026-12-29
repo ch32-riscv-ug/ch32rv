@@ -67,7 +67,7 @@ Rust/crates.io は、あなたの他プロジェクトの分類にこう対応�
 - main が **branch protection** だと Actions からの bump commit push がブロックされうる。bot に例外を許すか、専用リリースブランチ運用にする。
 - **cargo-dist は使わない**(タグ起点で UI-bump フローに噛み合わないため手書きにした)。
 - **`prepare` の Verify が `cargo deny check` で落ちたら yank を疑う**: 依存 crate が crates.io で yank されると `error[yanked]: detected yanked crate (try cargo update -p <crate>)` で止まる。直前までローカルで通っていても CI は最新 index を見るので起こる。対処は提案どおり `cargo update -p <crate>`(patch 版へ)→ ゲート再実行 → lock を commit → workflow 再起動。CI 側は `Commit, tag, push` に達していないので remote に半端な状態は残らない。
-- **注意**: 開発機は Linux(WSL2)+ usbipd 越しの Windows ネイティブ。**Linux x64 = verified**。**Windows x64 = verified**(WCH 純正ドライバ経路 `ch32rv-usb-wch-win` で全5 probe の flash 往復まで実機確認。Zadig 不要)。**macOS(Apple Silicon)= verified**(2026-12-30: WCH-Link(CH549)・WCH-LinkE・OEP の probe で書き込み・モニター・gdb。USB ISP と HID bootloader の書き込みも実機で通った。DFU とネットワーク OTA は未確認)。**Linux と Windows の arm = experimental**(未実機)。Release ノートにこの verified 状況を明記する。
+- **注意**: 開発機は Linux(WSL2)+ usbipd 越しの Windows ネイティブ。**Linux x64 = verified**。**Windows x64 = verified**(WCH 純正ドライバ経路 `ch32rv-usb-wch-win` で全5 probe の flash 往復まで実機確認。Zadig 不要)。**macOS(Apple Silicon)= verified**(2026-12-30: WCH-Link(CH549)・WCH-LinkE・OEP の probe で書き込み・モニター・gdb。USB ISP と HID bootloader の書き込みも実機で通った。DFU とネットワーク OTA は未確認)。**Linux の arm64 = experimental**(Windows の arm 版は配っていない)(未実機)。Release ノートにこの verified 状況を明記する。
 
 ### 2.1 crates.io への公開が途中で止まったとき
 
@@ -121,7 +121,7 @@ OEP v1 に合わせること(oep-spec はタグを付けず commit で指し、�
 
 確かめること:
 
-- [ ] §3 のリリース前チェック(Windows の WCH 純正ドライバ経路を含む)を 1.0 の候補で一通り通す。
+- [x] (2026-12-30: 73cd2a7 を Linux 14 台・Windows 3 台・macOS 3 台で、ソースが同じ 007fa47 を Linux 5 台で) §3 のリリース前チェック(Windows の WCH 純正ドライバ経路を含む)を 1.0 の候補で一通り通す。
 
 未確認のまま 1.0.0 を出してよいもの(2026-12-22、ユーザーの判断):
 

@@ -64,8 +64,8 @@
 - (EN) Fix: on Windows, GDB hung for ever when a session took longer than its first wait to start (2 s by default) on a part without hardware triggers (CH32V003, V006, V103 and others): ch32rv's messages did not fit GDB's 256-byte pipe, and each waited for the other. Fix: on Windows, a program that runs GDB and reads its output waited about 3 s more after GDB's end, until the probe's broker ended.
 - (JA) 修正: Windows で、ハードウェアトリガの無い石(CH32V003、V006、V103 など)の GDB の接続が、GDB の最初の待ち時間(既定は 2 秒)より長くかかると、GDB が止まったまま戻らなかった。ch32rv のメッセージが GDB の 256 バイトのパイプに入りきらず、互いに待っていた。修正: Windows で、GDB を起動してその出力を読むプログラムが、GDB の終了後も、プローブのブローカーが終わるまで約 3 秒待たされていた。
 
-- (EN) macOS on Apple Silicon is no longer "experimental": flashing, monitor and gdb were run there through a WCH-Link, a WCH-LinkE and an OEP probe (DFU and network OTA were not). The Linux and Windows arm binaries still are. `probe firmware` knows the WCH-LinkE images 2.21 and 2.24.
-- (JA) macOS(Apple Silicon)を experimental から外した。WCH-Link・WCH-LinkE・OEP の probe で、書き込み・モニター・gdb を実機で確かめた(DFU とネットワーク OTA は確かめていない)。Linux と Windows の arm は experimental のまま。`probe firmware` が、WCH-LinkE の 2.21 と 2.24 の image を見分ける。
+- (EN) macOS on Apple Silicon is no longer "experimental": flashing, monitor and gdb were run there through a WCH-Link, a WCH-LinkE and an OEP probe (DFU and network OTA were not). The Linux arm64 binary still is. `probe firmware` knows the WCH-LinkE images 2.21 and 2.24.
+- (JA) macOS(Apple Silicon)を experimental から外した。WCH-Link・WCH-LinkE・OEP の probe で、書き込み・モニター・gdb を実機で確かめた(DFU とネットワーク OTA は確かめていない)。Linux の arm64 は experimental のまま。`probe firmware` が、WCH-LinkE の 2.21 と 2.24 の image を見分ける。
 
 ## 0.71.0 - 2026-12-29
 

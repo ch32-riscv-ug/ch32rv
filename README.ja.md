@@ -17,7 +17,7 @@ probe-rs / wlink / minichlink / WCH OpenOCD / WCH-LinkUtility / wchisp などに
 > WCH の flash loader stub が無い family は、ch32rv 自前の RAM loader で書く(OEP の probe でも同じ loader で書く)。
 > Linux / macOS / Windows のバイナリを配布。**Linux x86_64・Windows x86_64・macOS(Apple Silicon)= verified**
 > (macOS は WCH-Link・WCH-LinkE・OEP の probe での書き込み・モニター・gdb と、USB ISP・HID bootloader の書き込みを実機で確認。DFU とネットワーク OTA は macOS では未検証)。
-> Linux と Windows の arm は **experimental**(実機未検証)。Windows は WCH-LinkUtility が入れる **WCH 純正ドライバのまま動く**
+> Linux の arm64 は **experimental**(実機未検証)。Windows は WCH-LinkUtility が入れる **WCH 純正ドライバのまま動く**
 > (**Zadig / WinUSB 置換は不要**。[Windows](#windows-usb-ドライバ) 参照)。
 
 ## インストール
