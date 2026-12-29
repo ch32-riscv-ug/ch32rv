@@ -302,7 +302,7 @@ pub(crate) fn probe_for_listing(dev: &ch32rv_usb::UsbDeviceInfo) -> Option<Probe
             l.set_timeout(quick);
             Probe::connect(l).ok()
         }
-        None => connect_device(dev, true, true, true, Some(quick))
+        None => connect_device(dev, true, true, true, Some(quick), &mut None)
             .or_else(|| connect_serial(&port?, Some(quick)).ok())
             .map(|(p, _)| p),
     }
@@ -499,14 +499,15 @@ impl ch32rv_oep::link::ByteStream for OepHid {
 /// oep-transports §3 gives: the vendor bulk pair of the OEP device that owns the port, its vendor HID,
 /// then the port itself. `via` keeps to the route an address picked (`bulk`, `hid`, `cdc` /
 /// `tty:` the port itself; none or `usb` any). `timeout` shortens each reply wait (discovery).
-/// Returns the probe and the transport's name.
+/// Returns the probe, the transport's name, and why the vendor bulk pair was not it when it was tried.
 /// ja: serial port `path` の裏の probe に、§3.3 の順(その port を持つ OEP の device の vendor bulk、
 /// vendor の HID、port そのもの)でつなぐ(confirm まで)。`via` はアドレスが選んだ経路だけを使う。
 pub(crate) fn connect_upstream(
     path: &str,
     via: Option<&Via>,
     timeout: Option<Duration>,
-) -> Result<(Probe, &'static str), String> {
+) -> Result<(Probe, &'static str, Option<String>), String> {
+    let mut no_bulk = None;
     let (bulk, hid, serial) = match via {
         None | Some(Via::Usb) => (true, true, true),
         Some(Via::Bulk) => (true, false, false),
@@ -528,9 +529,9 @@ pub(crate) fn connect_upstream(
         })
         .flatten();
     if let Some(d) = &dev
-        && let Some(found) = connect_device(d, bulk, hid, false, timeout)
+        && let Some((p, t)) = connect_device(d, bulk, hid, false, timeout, &mut no_bulk)
     {
-        return Ok(found);
+        return Ok((p, t, no_bulk));
     }
     if at_topology.is_some() {
         return Err(format!(
@@ -539,11 +540,12 @@ pub(crate) fn connect_upstream(
     }
     if !serial {
         let what = if bulk { "vendor bulk" } else { "vendor HID" };
+        let why = no_bulk.map(|e| format!(" ({e})")).unwrap_or_default();
         return Err(format!(
-            "the OEP device behind {path} did not answer on its {what} interface"
+            "the OEP device behind {path} did not answer on its {what} interface{why}"
         ));
     }
-    connect_serial(path, timeout)
+    connect_serial(path, timeout).map(|(p, t)| (p, t, no_bulk))
 }
 
 /// The probe behind the serial port `path`, on the port itself.
@@ -579,13 +581,23 @@ fn usb_place(dev: &ch32rv_usb::UsbDeviceInfo) -> String {
 /// serial port (TIOCEXCL) and leaves no DTR on a bound CDC. The transport it answered on comes back with it.
 /// ja: OEP の device に vendor HID / vendor bulk でつなぐ(`hid_first` なら HID が先)。serial port は
 /// 使わない。答えた transport も返す。
+///
+/// en: A bulk interface in use is waited for (not with `hid_first`): another program's look at the
+/// probe lasts a moment, while the route chosen here lasts as long as the broker - on macOS a debug
+/// session went over HID, five times slower, for a listing that ran as it began (2026-12-29).
+/// `no_bulk`: why bulk was not it.
+/// ja: 使用中の bulk は少し待つ(`hid_first` でなければ)。ほかのプログラムが一覧のために読むのは一瞬だが、
+/// ここで決めた経路はブローカーが終わるまで続く。`no_bulk` は bulk を使わなかった理由。
 fn connect_device(
     d: &ch32rv_usb::UsbDeviceInfo,
     bulk: bool,
     hid: bool,
     hid_first: bool,
     timeout: Option<Duration>,
+    no_bulk: &mut Option<String>,
 ) -> Option<(Probe, &'static str)> {
+    /// Longer than a listing holds a probe.
+    const BUSY_WAIT: Duration = Duration::from_secs(3);
     let try_link = |stream: Box<dyn ch32rv_oep::link::ByteStream>, self_synced: bool| {
         let mut link = ch32rv_oep::link::Link::new(stream, ch32rv_oep::link::Framing::Length);
         if self_synced {
@@ -602,18 +614,29 @@ fn connect_device(
     {
         return Some((p, "hid"));
     }
-    if bulk
-        && let Some(p) = d
+    if bulk {
+        let since = std::time::Instant::now();
+        let opened = loop {
             // class 0xFF, subclass 'O', protocol 'E' (oep-transports §3)
-            .open_vendor_bulk(
+            match d.open_vendor_bulk(
                 ch32rv_oep::registry::usb::VENDOR_BULK_SUBCLASS,
                 ch32rv_oep::registry::usb::VENDOR_BULK_PROTOCOL,
-            )
-            .ok()
-            .flatten()
-            .and_then(|pipe| try_link(Box::new(VendorBulk(pipe)), false))
-    {
-        return Some((p, "vendor-bulk"));
+            ) {
+                Err(ch32rv_usb::UsbError::Busy(_)) if !hid_first && since.elapsed() < BUSY_WAIT => {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                r => break r,
+            }
+        };
+        match opened {
+            Ok(Some(pipe)) => match try_link(Box::new(VendorBulk(pipe)), false) {
+                Some(p) => return Some((p, "vendor-bulk")),
+                None => *no_bulk = Some("no answer on it".to_owned()),
+            },
+            // A probe without one: its other routes are what it has.
+            Ok(None) => {}
+            Err(e) => *no_bulk = Some(e.to_string()),
+        }
     }
     if !hid_first
         && hid

@@ -194,7 +194,7 @@ chip = "CH32V203C8T6"
 
 | `via` | 経路 |
 |---|---|
-| 無し | ch32rv が選ぶ。USB にその unit_id(serial)の OEP の device があれば USB(vendor bulk → HID → CDC の順)、無ければ DNS-SD で unit_id を探して TCP |
+| 無し | ch32rv が選ぶ。USB にその unit_id(serial)の OEP の device があれば USB(vendor bulk → HID → CDC の順。vendor bulk をほかのプログラムが使っていれば 3 秒まで待ち、それでも遅い経路になったときは理由を note で出し、broker.log にも残す)、無ければ DNS-SD で unit_id を探して TCP |
 | `usb` | USB の経路のどれか(vendor bulk → HID → CDC の順)。USB に無ければ止まる |
 | `bulk`、`hid`、`cdc` | USB の、その種類の経路だけ |
 | `net` | DNS-SD で見つけた TCP だけ(IP が変わっても unit_id で届く) |

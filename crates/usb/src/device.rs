@@ -50,6 +50,14 @@ pub(crate) fn classify_open_error(e: impl Into<io::Error>) -> UsbError {
         _ if e.raw_os_error() == Some(16) || e.to_string().contains("errno 16") => {
             UsbError::Busy(e.to_string())
         }
+        // On macOS and Windows its own error says so.
+        _ if e
+            .get_ref()
+            .and_then(|e| e.downcast_ref::<nusb::Error>())
+            .is_some_and(|e| e.kind() == nusb::ErrorKind::Busy) =>
+        {
+            UsbError::Busy(e.to_string())
+        }
         _ => UsbError::Open(e.to_string()),
     }
 }

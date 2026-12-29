@@ -58,7 +58,9 @@ pbkdf2 = "0.13"
 md-5 = "0.11"
 fs4 = "1"
 rustix = { version = "1", default-features = false, features = ["std", "termios"] }
-hidapi = { version = "2.6.7", default-features = false, features = ["linux-native-basic-udev", "windows-native"] }
+# macos-shared-device: a HID device opens on macOS while another program has it open, as on Linux and
+# Windows (hidapi's own default there is exclusive).
+hidapi = { version = "2.6.7", default-features = false, features = ["linux-native-basic-udev", "windows-native", "macos-shared-device"] }
 ctrlc = { version = "3.5.3", features = ["termination"] }
 
 [workspace.lints.rust]

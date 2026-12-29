@@ -809,6 +809,14 @@ fn connect_endpoint(spot: &Spot, v: &Value) -> Found {
     if read_endpoint(spot).and_then(|w| rec_pid(&w)) != Some(pid) {
         return Found::Nothing;
     }
+    if let (Some(why), Some(via)) = (
+        v.get("no_bulk").and_then(Value::as_str),
+        v.get("via").and_then(Value::as_str),
+    ) {
+        eprintln!(
+            "note: the probe is used over {via}, which is slower: its bulk interface could not be had ({why}). It is tried again once no command has used the probe for a few seconds"
+        );
+    }
     Found::Link(Box::new(link))
 }
 
@@ -1210,6 +1218,8 @@ fn serve_target(
     // The UART bridge port_speed raised, while it stays raised.
     let mut speed_port: Option<u8> = None;
     let mut speed_ratio_rule = false;
+    // Why the probe's fastest route is not the one taken.
+    let mut no_bulk = None;
     let (up, sid) = match (&target, wch_entry) {
         (BrokerTarget::Serial(path), _) | (BrokerTarget::Oep { path, .. }, _) => {
             let (via, unit) = match &target {
@@ -1217,8 +1227,9 @@ fn serve_target(
                 _ => (None, None),
             };
             let mut probe = match crate::oep::connect_upstream(path, via, None) {
-                Ok((p, t)) => {
+                Ok((p, t, why)) => {
                     transport = t;
+                    no_bulk = why;
                     p
                 }
                 Err(m) => return report_error(format!("{path}: {m}")),
@@ -1277,12 +1288,21 @@ fn serve_target(
         Err(e) => return report_error(format!("listen: {e}")),
     };
     let port = listener.local_addr().map(|a| a.port()).unwrap_or(0);
-    let record = broker_record(&spot, port, transport, &rfc3339_now());
+    let mut record = broker_record(&spot, port, transport, &rfc3339_now());
+    if let (Some(why), Some(o)) = (&no_bulk, record.as_object_mut()) {
+        o.insert("no_bulk".to_owned(), json!(why));
+    }
     if let Err(e) = write_endpoint(&spot, &record) {
         return report_error(format!("publish the broker: {e}"));
     }
 
-    broker_log(&key, &format!("up on 127.0.0.1:{port} over {transport}"));
+    let why = no_bulk
+        .map(|e| format!(" (vendor-bulk: {e})"))
+        .unwrap_or_default();
+    broker_log(
+        &key,
+        &format!("up on 127.0.0.1:{port} over {transport}{why}"),
+    );
     let (tx, rx) = mpsc::channel::<Ev>();
     let max_frame = usize::from(up.limits().max_frame);
     std::thread::spawn(move || accept_loop(listener, tx, max_frame));
