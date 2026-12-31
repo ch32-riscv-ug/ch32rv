@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 1.2.0 - 2026-12-31
+
 - (EN) Two more part numbers: CH32H417QFU6 (1984 KiB of code flash) and CH32M007G8R7 (device data f0cf9d4; from the Chinese datasheets V2.0 / V1.9 and WCH's EVT, not tried on a chip). A CH32M007G8R6 has the same chip ID as the G8R7, so `target info` names both and `--chip` tells them apart. `erase`, `recover` and `flash --erase chip` over an OEP probe, `read --region ram` and the RTT search now take the size that parts sharing a chip ID have in common; for some of those parts they said that the size was not known.
 - (JA) 型番を 2 つ追加: CH32H417QFU6(code flash 1984 KiB)と CH32M007G8R7(device data f0cf9d4。中国語のデータシート V2.0・V1.9 と WCH の EVT から。実物では未確認)。CH32M007G8R6 は G8R7 と chip ID が同じなので、`target info` は両方を挙げる。区別するには `--chip` を使う。OEP の probe での `erase`・`recover`・`flash --erase chip`、`read --region ram`、RTT の検索は、chip ID を共有する型番の大きさが同じなら、それを使うようにした。そうした型番の一部で、大きさが分からないと断っていた。
 
