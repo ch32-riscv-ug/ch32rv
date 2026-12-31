@@ -298,11 +298,10 @@ pub fn read(cli: &Cli, args: &ReadArgs) -> ExitCode {
     // target's sizes, so resolve it after attach: flash size from the probe (ChipInfo), SRAM from DB.
     let (start, len) = {
         let flash_bytes = session.flash_capacity().0.unwrap_or(0);
-        let sram_bytes =
-            match ch32rv_target::Db::builtin().resolve_by_chip_id(session.attach.chip_id) {
-                ch32rv_target::Resolution::Sku(s) => s.sram_bytes,
-                _ => 0,
-            };
+        let sram_bytes = ch32rv_target::Db::builtin()
+            .resolve_by_chip_id(session.attach.chip_id)
+            .geometry()
+            .map_or(0, |(_, sram)| sram);
         let family = crate::cmd_target::db_family_of(&mut session);
         // `--region option` is family-specific (CH32M030 keeps the block at 0x1FFF_F300), so take
         // the base from the DB rather than the common default.

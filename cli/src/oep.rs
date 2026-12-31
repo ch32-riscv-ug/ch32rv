@@ -1917,12 +1917,7 @@ fn flash_attached(
         && args.erase == ch32rv_contract::policy::EraseMode::Chip
         && let Err((kind, msg, hint)) = crate::cmd_flash::chip_erase_size(
             &family,
-            chip_id.and_then(
-                |id| match ch32rv_target::Db::builtin().resolve_by_chip_id(id) {
-                    ch32rv_target::Resolution::Sku(s) => Some(s.flash_bytes),
-                    _ => None,
-                },
-            ),
+            Some(crate::cmd_flash::known_flash_bytes(chip_id)),
         )
         .map_err(|(k, m)| (k, m, None))
         .and_then(|size| {

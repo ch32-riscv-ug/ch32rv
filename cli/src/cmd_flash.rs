@@ -534,7 +534,12 @@ fn link_chip_erase(session: &mut Session) -> Result<(), (ErrorKind, String, Opti
                 Some(HALT_HINT),
             )
         })?;
-        let size = session.flash_capacity().0;
+        // en: The larger of the probe's and the DB's: a Link whose firmware is older than the part
+        // must not leave the rest of its flash. ja: Link と DB の大きい方(古い Link が知らない石)。
+        let size = session
+            .flash_capacity()
+            .0
+            .max(Some(known_flash_bytes(Some(session.attach.chip_id))));
         return loader_chip_erase(session.link(), &family, size);
     }
     session.link().erase_flash().map_err(|e| {
@@ -2603,15 +2608,7 @@ fn erase_oep(cli: &Cli, args: &crate::args::EraseArgs) -> ExitCode {
             );
         };
         let page = profile.page_size;
-        let flash_bytes = t
-            .chip_id()
-            .and_then(
-                |id| match ch32rv_target::Db::builtin().resolve_by_chip_id(id) {
-                    ch32rv_target::Resolution::Sku(s) => Some(s.flash_bytes),
-                    _ => None,
-                },
-            )
-            .unwrap_or(0);
+        let flash_bytes = known_flash_bytes(t.chip_id());
         // en: `--all` where the controller erases more than a page at once: one mass erase (MER)
         // or, on CH32H417, 32 KiB block erases ([`loader_chip_erase`]), as fast as a WCH-Link's
         // chip erase (the page loop took 5 s on a CH32V006 over an OEP probe). A failure is tried
@@ -3382,16 +3379,17 @@ fn recover_nrst_oep(
     })
 }
 
-/// The code flash size the DB has for a chip id, 0 when it does not know.
-fn known_flash_bytes(chip_id: Option<u32>) -> u32 {
+/// en: The code flash size the DB has for a chip id (parts that share the id and the size count:
+/// CH32M007G8R6 / R7), 0 when it does not know.
+/// ja: DB にある code flash の大きさ。ID を共有する型番も、大きさが同じならその値。不明なら 0。
+pub(crate) fn known_flash_bytes(chip_id: Option<u32>) -> u32 {
     chip_id
-        .and_then(
-            |id| match ch32rv_target::Db::builtin().resolve_by_chip_id(id) {
-                ch32rv_target::Resolution::Sku(s) => Some(s.flash_bytes),
-                _ => None,
-            },
-        )
-        .unwrap_or(0)
+        .and_then(|id| {
+            ch32rv_target::Db::builtin()
+                .resolve_by_chip_id(id)
+                .geometry()
+        })
+        .map_or(0, |(flash, _)| flash)
 }
 
 /// en: The last step of an OEP recovery, through the RAM loader (it erases, writes and reads back
@@ -4121,6 +4119,17 @@ pub(crate) fn loader_error_kind(e: &ch32rv_flash::loader::LoaderError) -> ErrorK
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_flash_size_of_a_chip_id() {
+        use super::known_flash_bytes as k;
+        // CH32H417QEU6 / QFU6; CH32M007G8R6 and R7 share an ID and the size.
+        assert_eq!(k(Some(0x4170_053d)), 960 * 1024);
+        assert_eq!(k(Some(0x4170_060d)), 1984 * 1024);
+        assert_eq!(k(Some(0x0070_0800)), 62 * 1024);
+        assert_eq!(k(Some(0xdead_beef)), 0);
+        assert_eq!(k(None), 0);
+    }
+
     #[test]
     fn a_write_after_a_reset_halt_suggests_before_halt() {
         use super::{BEFORE_HALT_HINT, LINK_HINT, with_before_halt_hint as h};

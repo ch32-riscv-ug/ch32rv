@@ -535,13 +535,12 @@ pub(crate) fn rtt_window_in(db: &ch32rv_target::Db, chip_id: Option<u32>) -> Rtt
                 len: 128 * 1024,
             }
         }
-        Some(ch32rv_target::Resolution::Sku(s)) if s.sram_bytes > 0 => RttWindow {
+        part => RttWindow {
             base: RTT_RAM_BASE,
-            len: s.sram_bytes.min(64 * 1024),
-        },
-        _ => RttWindow {
-            base: RTT_RAM_BASE,
-            len: RTT_DEFAULT_SCAN,
+            len: part
+                .and_then(|p| p.geometry())
+                .filter(|&(_, sram)| sram > 0)
+                .map_or(RTT_DEFAULT_SCAN, |(_, sram)| sram.min(64 * 1024)),
         },
     }
 }
@@ -1310,6 +1309,9 @@ mod tests {
         assert_eq!((w.base, w.len), (H417_RAM_BASE, 128 * 1024));
         // A V203 keeps the 0x20000000 window.
         assert_eq!(rtt_window(Some(0x2031_0500)).base, RTT_RAM_BASE);
+        // CH32V203C8 (20 KiB); an unknown part gets the default.
+        assert_eq!(rtt_window(Some(0x2031_0500)).len, 20 * 1024);
+        assert_eq!(rtt_window(None).len, RTT_DEFAULT_SCAN);
     }
 
     #[test]
