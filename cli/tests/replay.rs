@@ -266,6 +266,74 @@ fn hid_boot_flash_v006_checks_pages_by_crc() {
     );
 }
 
+/// `name` with the chip id bytes `from` changed to `to`: a chip the DB does not list.
+fn with_chip_id(name: &str, from: &str, to: &str) -> std::path::PathBuf {
+    let text = std::fs::read_to_string(fixture(name)).expect("fixture");
+    assert!(text.contains(from), "{from} is not in {name}");
+    let path = std::env::temp_dir().join(format!("ch32rv-{}-{to}-{name}", std::process::id()));
+    std::fs::write(&path, text.replace(from, to)).expect("write the changed fixture");
+    path
+}
+
+/// en: The recording of a CH32V006 with other chip ids: one of the CH32M007 series that is not in
+/// the DB goes by its family's 256-byte pages; one of no known family is refused before a write,
+/// unless `--chip` says what the chip is.
+/// ja: V006 の記録の chip id を変えて: DB に無い CH32M007 系列の ID は family の 256 バイトの
+/// ページで。どの family でもない ID は書く前に断り、`--chip` があればそれに従う。
+#[test]
+fn hid_boot_flash_with_an_unlisted_chip_id() {
+    let run = |to: &str, chip: &[&str]| {
+        let path = with_chip_id("hid-flash-v006.ndjson", "20066200", to);
+        let out = Command::new(bin())
+            .args(["boot", "hid", "flash", &input("softusb-echo-ch32v006.bin")])
+            .args(["--allow-other-chip", "--progress", "none", "--replay"])
+            .arg(&path)
+            .args(chip)
+            .output()
+            .expect("run ch32rv");
+        let _ = std::fs::remove_file(&path);
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    // 0x00770820, 0x12345678.
+    let (ok, stdout, stderr) = run("20087700", &[]);
+    assert!(
+        ok && stdout.contains("0 page(s) of 256 B changed"),
+        "{stdout}{stderr}"
+    );
+    let (ok, stdout, stderr) = run("78563412", &[]);
+    assert!(
+        !ok && stderr.contains("id 0x12345678, which belongs to no chip family"),
+        "{stdout}{stderr}"
+    );
+    let (ok, stdout, stderr) = run("78563412", &["--chip", "CH32V006"]);
+    assert!(
+        ok && stdout.contains("0 page(s) of 256 B changed"),
+        "{stdout}{stderr}"
+    );
+}
+
+/// An unlisted id of the CH32V307 series over a WCH-Link: the family, and no part or RAM size.
+#[test]
+fn target_info_with_an_unlisted_chip_id() {
+    let path = with_chip_id("target-info-v307.ndjson", "30700528", "307e0528");
+    let out = Command::new(bin())
+        .args(["target", "info", "--json", "--replay"])
+        .arg(&path)
+        .output()
+        .expect("run ch32rv");
+    let _ = std::fs::remove_file(&path);
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).expect("JSON");
+    assert_eq!(v["target"]["family"], "CH32V307", "{v}");
+    assert_eq!(v["target"]["sku"], serde_json::Value::Null, "{v}");
+    assert_eq!(v["result"]["identification"], "unregistered", "{v}");
+    assert_eq!(v["result"]["sram_bytes"], serde_json::Value::Null, "{v}");
+    assert_eq!(v["warnings"][0]["code"], "sku-unknown", "{v}");
+}
+
 #[test]
 fn read_replays() {
     let out = Command::new(bin())
