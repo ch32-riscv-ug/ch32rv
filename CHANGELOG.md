@@ -11,6 +11,9 @@
 - (EN) Fix: `boot hid flash` took any chip whose ID was not in the table for a CH32V003 and erased by its 64-byte pages; on a CH32V00x or CH32M007, whose pages are 256 bytes, that leaves a broken program. It goes by the chip's family now, and with an ID of no known family it writes nothing and shows the ID (`--chip` names the chip then). A chip that gives no ID is still taken as a CH32V003, unless `--chip` says otherwise.
 - (JA) 修正: `boot hid flash` は、ID が表に無い石をどれも CH32V003 とみなし、64 バイトのページで消していた。ページが 256 バイトの CH32V00x・CH32M007 では、書いたプログラムが壊れる。石の family に従うようにした。どの family の ID でもなければ、何も書かずに ID を示して止まる(石が分かっていれば `--chip` で名指す)。ID が読めない石は、`--chip` が無ければ、これまでどおり CH32V003 とみなす。
 
+- (EN) Dependencies updated: patch releases of `bitflags` (2.13.4), `serde_json` (1.0.158), `thiserror` (2.0.28), `syn` and the wasm-bindgen crates.
+- (JA) 依存を更新: `bitflags`(2.13.4)・`serde_json`(1.0.158)・`thiserror`(2.0.28)・`syn`・wasm-bindgen 系のパッチ版。
+
 ## 1.1.0 - 2026-12-30
 
 - (EN) GDB's `watch`, `rwatch` and `awatch` (stop when a variable is written / read) work on a CH32V407 and a CH32H417 (both cores), over a WCH-Link or an OEP probe. They share the four hardware triggers with breakpoints. The other parts' triggers do not stop at data accesses - those of a CH32V205 and X315 take the setting and never stop - so GDB says there `Could not insert hardware watchpoint`, as before. Asked for by [core].
