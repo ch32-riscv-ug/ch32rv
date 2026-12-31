@@ -336,6 +336,10 @@ pub enum HidBootError {
         limit: usize,
         part: String,
     },
+    #[error(
+        "the chip answered with id {0:#010x}, which belongs to no chip family ch32rv knows, so how it erases is not known (nothing written)"
+    )]
+    UnknownChip(u32),
     #[error("the chip's flash stayed locked after the unlock sequence (FLASH_CTLR={0:#010x})")]
     FlashLocked(u32),
     #[error(
@@ -367,10 +371,10 @@ pub struct FlashReport {
 
 /// en: What the write goes by on the chip the bootloader runs on: the erase page (the fast page
 /// erase, 64 B on a CH32V003 and 256 B on the CH32V00x) and the code flash size, from the chip id
-/// it reads (0x1FFFF7C4 on a V003, 0x1FFFF704 on the others) through the device DB. A chip that
-/// does not resolve is taken as a CH32V003, as before.
+/// it reads (0x1FFFF7C4 on a V003, 0x1FFFF704 on the others) through the device DB. An id of no
+/// known family is an error; a chip that gives no id is taken as a CH32V003, as before.
 /// ja: 書き込みの単位(消去のページ。V003 は 64 B、V00x は 256 B)と code flash の大きさ。chip id
-/// から DB で引く。引けなければ今までどおり V003 として扱う。
+/// から DB で引く。どの family でもない ID ならエラー。ID が読めなければ今までどおり V003 として扱う。
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Target {
     page: usize,
@@ -399,6 +403,13 @@ fn target_for_chip_id(id: u32) -> Option<Target> {
             Some(s.sku.clone()),
             s.sku.clone(),
         ),
+        // An id not in the DB: the family's page, the smallest flash of its series, no part named.
+        ch32rv_target::Resolution::Family(f, cands) if cands.is_empty() => {
+            let series = db.series_parts(id);
+            let flash = series.iter().map(|c| c.flash_bytes).min()?;
+            let name = format!("{f} family, chip id {id:#010x}");
+            (f, flash, None, name)
+        }
         ch32rv_target::Resolution::Family(f, cands) => {
             let flash = cands.iter().map(|c| c.flash_bytes).min()?;
             let name = cands
@@ -419,6 +430,32 @@ fn target_for_chip_id(id: u32) -> Option<Target> {
     })
 }
 
+/// The target for a part, series or family named by the user, of `family`.
+fn target_for_name(db: &ch32rv_target::Db, family: &str, name: &str) -> Option<Target> {
+    let flash = db
+        .skus()
+        .iter()
+        .filter(|s| {
+            [&s.sku, &s.series, &s.family]
+                .iter()
+                .any(|n| n.eq_ignore_ascii_case(name))
+        })
+        .map(|s| s.flash_bytes)
+        .min()?;
+    let page = ch32rv_target::flash_geometry(family)?.fast_erase as usize;
+    (page >= SECTOR_SIZE && page.is_multiple_of(SECTOR_SIZE) && flash > 0).then_some(Target {
+        page,
+        flash: flash as usize,
+        part: None,
+        name: Some(name.to_owned()),
+    })
+}
+
+/// en: Where the parts that carry this bootloader keep their id: a CH32V003 at 0x1FFFF7C4, the
+/// CH32V00x and later at 0x1FFFF704 (0x1FFFF7C4 reads blank there).
+/// ja: この bootloader の載る石が ID を置く番地。V003 は 0x1FFFF7C4、V00x 以降は 0x1FFFF704。
+const CHIP_ID_ADDRS: [u32; 2] = [0x1FFF_F7C4, 0x1FFF_F704];
+
 /// The USB IDs `ids` as "1209:b803 or 1209:b003", for messages.
 fn id_list(ids: &[(u16, u16)]) -> String {
     ids.iter()
@@ -433,8 +470,37 @@ pub struct HidBoot {
     pid: u16,
     /// Whether this bootloader takes a report cut at its end marker ([`Report`]).
     short: std::cell::Cell<bool>,
-    /// The chip id read through the bootloader, once ([`Self::chip_id`]).
-    chip: std::cell::OnceCell<Option<u32>>,
+    /// The chip id read through the bootloader, once ([`Self::read_chip`]).
+    chip: std::cell::OnceCell<ChipRead>,
+    /// What the user says the chip is, for one whose id says nothing ([`Self::assume_chip`]).
+    assumed: std::cell::OnceCell<Target>,
+}
+
+/// What the chip id addresses held.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChipRead {
+    /// An id of a known part or family.
+    Known(u32),
+    /// Something that is an id of none.
+    Other(u32),
+    /// Blank, or not readable.
+    Nothing,
+}
+
+/// en: The chip id at [`CHIP_ID_ADDRS`], read with `read` one after the other: the second is not
+/// read when the first has the id of a listed part.
+/// ja: `CHIP_ID_ADDRS` を順に読む。1 つ目が表にある型番の ID なら、2 つ目は読まない。
+fn read_chip(mut read: impl FnMut(u32) -> Option<u32>) -> ChipRead {
+    let mut other = None;
+    let id = ch32rv_target::Db::builtin().chip_id_at(&CHIP_ID_ADDRS, |at| {
+        let word = read(at).filter(|w| !matches!(w, 0 | 0xFFFF_FFFF | 0xE339_E339));
+        other = other.or(word);
+        word
+    });
+    match id.filter(|&id| target_for_chip_id(id).is_some()) {
+        Some(id) => ChipRead::Known(id),
+        None => other.map_or(ChipRead::Nothing, ChipRead::Other),
+    }
 }
 
 enum HidBackend {
@@ -470,6 +536,7 @@ impl HidBoot {
                     pid: recorded.pid,
                     short: std::cell::Cell::new(true),
                     chip: std::cell::OnceCell::new(),
+                    assumed: std::cell::OnceCell::new(),
                 };
                 if !boot.settle_report_length()? {
                     boot.commit(&payload(HALT_WAIT, &[], &[])?, false)?;
@@ -575,6 +642,7 @@ impl HidBoot {
             pid,
             short: std::cell::Cell::new(true),
             chip: std::cell::OnceCell::new(),
+            assumed: std::cell::OnceCell::new(),
         };
         if !boot.settle_report_length()? {
             boot.commit(&payload(HALT_WAIT, &[], &[])?, false)?;
@@ -599,7 +667,7 @@ impl HidBoot {
     /// on ([`HidBootError::ImageTooLarge`] if not), before anything is written.
     /// ja: `len` byte の image が石のコードフラッシュに入るか(書く前に)。
     pub fn check_size(&self, len: usize) -> Result<(), HidBootError> {
-        let target = self.target();
+        let target = self.target()?;
         if len > target.flash {
             return Err(HidBootError::ImageTooLarge {
                 actual: len,
@@ -625,7 +693,7 @@ impl HidBoot {
         progress: &mut dyn FnMut(usize, usize),
     ) -> Result<FlashReport, HidBootError> {
         self.check_size(image.len())?;
-        let target = self.target();
+        let target = self.target()?;
         let page = target.page;
         let padded_len = image.len().div_ceil(page) * page;
         let mut padded = vec![0xff; padded_len];
@@ -724,28 +792,49 @@ impl HidBoot {
         Ok(())
     }
 
-    /// The part the bootloader runs on (see [`Target`]); a V003 when it does not resolve.
-    fn target(&self) -> Target {
-        self.chip_id()
-            .and_then(target_for_chip_id)
-            .unwrap_or(V003_TARGET)
+    /// en: The part the bootloader runs on (see [`Target`]): by its id, else what
+    /// [`Self::assume_chip`] was told; a V003 when it gives no id.
+    /// ja: 石の ID から。無ければ `assume_chip` で言われたもの。ID が読めなければ V003。
+    fn target(&self) -> Result<Target, HidBootError> {
+        let read = self.read_chip();
+        if let ChipRead::Known(id) = read
+            && let Some(t) = target_for_chip_id(id)
+        {
+            return Ok(t);
+        }
+        match (self.assumed.get(), read) {
+            (Some(t), _) => Ok(t.clone()),
+            (None, ChipRead::Other(id)) => Err(HidBootError::UnknownChip(id)),
+            (None, _) => Ok(V003_TARGET),
+        }
     }
 
-    /// en: The chip id of the part the bootloader runs on, read once through it: the first of
-    /// 0x1FFFF7C4 (CH32V003) and 0x1FFFF704 (the CH32V00x and later; 0x1FFFF7C4 reads blank
-    /// there) that names a part in the device DB. `None` when neither does.
-    /// ja: bootloader の載る石の chip id(1 回だけ読む)。DB の型番を指す最初のもの。
+    /// en: What the user says the chip is (`--chip`: a part, a series or a family), used only when
+    /// the chip's own id says nothing. A name the DB does not give one family for is ignored.
+    /// ja: 利用者の言う型番・系列・family(`--chip`)。石の ID から分からないときだけ使う。
+    pub fn assume_chip(&self, name: &str) {
+        let db = ch32rv_target::Db::builtin();
+        if let [family] = db.families_for_chip_name(name).as_slice()
+            && let Some(t) = target_for_name(&db, family, name)
+        {
+            let _ = self.assumed.set(t);
+        }
+    }
+
+    fn read_chip(&self) -> ChipRead {
+        *self
+            .chip
+            .get_or_init(|| read_chip(|at| self.read_word(at).ok()))
+    }
+
+    /// en: The chip id of the part the bootloader runs on, read once through it ([`CHIP_ID_ADDRS`]).
+    /// `None` when no address has the id of a known part or family.
+    /// ja: bootloader の載る石の chip id(1 回だけ読む)。知っている型番か family の ID が無ければ None。
     pub fn chip_id(&self) -> Option<u32> {
-        *self.chip.get_or_init(|| {
-            [0x1FFF_F7C4, 0x1FFF_F704].into_iter().find_map(|at| {
-                self.read_word(at).ok().filter(|&id| {
-                    id != 0
-                        && id != 0xFFFF_FFFF
-                        && id != 0xE339_E339
-                        && target_for_chip_id(id).is_some()
-                })
-            })
-        })
+        match self.read_chip() {
+            ChipRead::Known(id) => Some(id),
+            _ => None,
+        }
     }
 
     /// en: The part's CRC-32 of `pages` (at most [`CRC_PAGES`]) pages of `len` bytes from `addr`.
@@ -1083,6 +1172,45 @@ mod tests {
         assert_eq!((v006.page, v006.flash), (256, 62 * 1024));
         assert_eq!(v006.part.as_deref(), Some("CH32V006F8P7"));
         assert_eq!(target_for_chip_id(0x1234_5678), None);
+        // A CH32M007 whose id is not in the DB (the K8U7's is not known): its family's pages, not
+        // a V003's, and no part named.
+        let m007 = target_for_chip_id(0x0077_0800).expect("the CH32V006 family");
+        assert_eq!((m007.page, m007.flash, m007.part), (256, 62 * 1024, None));
+        // A CH32V002 keeps the smallest of its own series.
+        assert_eq!(
+            target_for_chip_id(0x002f_0600)
+                .expect("CH32V002 series")
+                .flash,
+            16 * 1024
+        );
+    }
+
+    #[test]
+    fn what_the_id_addresses_say() {
+        use ChipRead::{Known, Nothing, Other};
+        let read_chip =
+            |w: [Option<u32>; 2]| super::read_chip(|at| w[usize::from(at == CHIP_ID_ADDRS[1])]);
+        assert_eq!(read_chip([Some(0x0030_0510), None]), Known(0x0030_0510));
+        assert_eq!(read_chip([Some(!0), Some(0x0077_0800)]), Known(0x0077_0800));
+        // On a CH32V003 0x1FFFF704 is code of the bootloader; its own id counts first.
+        assert_eq!(
+            read_chip([Some(0x0030_0510), Some(0x1234_5678)]),
+            Known(0x0030_0510)
+        );
+        assert_eq!(read_chip([Some(!0), Some(0x1234_5678)]), Other(0x1234_5678));
+        // A V00x's id counts only where a V00x keeps it.
+        assert_eq!(read_chip([Some(0x0063_0600), Some(0)]), Other(0x0063_0600));
+        assert_eq!(read_chip([Some(!0), Some(0xE339_E339)]), Nothing);
+        assert_eq!(read_chip([None, None]), Nothing);
+    }
+
+    #[test]
+    fn a_named_chip_gives_its_pages() {
+        let db = ch32rv_target::Db::builtin();
+        let t = target_for_name(&db, "CH32V006", "CH32M007K8U7").expect("a part");
+        assert_eq!((t.page, t.flash), (256, 62 * 1024));
+        let t = target_for_name(&db, "CH32V003", "ch32v003").expect("a series");
+        assert_eq!((t.page, t.flash), (64, 16 * 1024));
     }
 
     #[test]

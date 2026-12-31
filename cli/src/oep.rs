@@ -4159,6 +4159,12 @@ pub(crate) fn target_info(cli: &Cli, a: &OepAddr) -> ExitCode {
                     "sku:      - (one of {}; --chip names it)",
                     part.candidates.join(", ")
                 );
+            } else if let (Some(id), Some(f)) = (x.chip_id, x.family.as_deref()) {
+                println!("sku:      - (chip_id not in DB)");
+                eprintln!(
+                    "warning[sku-unknown]: {}",
+                    crate::cmd_target::unlisted_id(&ch32rv_target::Db::builtin(), f, id)
+                );
             }
             if let Some((f, r)) = part.geometry {
                 println!("flash:    {} KiB", f / 1024);

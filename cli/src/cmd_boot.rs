@@ -104,6 +104,9 @@ pub fn hid_flash(
         Ok(boot) => boot,
         Err(e) => return hid_error(cli, cmd, e),
     };
+    if let Some(name) = cli.chip.as_deref() {
+        boot.assume_chip(name);
+    }
     // --chip or the image names another chip: nothing written, the application is started again.
     if let Some(id) = boot.chip_id() {
         let db = ch32rv_target::Db::builtin();
@@ -577,6 +580,7 @@ fn hid_error(cli: &Cli, cmd: &str, error: HidBootError) -> ExitCode {
         HidBootError::Ambiguous(_) => ErrorKind::DeviceAmbiguous,
         HidBootError::Init(_) | HidBootError::Transfer(_) => ErrorKind::DeviceOpenFailed,
         HidBootError::ReadProtected(_) => ErrorKind::TargetProtected,
+        HidBootError::UnknownChip(_) => ErrorKind::TargetNotInDb,
         HidBootError::Verify(_) => ErrorKind::VerifyMismatch,
         HidBootError::ImageTooLarge { .. } | HidBootError::Payload => ErrorKind::Usage,
         HidBootError::Timeout | HidBootError::FlashLocked(_) | HidBootError::FlashStatus(_) => {
@@ -602,6 +606,9 @@ fn hid_error(cli: &Cli, cmd: &str, error: HidBootError) -> ExitCode {
             "enter the bootloader again and retry: {HID_ENTRY}"
         )),
         HidBootError::Ambiguous(_) => Some("connect only the board to be written".to_owned()),
+        HidBootError::UnknownChip(_) => {
+            Some("name the chip with --chip (a part number or a family) if you know it".to_owned())
+        }
         _ => None,
     };
     fail(cli, cmd, kind, error.to_string(), hint.as_deref())

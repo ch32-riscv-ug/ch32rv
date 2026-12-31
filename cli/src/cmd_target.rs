@@ -118,6 +118,13 @@ pub fn info(cli: &Cli) -> ExitCode {
                 ),
             )
         }
+        ch32rv_target::Resolution::Family(fam, cands) if cands.is_empty() => {
+            warnings.push(Warning {
+                code: "sku-unknown".to_owned(),
+                msg: unlisted_id(db, fam, session.attach.chip_id),
+            });
+            (None, None, "- (chip_id not in DB)".to_owned())
+        }
         ch32rv_target::Resolution::Family(fam, cands) => {
             let names: Vec<&str> = cands.iter().map(|c| c.sku.as_str()).collect();
             warnings.push(Warning {
@@ -241,10 +248,33 @@ pub fn info(cli: &Cli) -> ExitCode {
     }
 }
 
+/// en: What is said of a chip whose id is not in the DB though its family is known.
+/// ja: ID は DB に無いが family は分かる石についての知らせ。
+pub(crate) fn unlisted_id(db: &ch32rv_target::Db, family: &str, chip_id: u32) -> String {
+    let no_id: Vec<&str> = db
+        .series_parts(chip_id)
+        .iter()
+        .filter(|s| s.device_id.is_none())
+        .map(|s| s.sku.as_str())
+        .collect();
+    let maybe = if no_id.is_empty() {
+        String::new()
+    } else {
+        format!(
+            " It may be a {}, whose chip_id is not known: --chip names it.",
+            no_id.join(" / ")
+        )
+    };
+    format!(
+        "chip_id 0x{chip_id:08x} is not in the DB: a chip of the {family} family by its series bits, but its part number and sizes are not known.{maybe} Retain target info --json and --capture output for registration"
+    )
+}
+
 /// A successful attach is distinct from whether its signature is registered in the DB.
 fn identification_status(resolution: &ch32rv_target::Resolution<'_>) -> &'static str {
     match resolution {
         ch32rv_target::Resolution::Sku(_) => "identified",
+        ch32rv_target::Resolution::Family(_, c) if c.is_empty() => "unregistered",
         ch32rv_target::Resolution::Family(_, _) => "ambiguous",
         ch32rv_target::Resolution::Unknown => "unregistered",
     }

@@ -744,37 +744,91 @@ pub fn option_semantic_keys() -> Vec<&'static str> {
 /// uses this mask; `xtask db-gen` rejects any other).
 const DEVICE_ID_MASK: u32 = 0xFFFF_FF0F;
 
+/// en: The part of a device_id that names the series (CH32V203: `0x203`), below it the package and
+/// the variant. No two families of the DB share a value (a test holds the DB to it), so it gives
+/// the family of a chip whose ID the DB does not have.
+/// ja: device_id のうち系列を表す桁(CH32V203 は `0x203`)。その下は package など。DB の 2 つの
+/// family が同じ値を持つことは無い(試験で確かめる)ので、DB に無い ID の石でも family が決まる。
+const SERIES_MASK: u32 = 0xFFF0_0000;
+
 /// en: How a chip_id resolved against the DB. ja: chip_id を DB で解決した結果。
 #[derive(Debug, Clone, PartialEq)]
 pub enum Resolution<'a> {
     /// Exactly one SKU matched.
     Sku(&'a SkuRecord),
-    /// Several SKUs matched but all share a family (SKU ambiguous, family known).
+    /// en: The family is known, the part is not: several SKUs share the ID (the candidates), or
+    /// the ID is not in the DB and only its series bits are (no candidates: neither the part nor
+    /// its sizes are known).
+    /// ja: family だけ分かる。ID を共有する型番が複数(候補)か、DB に無い ID で系列の桁だけが
+    /// 分かる(候補は空。型番も大きさも不明)。
     Family(String, Vec<&'a SkuRecord>),
-    /// No SKU matched (unknown / gap-series part).
+    /// Neither the ID nor its series bits are in the DB.
     Unknown,
 }
 
 impl Db {
     /// en: The device id read from memory, for a probe whose attach gave none (a CH32V103 over
     /// an OEP probe: its debug module has no WCH id register). Each address some part keeps its id
-    /// at is read in turn, and a value is taken only when it names a part that keeps it there.
+    /// at is read in turn; see [`Self::chip_id_at`].
     /// ja: attach が ID を返さない probe 向けに、メモリから ID を読む。型番が ID を置く番地を順に
-    /// 読み、その番地に ID を置く型番を名指す値だけを採る。
-    pub fn chip_id_from_memory(&self, mut read: impl FnMut(u32) -> Option<u32>) -> Option<u32> {
+    /// 読む([`Self::chip_id_at`])。
+    pub fn chip_id_from_memory(&self, read: impl FnMut(u32) -> Option<u32>) -> Option<u32> {
         let mut addrs: Vec<u32> = self.skus.iter().filter_map(|s| s.id_addr).collect();
         addrs.sort_unstable();
         addrs.dedup();
-        addrs.into_iter().find_map(|at| {
-            let id = read(at)?;
-            self.skus
-                .iter()
-                .any(|s| {
-                    s.id_addr == Some(at)
-                        && s.device_id.map(|d| d & DEVICE_ID_MASK) == Some(id & DEVICE_ID_MASK)
-                })
-                .then_some(id)
-        })
+        self.chip_id_at(&addrs, read)
+    }
+
+    /// en: The device id at one of `addrs`. A value is taken only where a part it can be keeps its
+    /// id: first one that names a part, then (when no address has one) one whose series bits do.
+    /// ja: `addrs` のどれかにある device id。その番地に ID を置く型番に合う値だけを採る。まず型番を
+    /// 名指す値、どの番地にも無ければ系列の桁が合う値。
+    pub fn chip_id_at(
+        &self,
+        addrs: &[u32],
+        mut read: impl FnMut(u32) -> Option<u32>,
+    ) -> Option<u32> {
+        let keeps = |at: u32, id: u32, mask: u32| {
+            self.skus.iter().any(|s| {
+                s.id_addr == Some(at) && s.device_id.is_some_and(|d| d & mask == id & mask)
+            })
+        };
+        let mut unlisted = None;
+        for &at in addrs {
+            let Some(id) = read(at) else { continue };
+            if keeps(at, id, DEVICE_ID_MASK) {
+                return Some(id);
+            }
+            if unlisted.is_none() && keeps(at, id, SERIES_MASK) {
+                unlisted = Some(id);
+            }
+        }
+        unlisted
+    }
+
+    /// en: The parts of the series `chip_id` belongs to (its series bits, [`SERIES_MASK`]), the
+    /// ones whose id the DB does not have included: what a chip whose id is not in the DB may be,
+    /// or be close to. Not what it is.
+    /// ja: `chip_id` の系列の型番(ID が DB に無いものも)。DB に無い ID の石がどれに近いかで、
+    /// どれであるかではない。
+    pub fn series_parts(&self, chip_id: u32) -> Vec<&SkuRecord> {
+        let of: Vec<(&str, &str)> = self
+            .skus
+            .iter()
+            .filter(|s| {
+                s.device_id
+                    .is_some_and(|d| d & SERIES_MASK == chip_id & SERIES_MASK)
+            })
+            .map(|s| (s.family.as_str(), s.series.as_str()))
+            .collect();
+        self.skus
+            .iter()
+            .filter(|s| {
+                of.contains(&(s.family.as_str(), s.series.as_str()))
+                    && s.device_id
+                        .is_none_or(|d| d & SERIES_MASK == chip_id & SERIES_MASK)
+            })
+            .collect()
     }
 }
 
@@ -1193,6 +1247,18 @@ impl Db {
     /// family / series の名前では絞らない。
     pub fn resolve_with_chip(&self, chip_id: u32, chip: Option<&str>) -> Resolution<'_> {
         match (self.resolve_by_chip_id(chip_id), chip) {
+            // An ID the DB does not have, and a part of that series whose ID it does not know: that
+            // part (CH32M007K8U7).
+            (Resolution::Family(fam, cands), Some(name)) if cands.is_empty() => {
+                match self
+                    .series_parts(chip_id)
+                    .into_iter()
+                    .find(|s| s.device_id.is_none() && s.sku.eq_ignore_ascii_case(name))
+                {
+                    Some(one) => Resolution::Sku(one),
+                    None => Resolution::Family(fam, cands),
+                }
+            }
             (Resolution::Family(fam, cands), Some(name)) => {
                 match cands.iter().find(|s| s.sku.eq_ignore_ascii_case(name)) {
                     Some(one) => Resolution::Sku(one),
@@ -1205,9 +1271,11 @@ impl Db {
 
     /// en: Resolve a live `chip_id` (AttachChip response) to a SKU. Silicon-revision bits `[7:4]` are
     /// masked out. Fail-closed: an ambiguous multi-family match returns `Unknown` rather than a
-    /// guess; a same-family ambiguity returns `Family` with the candidates.
+    /// guess; a same-family ambiguity returns `Family` with the candidates. An ID the DB does not
+    /// have gives its family from the series bits, with no candidates.
     /// ja: 実機の `chip_id` を SKU へ解決。rev `[7:4]` は無視。多 family で曖昧なら推測せず `Unknown`、
-    /// 同 family の曖昧は候補付き `Family` を返す(fail-closed)。
+    /// 同 family の曖昧は候補付き `Family` を返す(fail-closed)。DB に無い ID は、系列の桁から
+    /// family だけを返す(候補は空)。
     pub fn resolve_by_chip_id(&self, chip_id: u32) -> Resolution<'_> {
         let masked = chip_id & DEVICE_ID_MASK;
         let hits: Vec<&SkuRecord> = self
@@ -1216,7 +1284,15 @@ impl Db {
             .filter(|s| s.device_id.map(|d| d & DEVICE_ID_MASK) == Some(masked))
             .collect();
         match hits.as_slice() {
-            [] => Resolution::Unknown,
+            [] => {
+                let series = self.series_parts(chip_id);
+                match series.first() {
+                    Some(p) if series.iter().all(|s| s.family == p.family) => {
+                        Resolution::Family(p.family.clone(), Vec::new())
+                    }
+                    _ => Resolution::Unknown,
+                }
+            }
             [one] => Resolution::Sku(one),
             many => {
                 let fam = &many[0].family;
@@ -1554,6 +1630,60 @@ CH32FICTIONAL,CH32V006,CH32V006,0x00990900,0x1ffff704,1,1,false,9999\n";
         {
             assert!(Db::builtin().skus().iter().all(|s| !s.provisional));
         }
+    }
+
+    /// en: The rule an unlisted ID's family rests on: the series bits of every ID in the DB name
+    /// one family. ja: 系列の桁が、DB のどの ID でも 1 つの family だけを指すこと。
+    #[test]
+    fn series_bits_name_one_family() {
+        let db = Db::builtin();
+        for s in db.skus() {
+            let Some(id) = s.device_id else { continue };
+            for p in db.series_parts(id) {
+                assert_eq!(p.family, s.family, "{} / {}", p.sku, s.sku);
+            }
+        }
+    }
+
+    #[test]
+    fn an_unlisted_id_gives_its_family_and_nothing_more() {
+        let db = Db::builtin();
+        for (id, family) in [
+            (0x0077_0800_u32, "CH32V006"),
+            (0x003f_0500, "CH32V003"),
+            (0x2059_0500, "CH32V205"),
+            (0x2039_0500, "CH32V20x"),
+            (0x4170_0f0d, "CH32H417"),
+        ] {
+            let r = db.resolve_by_chip_id(id);
+            assert_eq!(r, Resolution::Family(family.to_owned(), Vec::new()));
+            // The sizes of its neighbours are not its own.
+            assert_eq!((r.geometry(), r.ram_limit()), (None, None));
+            assert_eq!(db.resolve_with_chip(id, Some(family)), r);
+        }
+        // CH32M007K8U7: no known ID; named, it is that part on a CH32M007 whose ID is not listed.
+        let k8 = |id| db.resolve_with_chip(id, Some("CH32M007K8U7"));
+        assert!(matches!(k8(0x0077_0800), Resolution::Sku(s) if s.sku == "CH32M007K8U7"));
+        assert!(matches!(k8(0x006f_0600), Resolution::Family(_, c) if c.is_empty()));
+        // A part whose ID is known is not a chip that reads another.
+        assert!(matches!(
+            db.match_chip_id("CH32M007G8R6", 0x0077_0800),
+            ChipMatch::Other { .. }
+        ));
+    }
+
+    #[test]
+    fn an_unlisted_id_counts_where_its_series_keeps_it_after_every_listed_one() {
+        let db = Db::builtin();
+        let at = |c7: u32, c0: u32| {
+            db.chip_id_at(&[0x1fff_f7c4, 0x1fff_f704], |a| {
+                Some(if a == 0x1fff_f7c4 { c7 } else { c0 })
+            })
+        };
+        assert_eq!(at(0x0077_0800, 0xffff_ffff), None);
+        assert_eq!(at(0xffff_ffff, 0x0077_0800), Some(0x0077_0800));
+        assert_eq!(at(0x003f_0500, 0x0063_0600), Some(0x0063_0600));
+        assert_eq!(at(0x003f_0500, 0), Some(0x003f_0500));
     }
 
     #[test]
